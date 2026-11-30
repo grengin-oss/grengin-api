@@ -173,7 +173,6 @@ settings are documented in [`src/sample.env`](src/sample.env).
 ### Run
 
 ```bash
-export SWAGGER_UI_OVERWRITE_FOLDER="$PWD/swagger-overrides"
 cargo run --locked
 ```
 
@@ -292,7 +291,8 @@ grengin-api/
 |-- llm-plugin/            # Declarative provider runtime and manifests
 |-- connector-plugin/      # Declarative HTTP connector tools
 |-- migration/             # Versioned database migrations
-|-- swagger-overrides/     # Branded Swagger UI assets
+|-- swagger-overrides/     # Branded Swagger UI page (index.html, CSS, logo)
+|-- swagger-ui-dist/       # Vendored Swagger UI 5.17.14 files (provenance in README)
 |-- Dockerfile             # Static multi-architecture image
 `-- .github/workflows/     # Build, test, and GHCR publishing
 ```

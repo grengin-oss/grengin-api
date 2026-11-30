@@ -37,48 +37,6 @@
       "package": "ttf-parser",
       "version": "0.25.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0367",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0368",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0369",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0429",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0545",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0548",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
   ]
 }

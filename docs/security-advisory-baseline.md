@@ -2,7 +2,7 @@
 
 Recorded: 2026-11-26. Expires: 2026-12-26. Owner: backend maintainers.
 
-The current lockfile has 11 RustSec findings (nine vulnerabilities, two
+The current lockfile has 5 RustSec findings (three vulnerabilities, two
 unmaintained crates), down from 48 on 2026-11-26 after the dependency upgrades below.
 The chrono and rsa entries moved to their latest patch versions on 2026-11-30;
 the advisories themselves are unchanged and still unfixed upstream.
@@ -21,8 +21,8 @@ Reports are retained as the `advisory-report` CI artifact for seven days.
 - [x] Upgrade network-facing dependencies first: rmcp, h2, rustls,
   rustls-webpki, webpki-roots, openssl, bytes and url (2026-11-30).
 - [x] Upgrade calamine (pulls zip 9.4); zip 8.6 findings are gone (2026-11-30).
-- [ ] Remove zip 3.0.0 (six findings), which only utoipa-swagger-ui's vendored
-  assets pull in: serve the Swagger UI without it.
+- [x] Removed zip 3.0.0 (six findings) by dropping utoipa-swagger-ui; Swagger UI
+  is embedded from swagger-ui-dist/ (2026-11-30).
 - [x] Upgrade time, tokio and anyhow, and the yanked chacha20/spin (2026-11-30).
 - [ ] crypto-bigint and rsa come through openidconnect's RSA support; no fixed
   version exists. Track upstream or drop the dependency.

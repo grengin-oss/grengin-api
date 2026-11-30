@@ -8,9 +8,9 @@ FROM rust:1.91-bookworm@sha256:c1e5f19e773b7878c3f7a805dd00a495e747acbdc76fb2337
 ARG TARGETARCH
 ARG CARGO_BUILD_JOBS=2
 
-# utoipa-swagger-ui downloads its pinned Swagger UI archive with curl unless
-# the vendored feature is enabled. Keep the builder self-contained and retain
-# TLS certificates for the download. OpenSSL is vendored by the openssl crate.
+# Keep the builder self-contained; ca-certificates lets cargo fetch crates.
+# OpenSSL is vendored by the openssl crate. Swagger UI is embedded from
+# swagger-ui-dist/ at compile time; nothing is downloaded for it.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential pkg-config perl clang lld curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
@@ -39,13 +39,14 @@ RUN mkdir -p src llm-plugin/src connector-plugin/src migration/src \
  && echo "" > llm-plugin/src/lib.rs \
  && echo "" > connector-plugin/src/lib.rs \
  && echo "" > migration/src/lib.rs
-COPY swagger-overrides /swagger-overrides
-ENV SWAGGER_UI_OVERWRITE_FOLDER=/swagger-overrides
 RUN cargo fetch --locked
 RUN RUST_TARGET="$(cat /tmp/grengin-rust-target)" \
  && cargo build --release --locked --target "$RUST_TARGET" -p grengin-api -j "$CARGO_BUILD_JOBS"
 
 # now copy real sources
+# Embedded into the binary by src/services/swagger_ui.rs.
+COPY swagger-overrides ./swagger-overrides
+COPY swagger-ui-dist ./swagger-ui-dist
 COPY src ./src
 COPY llm-plugin ./llm-plugin
 COPY connector-plugin ./connector-plugin
