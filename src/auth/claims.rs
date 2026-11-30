@@ -5,10 +5,9 @@ use crate::auth::error::AuthError;
 use crate::auth::jwt::KEYS;
 use crate::services::auth_session::ensure_request_session;
 use anyhow::Error;
-use axum::{RequestPartsExt, extract::FromRequestParts, http::request::Parts};
-use axum_extra::{
-    TypedHeader,
-    headers::{Authorization, authorization::Bearer},
+use axum::{
+    extract::FromRequestParts,
+    http::{header::AUTHORIZATION, request::Parts},
 };
 use jsonwebtoken::{Validation, decode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -187,21 +186,60 @@ where
     type Rejection = AuthError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let TypedHeader(Authorization(bearer)) = parts
-            .extract::<TypedHeader<Authorization<Bearer>>>()
-            .await
-            .map_err(|_| AuthError::InvalidToken)?;
-        let claims =
-            Self::from_token_string(bearer.token()).map_err(|_| AuthError::InvalidToken)?;
+        let token = bearer_token(parts).ok_or(AuthError::InvalidToken)?;
+        let claims = Self::from_token_string(token).map_err(|_| AuthError::InvalidToken)?;
         ensure_request_session(&mut parts.extensions, claims.user_id).await?;
         Ok(claims)
     }
+}
+
+// Same rules as the `headers` crate's `Authorization<Bearer>`: the first header only, the scheme
+// in any case followed by one space, and leading spaces trimmed from the token.
+fn bearer_token(parts: &Parts) -> Option<&str> {
+    let value = parts.headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, rest) = value.split_at_checked("Bearer".len())?;
+    let token = rest.strip_prefix(' ')?;
+    scheme
+        .eq_ignore_ascii_case("Bearer")
+        .then(|| token.trim_start())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::jwt::Keys;
+
+    fn parts(values: &[&str]) -> Parts {
+        let mut request = axum::http::Request::builder();
+        for value in values {
+            request = request.header(AUTHORIZATION, *value);
+        }
+        request.body(()).unwrap().into_parts().0
+    }
+
+    #[test]
+    fn bearer_tokens_are_read_like_the_typed_header_did() {
+        for (values, expected) in [
+            (vec!["Bearer abc"], Some("abc")),
+            (vec!["bearer abc"], Some("abc")),
+            (vec!["BEARER   abc"], Some("abc")),
+            (vec!["Bearer "], Some("")),
+            (vec!["Bearer abc", "Bearer other"], Some("abc")),
+            (vec!["Bearerabc"], None),
+            (vec!["Bearer"], None),
+            (vec!["Basic abc"], None),
+            (vec!["Token abc"], None),
+            (vec![], None),
+        ] {
+            assert_eq!(bearer_token(&parts(&values)), expected, "{values:?}");
+        }
+        let mut non_ascii = parts(&[]);
+        non_ascii.headers.insert(
+            AUTHORIZATION,
+            axum::http::HeaderValue::from_bytes(b"Bearer \xff").unwrap(),
+        );
+        assert_eq!(bearer_token(&non_ascii), None);
+    }
     use serde_json::json;
 
     const NOW: u64 = 1_800_000_000;

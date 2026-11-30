@@ -13,7 +13,6 @@ members = [".", "llm-plugin", "connector-plugin", "migration"]
 anyhow = "1.0.100"
 base64 = "0.22"
 axum = "0.8.7"
-axum-extra = { version = "0.12.2", features = ["typed-header"] }
 chrono = { version = "0.4.42", features = ["serde"] }
 jsonwebtoken = { version = "10.2.0", features = ["rust_crypto"] }
 # Default (native-tls) on purpose: SSO trusts self-signed IdP certificates marked CA:TRUE, which rustls refuses.
