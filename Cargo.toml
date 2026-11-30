@@ -44,7 +44,6 @@ aes-gcm = "0.10.3"
 sha2 = "0.10.9"
 rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 reqwest-mcp = { package = "reqwest", version = "0.13.2", default-features = false, features = ["json", "stream", "rustls"] }
-sysinfo = { version = "0.37.2", default-features = false, features = ["system", "disk"] }
 calamine = "0.38"
 flate2 = "1"
 pdf-extract = "0.12"

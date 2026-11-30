@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fs, path::Path, time::Instant};
+use std::{fs, path::Path, sync::Mutex, time::Instant};
 
 use sea_orm::{DatabaseBackend, FromQueryResult, Statement};
 
@@ -10,7 +10,6 @@ use crate::{
     dto::system_metrics::{ContainerMetrics, DatabaseMetrics, DiskMetrics, MachineMetrics},
     state::SharedState,
 };
-use sysinfo::{Disks, System};
 
 #[derive(Debug, FromQueryResult)]
 struct ConnectionStatsRow {
@@ -38,34 +37,200 @@ struct DatabaseStatRow {
     tup_deleted: i64,
 }
 
+// Read from /proc and statvfs on Linux, with the meanings sysinfo used; elsewhere values stay zero.
 pub fn collect_machine_metrics() -> MachineMetrics {
-    let mut system = System::new_all();
-    system.refresh_all();
-    system.refresh_cpu_usage();
-
-    let disks = Disks::new_with_refreshed_list()
-        .iter()
-        .map(|disk| DiskMetrics {
-            mount_point: disk.mount_point().to_string_lossy().to_string(),
-            total_space_bytes: disk.total_space(),
-            available_space_bytes: disk.available_space(),
-        })
-        .collect::<Vec<_>>();
-
-    let load = System::load_average();
+    let memory = fs::read_to_string("/proc/meminfo")
+        .map(|text| parse_meminfo(&text))
+        .unwrap_or_default();
+    let (load_1m, load_5m, load_15m) = fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|text| parse_loadavg(&text))
+        .unwrap_or_default();
     MachineMetrics {
-        cpu_usage_percent: system.global_cpu_usage(),
-        total_memory_bytes: system.total_memory(),
-        used_memory_bytes: system.used_memory(),
-        free_memory_bytes: system.free_memory(),
-        total_swap_bytes: system.total_swap(),
-        used_swap_bytes: system.used_swap(),
-        uptime_seconds: System::uptime(),
-        load_average_1m: load.one,
-        load_average_5m: load.five,
-        load_average_15m: load.fifteen,
-        disks,
+        cpu_usage_percent: cpu_usage_percent(),
+        total_memory_bytes: memory.total,
+        used_memory_bytes: memory.total.saturating_sub(memory.available),
+        free_memory_bytes: memory.free,
+        total_swap_bytes: memory.swap_total,
+        used_swap_bytes: memory.swap_total.saturating_sub(memory.swap_free),
+        uptime_seconds: fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|text| parse_uptime(&text))
+            .unwrap_or_default(),
+        load_average_1m: load_1m,
+        load_average_5m: load_5m,
+        load_average_15m: load_15m,
+        disks: fs::read_to_string("/proc/mounts")
+            .map(|text| {
+                mounted_disks(&text)
+                    .into_iter()
+                    .map(|mount_point| {
+                        let (total_space_bytes, available_space_bytes) =
+                            disk_space(&mount_point).unwrap_or_default();
+                        DiskMetrics {
+                            mount_point,
+                            total_space_bytes,
+                            available_space_bytes,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Memory {
+    total: u64,
+    free: u64,
+    available: u64,
+    swap_total: u64,
+    swap_free: u64,
+}
+
+fn parse_meminfo(text: &str) -> Memory {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+            .map(|kib| kib.saturating_mul(1024))
+    };
+    let free = field("MemFree").unwrap_or_default();
+    // Kernels before 3.14 have no MemAvailable; estimate it as sysinfo does.
+    let available = field("MemAvailable").unwrap_or_else(|| {
+        free.saturating_add(field("Buffers").unwrap_or_default())
+            .saturating_add(field("Cached").unwrap_or_default())
+            .saturating_add(field("SReclaimable").unwrap_or_default())
+            .saturating_sub(field("Shmem").unwrap_or_default())
+    });
+    Memory {
+        total: field("MemTotal").unwrap_or_default(),
+        free,
+        available,
+        swap_total: field("SwapTotal").unwrap_or_default(),
+        swap_free: field("SwapFree").unwrap_or_default(),
+    }
+}
+
+fn parse_loadavg(text: &str) -> Option<(f64, f64, f64)> {
+    let mut values = text.split_whitespace().map(str::parse::<f64>);
+    Some((
+        values.next()?.ok()?,
+        values.next()?.ok()?,
+        values.next()?.ok()?,
+    ))
+}
+
+fn parse_uptime(text: &str) -> Option<u64> {
+    text.split('.').next()?.trim().parse().ok()
+}
+
+// The aggregate "cpu" line of /proc/stat as (busy, total) jiffies.
+fn parse_cpu_times(text: &str) -> Option<(u64, u64)> {
+    let line = text.lines().find(|line| line.starts_with("cpu "))?;
+    let values: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let [user, nice, system, idle, iowait, irq, softirq, steal] = values.try_into().ok()?;
+    let busy = user + nice + system + irq + softirq + steal;
+    Some((busy, busy + idle + iowait))
+}
+
+// Usage since the previous call (since boot on the first), so a request never has to wait for a
+// second sample.
+fn cpu_usage_percent() -> f32 {
+    static PREVIOUS: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    let Some(current) = fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|text| parse_cpu_times(&text))
+    else {
+        return 0.0;
+    };
+    let previous = PREVIOUS
+        .lock()
+        .map(|mut previous| previous.replace(current))
+        .unwrap_or_default();
+    cpu_usage_between(previous.unwrap_or((0, 0)), current)
+}
+
+fn cpu_usage_between(previous: (u64, u64), current: (u64, u64)) -> f32 {
+    let busy = current.0.saturating_sub(previous.0);
+    let total = current.1.saturating_sub(previous.1);
+    if total == 0 {
+        return 0.0;
+    }
+    (busy as f64 / total as f64 * 100.0) as f32
+}
+
+// Mounted filesystems as sysinfo lists them: pseudo and network filesystems, /sys, /proc and /run
+// (except /run/media) are left out; a mount point is listed once.
+fn mounted_disks(mounts: &str) -> Vec<String> {
+    let mut seen: Vec<(String, String, String)> = Vec::new();
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(spec), Some(file), Some(kind)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let file = file
+            .replace("\\134", "\\")
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n");
+        let ignored_kind = matches!(
+            kind,
+            "rootfs"
+                | "sysfs"
+                | "proc"
+                | "devtmpfs"
+                | "cgroup"
+                | "cgroup2"
+                | "pstore"
+                | "squashfs"
+                | "rpc_pipefs"
+                | "iso9660"
+                | "devpts"
+                | "hugetlbfs"
+                | "mqueue"
+                | "tmpfs"
+                | "cifs"
+                | "nfs"
+                | "nfs4"
+                | "autofs"
+        );
+        let ignored_path = file.starts_with("/sys")
+            || file.starts_with("/proc")
+            || (file.starts_with("/run") && !file.starts_with("/run/media"))
+            || spec.starts_with("sunrpc");
+        let key = (spec.to_string(), file.clone(), kind.to_string());
+        if !ignored_kind && !ignored_path && !seen.contains(&key) {
+            seen.push(key);
+        }
+    }
+    seen.into_iter().map(|(_, file, _)| file).collect()
+}
+
+#[cfg(unix)]
+fn disk_space(mount_point: &str) -> Option<(u64, u64)> {
+    let path = std::ffi::CString::new(mount_point).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is NUL-terminated and stat is a valid out-pointer; it is read only on success.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let stat = unsafe { stat.assume_init() };
+    let block_size = stat.f_bsize as u64;
+    let total = block_size.saturating_mul(stat.f_blocks as u64);
+    (total > 0).then(|| (total, block_size.saturating_mul(stat.f_bavail as u64)))
+}
+
+#[cfg(not(unix))]
+fn disk_space(_mount_point: &str) -> Option<(u64, u64)> {
+    None
 }
 
 pub fn collect_container_metrics() -> ContainerMetrics {
@@ -246,4 +411,72 @@ fn read_cpu_quota_v1(quota_path: &str, period_path: &str) -> Option<f64> {
 fn read_cpu_usage_seconds_v1(path: &str) -> Option<f64> {
     let usage_ns = read_u64(path)? as f64;
     Some(usage_ns / 1_000_000_000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_uses_available_memory_for_used_and_falls_back_like_sysinfo() {
+        let text = "MemTotal:       16000 kB\nMemFree:         4000 kB\nMemAvailable:   10000 kB\n\
+                    Buffers:          500 kB\nCached:          3000 kB\nSwapTotal:       2000 kB\nSwapFree:        1500 kB\n";
+        assert_eq!(
+            parse_meminfo(text),
+            Memory {
+                total: 16000 * 1024,
+                free: 4000 * 1024,
+                available: 10000 * 1024,
+                swap_total: 2000 * 1024,
+                swap_free: 1500 * 1024,
+            }
+        );
+        let old_kernel = "MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 50 kB\nCached: 200 kB\n\
+                          SReclaimable: 30 kB\nShmem: 20 kB\n";
+        assert_eq!(parse_meminfo(old_kernel).available, 360 * 1024);
+        assert_eq!(parse_meminfo(""), Memory::default());
+    }
+
+    #[test]
+    fn load_uptime_and_cpu_lines_are_parsed() {
+        assert_eq!(
+            parse_loadavg("0.52 0.58 0.59 1/389 12345\n"),
+            Some((0.52, 0.58, 0.59))
+        );
+        assert_eq!(parse_loadavg("bad"), None);
+        assert_eq!(parse_uptime("350735.47 234388.90\n"), Some(350735));
+        let stat = "cpu  100 5 50 800 20 3 2 10 0 0\ncpu0 1 2 3 4 5 6 7 8 0 0\n";
+        assert_eq!(parse_cpu_times(stat), Some((170, 990)));
+        assert_eq!(cpu_usage_between((170, 990), (270, 1190)), 50.0);
+        assert_eq!(cpu_usage_between((170, 990), (170, 990)), 0.0);
+    }
+
+    #[test]
+    fn disks_skip_pseudo_filesystems_and_list_each_mount_once() {
+        let mounts = "\
+overlay / overlay rw,relatime 0 0
+proc /proc proc rw 0 0
+tmpfs /dev tmpfs rw 0 0
+sysfs /sys sysfs ro 0 0
+cgroup /sys/fs/cgroup cgroup2 ro 0 0
+/dev/sda1 /etc/hosts ext4 rw 0 0
+/dev/sda1 /etc/hosts ext4 rw 0 0
+/dev/sdb1 /data\\040files xfs rw 0 0
+tmpfs /run/secrets tmpfs ro 0 0
+/dev/sdc1 /run/media/usb vfat rw 0 0
+server:/x /mnt/nfs nfs4 rw 0 0
+";
+        assert_eq!(
+            mounted_disks(mounts),
+            ["/", "/etc/hosts", "/data files", "/run/media/usb"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_root_filesystem_reports_space() {
+        let (total, available) = disk_space("/").unwrap();
+        assert!(total > 0 && available <= total);
+        assert!(disk_space("/definitely/not/mounted\u{0}").is_none());
+    }
 }
