@@ -144,26 +144,28 @@ fn parse_cpu_times(text: &str) -> Option<(u64, u64)> {
 // second sample.
 fn cpu_usage_percent() -> f32 {
     static PREVIOUS: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    // Sampled under the lock, so concurrent requests store their samples in reading order.
+    let Ok(mut previous) = PREVIOUS.lock() else {
+        return 0.0;
+    };
     let Some(current) = fs::read_to_string("/proc/stat")
         .ok()
         .and_then(|text| parse_cpu_times(&text))
     else {
         return 0.0;
     };
-    let previous = PREVIOUS
-        .lock()
-        .map(|mut previous| previous.replace(current))
-        .unwrap_or_default();
-    cpu_usage_between(previous.unwrap_or((0, 0)), current)
+    cpu_usage_between(previous.replace(current).unwrap_or((0, 0)), current)
 }
 
+// The kernel may report a smaller iowait than before, so the ratio is clamped to 0-100 as
+// sysinfo does.
 fn cpu_usage_between(previous: (u64, u64), current: (u64, u64)) -> f32 {
     let busy = current.0.saturating_sub(previous.0);
     let total = current.1.saturating_sub(previous.1);
     if total == 0 {
         return 0.0;
     }
-    (busy as f64 / total as f64 * 100.0) as f32
+    (busy as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32
 }
 
 // Mounted filesystems as sysinfo lists them: pseudo and network filesystems, /sys, /proc and /run
@@ -449,6 +451,9 @@ mod tests {
         assert_eq!(parse_cpu_times(stat), Some((170, 990)));
         assert_eq!(cpu_usage_between((170, 990), (270, 1190)), 50.0);
         assert_eq!(cpu_usage_between((170, 990), (170, 990)), 0.0);
+        // iowait fell by 60 jiffies: 100 busy over a total that only grew by 40.
+        assert_eq!(cpu_usage_between((170, 990), (270, 1030)), 100.0);
+        assert_eq!(cpu_usage_between((270, 1030), (170, 990)), 0.0);
     }
 
     #[test]
