@@ -2,7 +2,7 @@
 
 Recorded: 2026-11-26. Expires: 2026-12-26. Owner: backend maintainers.
 
-The current lockfile has 5 RustSec findings (three vulnerabilities, two
+The current lockfile has 3 RustSec findings (one vulnerability, two
 unmaintained crates), down from 48 on 2026-11-26 after the dependency upgrades below.
 The chrono and rsa entries moved to their latest patch versions on 2026-11-30;
 the advisories themselves are unchanged (chrono is unmaintained; rsa is fixed only in
@@ -25,18 +25,16 @@ Reports are retained as the `advisory-report` CI artifact for seven days.
 - [x] Removed zip 3.0.0 (six findings) by dropping utoipa-swagger-ui; Swagger UI
   is embedded from swagger-ui-dist/ (2026-11-30).
 - [x] Upgrade time, tokio and anyhow, and the yanked chacha20/spin (2026-11-30).
-- [ ] crypto-bigint 0.5 and rsa 0.9 come through openidconnect 4.0 and jsonwebtoken's
-  RustCrypto backend. Fixed releases exist (rsa >= 0.10, crypto-bigint >= 0.7.6);
-  the blocker is that those dependents still require the affected major versions.
+- [x] crypto-bigint: openidconnect 4.1 moves to crypto-bigint 0.7, and jsonwebtoken
+  now uses aws-lc-rs instead of its RustCrypto backend (2026-11-30).
+- [ ] rsa 0.9 (RUSTSEC-2023-0071) comes through openidconnect 4.1, which still requires
+  rsa 0.9; the fix is in rsa >= 0.10. Upgrade when openidconnect accepts it.
 - [x] pin-utils and proc-macro-error2 left the tree with semver-compatible updates
   (2026-11-30).
 - [ ] Replace unmaintained chrono and ttf-parser (pdf-extract) when upstream
   alternatives allow.
-- [ ] curve25519-dalek 4.1.3 (RUSTSEC-2026-0620, added 2026-11-30): affects only
-  the AVX-512 backend, which 4.x enables solely with the nightly
-  `curve25519_dalek_backend="unstable_avx512"` cfg. Release builds use stable Rust
-  without it (serial/AVX2 backends, unaffected). Fixed in 5.1, but ed25519-dalek 2
-  (via openidconnect 4.0 and jsonwebtoken) still requires 4.x.
+- [x] curve25519-dalek 4.1.3 (RUSTSEC-2026-0620): gone with ed25519-dalek 3 /
+  curve25519-dalek 5.1 via openidconnect 4.1 and jsonwebtoken on aws-lc-rs (2026-11-30).
 - [ ] Rerun the full workspace and database regressions, prune resolved entries,
   and remove the temporary baseline when the backlog is cleared.
 

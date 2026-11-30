@@ -12,20 +12,6 @@
     },
     {
       "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0387",
-      "package": "crypto-bigint",
-      "version": "0.5.5",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0620",
-      "package": "curve25519-dalek",
-      "version": "4.1.3",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
       "advisory": "RUSTSEC-2023-0071",
       "package": "rsa",
       "version": "0.9.10",
