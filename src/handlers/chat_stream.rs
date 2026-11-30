@@ -95,8 +95,8 @@ use axum::{
 };
 use chrono::Utc;
 use futures_util::StreamExt;
-use num_traits::ToPrimitive;
 use reqwest::StatusCode;
+use rust_decimal::prelude::ToPrimitive;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::{NotSet, Set},

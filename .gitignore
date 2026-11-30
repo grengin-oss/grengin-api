@@ -29,3 +29,7 @@ CLAUDE.md
 !/tests/connectors/*.sh
 !/tests/connectors/*.mjs
 /llm-plugin/HANDOFF.md
+
+# Python bytecode is never committed
+__pycache__/
+*.pyc

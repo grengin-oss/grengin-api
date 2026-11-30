@@ -3,7 +3,7 @@
 
 use std::{fmt, pin::Pin};
 
-use futures_core::Stream;
+use futures_util::Stream;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

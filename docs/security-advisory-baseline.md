@@ -2,8 +2,8 @@
 
 Recorded: 2026-11-26. Expires: 2026-12-26. Owner: backend maintainers.
 
-The current lockfile has 46 RustSec findings (40 vulnerabilities, four
-unmaintained crates, two unsoundness findings) and two yanked versions.
+The current lockfile has 13 RustSec findings (nine vulnerabilities, four
+unmaintained crates), down from 48 on 2026-11-26 after the dependency upgrades below.
 They are tracked exactly in [.github/advisory-baseline.json](../.github/advisory-baseline.json).
 This snapshot is not a reachability assessment, a finding dismissal, or a
 security sign-off. The findings still need remediation before a secure-release claim.
@@ -16,15 +16,20 @@ Reports are retained as the `advisory-report` CI artifact for seven days.
 
 ## Remediation tracking
 
-- [ ] Upgrade network-facing dependencies first: rmcp, h2, rustls,
-  rustls-webpki, webpki-roots, openssl, bytes and url; test stream termination,
-  MCP cancellation, TLS and outbound-address restrictions.
-- [ ] Upgrade untrusted-document/archive parsers: calamine and zip; test extraction
-  limits, malformed inputs and path confinement. Check advisory-specific opt-ins;
-  upgrading alone does not address every zip extraction finding.
-- [ ] Address crypto/runtime findings in crypto-bigint, rsa, time, tokio and anyhow;
-  assess upstream fixes or mitigations where no fixed version is available.
-- [ ] Replace/upgrade unmaintained dependencies and yanked chacha20/spin versions.
+- [x] Upgrade network-facing dependencies first: rmcp, h2, rustls,
+  rustls-webpki, webpki-roots, openssl, bytes and url (2026-11-30).
+- [x] Upgrade calamine (pulls zip 9.4); zip 8.6 findings are gone (2026-11-30).
+- [ ] Remove zip 3.0.0 (six findings), which only utoipa-swagger-ui's vendored
+  assets pull in: serve the Swagger UI without it.
+- [x] Upgrade time, tokio and anyhow, and the yanked chacha20/spin (2026-11-30).
+- [ ] crypto-bigint and rsa come through openidconnect's RSA support; no fixed
+  version exists. Track upstream or drop the dependency.
+- [ ] Replace unmaintained chrono, ttf-parser (pdf-extract), pin-utils and
+  proc-macro-error2 when upstream alternatives allow.
+- [ ] curve25519-dalek 4.1.3 (RUSTSEC-2026-0620, added 2026-11-30): affects only
+  the AVX-512 backend, which 4.x enables solely with the nightly
+  `curve25519_dalek_backend="unstable_avx512"` cfg. Release builds use stable Rust
+  without it (serial/AVX2 backends, unaffected). Upgrade when a fixed release ships.
 - [ ] Rerun the full workspace and database regressions, prune resolved entries,
   and remove the temporary baseline when the backlog is cleared.
 

@@ -39,3 +39,14 @@ unused-allowed-license = "allow"
 crate = "ring"
 expression = "MIT AND ISC AND OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
+
+# Every crate must come from crates.io: no git dependencies or other registries.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[bans]
+# Workspace path dependencies are unversioned on purpose.
+wildcards = "deny"
+allow-wildcard-paths = true
+multiple-versions = "warn"
