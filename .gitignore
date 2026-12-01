@@ -14,6 +14,8 @@ CLAUDE.md
 !/tests/discovery_api.sh
 !/tests/discovery/
 !/tests/discovery/*.mjs
+!/tests/docs/
+!/tests/docs/*.sh
 !/tests/security/
 !/tests/security/*.sh
 !/tests/security/*.mjs

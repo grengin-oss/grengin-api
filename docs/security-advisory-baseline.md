@@ -2,8 +2,10 @@
 
 Recorded: 2026-11-26. Expires: 2026-12-26. Owner: backend maintainers.
 
-The current lockfile has 13 RustSec findings (nine vulnerabilities, four
+The current lockfile has 5 RustSec findings (three vulnerabilities, two
 unmaintained crates), down from 48 on 2026-11-26 after the dependency upgrades below.
+The chrono and rsa entries moved to their latest patch versions on 2026-11-30;
+the advisories themselves are unchanged and still unfixed upstream.
 They are tracked exactly in [.github/advisory-baseline.json](../.github/advisory-baseline.json).
 This snapshot is not a reachability assessment, a finding dismissal, or a
 security sign-off. The findings still need remediation before a secure-release claim.
@@ -19,13 +21,15 @@ Reports are retained as the `advisory-report` CI artifact for seven days.
 - [x] Upgrade network-facing dependencies first: rmcp, h2, rustls,
   rustls-webpki, webpki-roots, openssl, bytes and url (2026-11-30).
 - [x] Upgrade calamine (pulls zip 9.4); zip 8.6 findings are gone (2026-11-30).
-- [ ] Remove zip 3.0.0 (six findings), which only utoipa-swagger-ui's vendored
-  assets pull in: serve the Swagger UI without it.
+- [x] Removed zip 3.0.0 (six findings) by dropping utoipa-swagger-ui; Swagger UI
+  is embedded from swagger-ui-dist/ (2026-11-30).
 - [x] Upgrade time, tokio and anyhow, and the yanked chacha20/spin (2026-11-30).
 - [ ] crypto-bigint and rsa come through openidconnect's RSA support; no fixed
   version exists. Track upstream or drop the dependency.
-- [ ] Replace unmaintained chrono, ttf-parser (pdf-extract), pin-utils and
-  proc-macro-error2 when upstream alternatives allow.
+- [x] pin-utils and proc-macro-error2 left the tree with semver-compatible updates
+  (2026-11-30).
+- [ ] Replace unmaintained chrono and ttf-parser (pdf-extract) when upstream
+  alternatives allow.
 - [ ] curve25519-dalek 4.1.3 (RUSTSEC-2026-0620, added 2026-11-30): affects only
   the AVX-512 backend, which 4.x enables solely with the nightly
   `curve25519_dalek_backend="unstable_avx512"` cfg. Release builds use stable Rust

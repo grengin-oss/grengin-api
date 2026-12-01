@@ -7,7 +7,7 @@
       "kind": "unmaintained",
       "advisory": "RUSTSEC-2026-0543",
       "package": "chrono",
-      "version": "0.4.42",
+      "version": "0.4.45",
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -25,24 +25,10 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
-      "kind": "unmaintained",
-      "advisory": "RUSTSEC-2026-0441",
-      "package": "pin-utils",
-      "version": "0.1.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "unmaintained",
-      "advisory": "RUSTSEC-2026-0173",
-      "package": "proc-macro-error2",
-      "version": "2.0.1",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
       "kind": "vulnerability",
       "advisory": "RUSTSEC-2023-0071",
       "package": "rsa",
-      "version": "0.9.9",
+      "version": "0.9.10",
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
@@ -50,48 +36,6 @@
       "advisory": "RUSTSEC-2026-0192",
       "package": "ttf-parser",
       "version": "0.25.1",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0367",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0368",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0369",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0429",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0545",
-      "package": "zip",
-      "version": "3.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index"
-    },
-    {
-      "kind": "vulnerability",
-      "advisory": "RUSTSEC-2026-0548",
-      "package": "zip",
-      "version": "3.0.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     }
   ]
