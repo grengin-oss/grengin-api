@@ -14,7 +14,7 @@ anyhow = "1.0.100"
 base64 = "0.22"
 axum = "0.8.7"
 chrono = { version = "0.4.42", features = ["serde"] }
-jsonwebtoken = { version = "10.2.0", features = ["rust_crypto"] }
+jsonwebtoken = { version = "10.2.0", default-features = false, features = ["aws_lc_rs"] }
 # Default (native-tls) on purpose: SSO trusts self-signed IdP certificates marked CA:TRUE, which rustls refuses.
 reqwest = { version = "0.12.24", features = ["json"] }
 sea-orm = { version = "1.1.19", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-uuid", "with-chrono", "with-json", "with-rust_decimal"] }
@@ -44,7 +44,6 @@ aes-gcm = "0.10.3"
 sha2 = "0.10.9"
 rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 reqwest-mcp = { package = "reqwest", version = "0.13.2", default-features = false, features = ["json", "stream", "rustls"] }
-sysinfo = { version = "0.37.2", default-features = false, features = ["system", "disk"] }
 calamine = "0.38"
 flate2 = "1"
 pdf-extract = "0.12"
@@ -53,6 +52,8 @@ pdf-extract = "0.12"
 libc = "0.2"
 
 [dev-dependencies]
+# Tests sign RS256 tokens from PEM keys; production code needs no PEM parsing.
+jsonwebtoken = { version = "10.2.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 quick-xml = "0.41"
 foreign-types = "0.3"
 openssl-sys = "0.9"
