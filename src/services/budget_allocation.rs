@@ -3,11 +3,12 @@
 
 use crate::{
     auth::error::AuthError,
+    dto::models::{TeamBudget, TeamBudgetStatus},
     handlers::admin_department_budgets::departments_budget_select,
     models::{departments, usage_logs, users},
 };
 use chrono::{DateTime, Datelike, TimeZone, Utc, Weekday};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, JoinType, QueryFilter,
     QuerySelect, RelationTrait, sea_query::Expr,
@@ -260,61 +261,52 @@ pub async fn sum_department_cost_total(
     Ok(sum.unwrap_or(Decimal::ZERO))
 }
 
-pub async fn refresh_department_budget_available(
-    db: &DatabaseConnection,
-    dept_id: Uuid,
-) -> Result<Decimal, sea_orm::DbErr> {
-    let dept_id = budget_owner_id(db, dept_id).await?;
-    #[derive(Debug, FromQueryResult)]
-    struct DeptBudgetRow {
-        #[sea_orm(from_alias = "budgetAllocated")]
-        budget_allocated: Decimal,
-        #[sea_orm(from_alias = "budgetPeriod")]
-        budget_period: departments::BudgetPeriod,
+pub struct DepartmentBudget {
+    owner: Uuid,
+    allocated: Decimal,
+    distributed: Decimal,
+    used: Decimal,
+    period: departments::BudgetPeriod,
+    resets_at: DateTime<Utc>,
+    action_on_exceed: departments::ActionOnExceed,
+}
+
+impl DepartmentBudget {
+    // What the pool may spend this period: its allocation less what funded sub-departments hold.
+    fn limit(&self) -> Decimal {
+        (self.allocated - self.distributed).max(Decimal::ZERO)
     }
 
-    let Some(dept) = departments::Entity::find()
-        .select_only()
-        .column(departments::Column::BudgetAllocated)
-        .column(departments::Column::BudgetPeriod)
-        .filter(departments::Column::Id.eq(dept_id))
-        .into_model::<DeptBudgetRow>()
-        .one(db)
-        .await?
-    else {
-        return Ok(Decimal::ZERO);
-    };
+    fn available(&self) -> Decimal {
+        (self.limit() - self.used).max(Decimal::ZERO)
+    }
 
-    let now = Utc::now();
-    let (period_start, period_end) = period_bounds(&dept.budget_period, now);
-    let budget_distributed = sum_child_allocations(db, dept_id, None).await?;
-    let budget_used = sum_department_cost_in_range(db, dept_id, period_start, period_end).await?;
-    let budget_available =
-        (dept.budget_allocated - budget_distributed - budget_used).max(Decimal::ZERO);
-
-    departments::Entity::update_many()
-        .col_expr(
-            departments::Column::BudgetAvailable,
-            Expr::val(budget_available).into(),
-        )
-        .filter(departments::Column::Id.eq(dept_id))
-        .exec(db)
-        .await?;
-
-    Ok(budget_available)
+    pub fn team_budget(&self) -> Option<TeamBudget> {
+        let status = match BudgetHealth::classify(self.allocated, self.available()) {
+            BudgetHealth::Unlimited => return None,
+            BudgetHealth::Healthy => TeamBudgetStatus::Healthy,
+            BudgetHealth::Low => TeamBudgetStatus::Low,
+            BudgetHealth::Exhausted => TeamBudgetStatus::Exhausted,
+        };
+        let amount = |value: Decimal| value.to_f64().unwrap_or_default();
+        Some(TeamBudget {
+            period: self.period,
+            limit: amount(self.limit()),
+            used: amount(self.used),
+            remaining: amount(self.available()),
+            resets_at: self.resets_at,
+            status,
+            on_exceed: self.action_on_exceed,
+        })
+    }
 }
 
-pub struct DepartmentBudgetStatus {
-    pub allocated: Decimal,
-    pub available: Decimal,
-    pub action_on_exceed: departments::ActionOnExceed,
-}
-
-pub async fn get_department_budget_status(
+// The budget paying for a department's spend (its nearest funded ancestor), read without saving.
+pub async fn department_budget(
     db: &DatabaseConnection,
     dept_id: Uuid,
-) -> Result<DepartmentBudgetStatus, sea_orm::DbErr> {
-    let dept_id = budget_owner_id(db, dept_id).await?;
+) -> Result<Option<DepartmentBudget>, sea_orm::DbErr> {
+    let owner = budget_owner_id(db, dept_id).await?;
     #[derive(Debug, FromQueryResult)]
     struct DeptBudgetPolicyRow {
         #[sea_orm(from_alias = "budgetAllocated")]
@@ -330,48 +322,105 @@ pub async fn get_department_budget_status(
         .column(departments::Column::BudgetAllocated)
         .column(departments::Column::BudgetPeriod)
         .column(departments::Column::ActionOnExceed)
-        .filter(departments::Column::Id.eq(dept_id))
+        .filter(departments::Column::Id.eq(owner))
         .into_model::<DeptBudgetPolicyRow>()
         .one(db)
         .await?
     else {
+        return Ok(None);
+    };
+
+    let (period_start, period_end) = period_bounds(&dept.budget_period, Utc::now());
+    let distributed = sum_child_allocations(db, owner, None).await?;
+    let used = sum_department_cost_in_range(db, owner, period_start, period_end).await?;
+    Ok(Some(DepartmentBudget {
+        owner,
+        allocated: dept.budget_allocated,
+        distributed,
+        used,
+        period: dept.budget_period,
+        resets_at: period_end,
+        action_on_exceed: dept.action_on_exceed,
+    }))
+}
+
+async fn save_available(
+    db: &DatabaseConnection,
+    budget: &DepartmentBudget,
+) -> Result<Decimal, sea_orm::DbErr> {
+    let available = budget.available();
+    departments::Entity::update_many()
+        .col_expr(
+            departments::Column::BudgetAvailable,
+            Expr::val(available).into(),
+        )
+        .filter(departments::Column::Id.eq(budget.owner))
+        .exec(db)
+        .await?;
+    Ok(available)
+}
+
+pub async fn refresh_department_budget_available(
+    db: &DatabaseConnection,
+    dept_id: Uuid,
+) -> Result<Decimal, sea_orm::DbErr> {
+    match department_budget(db, dept_id).await? {
+        Some(budget) => save_available(db, &budget).await,
+        None => Ok(Decimal::ZERO),
+    }
+}
+
+pub struct DepartmentBudgetStatus {
+    pub allocated: Decimal,
+    pub available: Decimal,
+    pub action_on_exceed: departments::ActionOnExceed,
+}
+
+pub async fn get_department_budget_status(
+    db: &DatabaseConnection,
+    dept_id: Uuid,
+) -> Result<DepartmentBudgetStatus, sea_orm::DbErr> {
+    let Some(budget) = department_budget(db, dept_id).await? else {
         return Ok(DepartmentBudgetStatus {
             allocated: Decimal::ZERO,
             available: Decimal::ZERO,
             action_on_exceed: departments::ActionOnExceed::Warn,
         });
     };
-
-    let now = Utc::now();
-    let (period_start, period_end) = period_bounds(&dept.budget_period, now);
-    let budget_distributed = sum_child_allocations(db, dept_id, None).await?;
-    let budget_used = sum_department_cost_in_range(db, dept_id, period_start, period_end).await?;
-    let budget_available =
-        (dept.budget_allocated - budget_distributed - budget_used).max(Decimal::ZERO);
-
-    departments::Entity::update_many()
-        .col_expr(
-            departments::Column::BudgetAvailable,
-            Expr::val(budget_available).into(),
-        )
-        .filter(departments::Column::Id.eq(dept_id))
-        .exec(db)
-        .await?;
-
+    let available = save_available(db, &budget).await?;
     Ok(DepartmentBudgetStatus {
-        allocated: dept.budget_allocated,
-        available: budget_available,
-        action_on_exceed: dept.action_on_exceed,
+        allocated: budget.allocated,
+        available,
+        action_on_exceed: budget.action_on_exceed,
     })
+}
+
+// The model picker shows the team's shared pool; a lookup failure hides it instead of the models.
+pub async fn team_budget(
+    db: &DatabaseConnection,
+    department_id: Option<Uuid>,
+) -> Option<TeamBudget> {
+    match department_budget(db, department_id?).await {
+        Ok(budget) => budget.as_ref().and_then(DepartmentBudget::team_budget),
+        Err(error) => {
+            eprintln!("team budget lookup error: {error}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BudgetHealth, BudgetNode, budget_spending_members, effective_budget_owner,
-        requested_budget_allocation,
+        BudgetHealth, BudgetNode, DepartmentBudget, budget_spending_members,
+        effective_budget_owner, requested_budget_allocation,
     };
     use crate::auth::error::AuthError;
+    use crate::{
+        dto::models::TeamBudgetStatus,
+        models::departments::{ActionOnExceed, BudgetPeriod},
+    };
+    use chrono::{TimeZone, Utc};
     use rust_decimal::Decimal;
     use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
@@ -529,5 +578,129 @@ mod tests {
     fn budget_above_twenty_percent_is_healthy() {
         assert_eq!(health(100, 21), BudgetHealth::Healthy);
         assert_eq!(health(100, 100), BudgetHealth::Healthy);
+    }
+
+    fn pool(allocated: i64, distributed: i64, used: i64) -> DepartmentBudget {
+        DepartmentBudget {
+            owner: Uuid::new_v4(),
+            allocated: Decimal::from(allocated),
+            distributed: Decimal::from(distributed),
+            used: Decimal::new(used, 2),
+            period: BudgetPeriod::Monthly,
+            resets_at: Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+            action_on_exceed: ActionOnExceed::Block,
+        }
+    }
+
+    #[test]
+    fn an_unlimited_team_shows_no_budget() {
+        assert_eq!(pool(0, 0, 500).team_budget(), None);
+    }
+
+    #[test]
+    fn the_team_budget_excludes_what_funded_sub_departments_hold() {
+        let budget = pool(100, 60, 660).team_budget().unwrap();
+        assert_eq!(
+            (budget.limit, budget.used, budget.remaining),
+            (40.0, 6.6, 33.4)
+        );
+        assert_eq!(budget.status, TeamBudgetStatus::Healthy);
+        assert_eq!(budget.period, BudgetPeriod::Monthly);
+        assert_eq!(
+            budget.resets_at,
+            Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_team_budget_follows_the_chat_gate_thresholds() {
+        assert_eq!(
+            pool(100, 0, 8_500).team_budget().unwrap().status,
+            TeamBudgetStatus::Low
+        );
+        let spent = pool(25, 0, 3_000).team_budget().unwrap();
+        assert_eq!((spent.remaining, spent.used), (0.0, 30.0));
+        assert_eq!(spent.status, TeamBudgetStatus::Exhausted);
+        assert_eq!(spent.on_exceed, ActionOnExceed::Block);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable, migrated database)"]
+    async fn the_model_list_reads_the_team_pool_without_saving_it() {
+        use super::{get_department_budget_status, team_budget};
+        use sea_orm::{ConnectionTrait, Database};
+
+        let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
+        assert!(
+            url.contains("/grengin_security_test"),
+            "refusing a non-test database"
+        );
+        let db = Database::connect(&url).await.expect("test database");
+        let (root, team, funded, unfunded, user) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let department = |id: Uuid, parent: Option<Uuid>, allocated: i64| {
+            let parent = parent.map(|id| format!("'{id}'")).unwrap_or("NULL".into());
+            format!(
+                r#"INSERT INTO departments (id, name, description, path, depth, "parentId", "budgetAllocated", "budgetAvailable", "budgetPeriod", "actionOnExceed", "createdAt", "updatedAt")
+                     VALUES ('{id}', 'budget-test-{id}', '', 'd{}', 0, {parent}, {allocated}, 999, 'monthly', 'block', now(), now());"#,
+                id.simple()
+            )
+        };
+        let spend = |cost: &str, at: &str| {
+            let id = Uuid::new_v4();
+            format!(
+                r#"INSERT INTO usage_logs (id, identifier, "userId", "modelProvider", "modelName", "requestTokens", "responseTokens", "totalTokens", "costUsd", "latencyMs", timestamp, status)
+                     VALUES ('{id}', '{id}', '{user}', 'acme', 'acme-text', 1, 1, 2, {cost}, 1, {at}, 'charged');"#
+            )
+        };
+        db.execute_unprepared(&[
+            department(root, None, 25),
+            department(team, Some(root), 0),
+            department(funded, Some(root), 10),
+            department(unfunded, None, 0),
+            format!(
+                r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "departmentId", "createdAt", "updatedAt", "lastLoginAt")
+                     VALUES ('{user}', 'active', 'budget-{user}@example.invalid', true, false, '{team}', now(), now(), now());"#
+            ),
+            spend("6.60", "now()"),
+            spend("100", "now() - interval '400 days'"),
+        ]
+        .concat())
+        .await
+        .expect("fixture rows");
+
+        let budget = team_budget(&db, Some(team)).await.expect("inherited pool");
+        assert_eq!(
+            (budget.limit, budget.used, budget.remaining),
+            (15.0, 6.6, 8.4)
+        );
+        assert_eq!(budget.status, TeamBudgetStatus::Healthy);
+        assert_eq!(budget.on_exceed, ActionOnExceed::Block);
+        assert!(budget.resets_at > Utc::now());
+        assert_eq!(team_budget(&db, Some(unfunded)).await, None);
+        assert_eq!(team_budget(&db, None).await, None);
+
+        let saved =
+            format!(r#"SELECT "budgetAvailable"::text FROM departments WHERE id = '{root}'"#);
+        let available = || async {
+            db.query_one(sea_orm::Statement::from_string(
+                db.get_database_backend(),
+                saved.clone(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index::<String>(0)
+            .unwrap()
+        };
+        assert_eq!(available().await, "999.00");
+        let gate = get_department_budget_status(&db, team).await.unwrap();
+        assert_eq!(gate.available, Decimal::new(840, 2));
+        assert_eq!(available().await, "8.40");
     }
 }

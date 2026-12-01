@@ -14,6 +14,7 @@ use crate::{
     dto::models::{ModelInfo, ModelsQuery, ModelsResponse, ProviderInfo},
     models::{ai_engines, users},
     services::{
+        budget_allocation::team_budget,
         chat_attachments::global_attachments,
         chat_stream_helpers::is_model_whitelisted,
         department_policies::{effective_allowed_models, model_policy_key},
@@ -223,6 +224,11 @@ pub async fn get_list_models(
     }
     sort_models_newest_first(&mut filtered_providers);
     localize(&mut filtered_providers, query.locale.as_deref());
+    let budget = team_budget(
+        &app_state.database,
+        user.as_ref().and_then(|user| user.department_id),
+    )
+    .await;
     (
         status,
         Json(ModelsResponse {
@@ -230,6 +236,7 @@ pub async fn get_list_models(
             global_attachments: global_attachments(&app_state.settings.attachments),
             specialties: picker.specialties(),
             price_tiers: picker.price_tiers(),
+            budget,
         }),
     )
 }

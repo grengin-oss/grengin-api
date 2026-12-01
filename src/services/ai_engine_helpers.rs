@@ -75,6 +75,7 @@ fn models_response(app_state: &SharedState, cache: ProvidersCache) -> ModelsResp
         price_tiers: cache.picker.price_tiers(),
         providers: cache.providers,
         global_attachments: global_attachments(&app_state.settings.attachments),
+        budget: None,
     }
 }
 

@@ -69,7 +69,8 @@ use crate::dto::me::MeDepartmentUsersResponse;
 use crate::dto::me::MetadataResponse;
 use crate::dto::me::UpdateMetadataRequest;
 use crate::dto::models::{
-    GlobalAttachments, ModelInfo, PriceTierInfo, ProviderInfo, SpecialtyInfo,
+    GlobalAttachments, ModelInfo, PriceTierInfo, ProviderInfo, SpecialtyInfo, TeamBudget,
+    TeamBudgetStatus,
 };
 use crate::dto::notifications::{
     NotificationDto, NotificationsListQuery, NotificationsListResponse,
@@ -379,6 +380,8 @@ use utoipa::OpenApi;
             GlobalAttachments,
             SpecialtyInfo,
             PriceTierInfo,
+            TeamBudget,
+            TeamBudgetStatus,
             AIEngineValidation,
             AIEngineModels,
             AiModel,

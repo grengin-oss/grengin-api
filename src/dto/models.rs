@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use utoipa::{IntoParams, ToSchema};
+
+use crate::models::departments::{ActionOnExceed, BudgetPeriod};
 
 #[derive(Serialize, Deserialize, Clone, ToSchema, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -19,6 +22,32 @@ pub struct ModelsResponse {
     pub global_attachments: GlobalAttachments,
     pub specialties: Vec<SpecialtyInfo>,
     pub price_tiers: Vec<PriceTierInfo>,
+    // Absent when the user's team has no budget (unlimited) or belongs to no department.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TeamBudget>,
+}
+
+#[derive(Serialize, Clone, Copy, ToSchema, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamBudgetStatus {
+    Healthy,
+    Low,
+    Exhausted,
+}
+
+// The team's shared pool for the current period, in USD.
+#[derive(Serialize, Clone, ToSchema, PartialEq, Debug)]
+pub struct TeamBudget {
+    pub period: BudgetPeriod,
+    #[schema(example = 25.0)]
+    pub limit: f64,
+    #[schema(example = 6.6)]
+    pub used: f64,
+    #[schema(example = 18.4)]
+    pub remaining: f64,
+    pub resets_at: DateTime<Utc>,
+    pub status: TeamBudgetStatus,
+    pub on_exceed: ActionOnExceed,
 }
 
 #[derive(Deserialize, IntoParams, ToSchema)]
