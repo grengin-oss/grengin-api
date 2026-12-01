@@ -4,7 +4,7 @@
 # glibc (Debian 12) instead of static musl: the runtime image below ships the same glibc 2.36
 # and receives Debian security updates when the image is rebuilt, instead of a libc frozen
 # into the binary.
-FROM rust:1.91-bookworm AS builder
+FROM rust:1.91-bookworm@sha256:c1e5f19e773b7878c3f7a805dd00a495e747acbdc76fb2337a4ebf0418896b33 AS builder
 ARG TARGETARCH
 ARG CARGO_BUILD_JOBS=2
 

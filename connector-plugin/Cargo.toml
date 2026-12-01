@@ -1,6 +1,7 @@
 [package]
 name = "connector-plugin"
 version = "0.6.0"
+publish = false
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/grengin-oss/grengin-api"
@@ -25,7 +26,7 @@ chrono = { version = "0.4.42", features = ["serde"] }
 oauth2 = { version = "5.0.0", features = ["reqwest"] }
 openidconnect = "4.0.1"
 reqwest-mcp = { package = "reqwest", version = "0.13.2", default-features = false, features = ["json", "stream", "rustls"] }
-rmcp = { version = "3.8.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 sha2 = "0.10.9"
 tokio = { version = "1.48", features = ["full"] }
 uuid = { version = "1.18", features = ["v4", "serde"] }

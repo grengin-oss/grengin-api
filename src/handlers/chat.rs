@@ -30,8 +30,8 @@ use axum::{
     extract::{Path, Query, State},
 };
 use chrono::Utc;
-use num_traits::cast::ToPrimitive;
 use reqwest::StatusCode;
+use rust_decimal::prelude::ToPrimitive;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, Iterable, Order,
     PaginatorTrait as _, QueryFilter, QueryOrder, QuerySelect,
