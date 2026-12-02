@@ -664,9 +664,15 @@ fn resolve_access_from_rules(
                 let is_direct = dept_id == user_dept_id;
                 if is_direct || (rule.inherit_departments && is_path_within_scope(path, user_path))
                 {
-                    match best_rule {
-                        Some((_, current_depth)) if current_depth >= *depth => {}
-                        _ => best_rule = Some((rule, *depth)),
+                    // The deepest department wins; between rules for the same department the
+                    // newest wins, as for user rules, so the outcome never depends on row order.
+                    let replaces = best_rule.is_none_or(|(current, current_depth)| {
+                        *depth > current_depth
+                            || (*depth == current_depth
+                                && (rule.created_at, rule.id) > (current.created_at, current.id))
+                    });
+                    if replaces {
+                        best_rule = Some((rule, *depth));
                     }
                 }
             }
@@ -1672,6 +1678,53 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn the_newest_rule_wins_between_rules_for_the_same_department() {
+        let department = Uuid::new_v4();
+        let context = McpAccessContext {
+            user_id: Uuid::new_v4(),
+            department_id: Some(department),
+            department_path: Some("dept".to_string()),
+            department_depth: Some(0),
+            role_ids: HashSet::new(),
+            role_names: HashSet::new(),
+            is_admin: false,
+        };
+        let departments = HashMap::from([(
+            department,
+            DepartmentPath {
+                id: department,
+                path: "dept".to_string(),
+                depth: 0,
+            },
+        )]);
+        let rule = |permission, minutes_ago| mcp_access_policies::Model {
+            id: Uuid::new_v4(),
+            target_type: McpAccessTarget::Server,
+            server_id: Some(Uuid::nil()),
+            tool_id: None,
+            access_type: McpAccessType::Department,
+            permission,
+            role_id: None,
+            role_name: None,
+            department_id: Some(department),
+            user_id: None,
+            inherit_departments: true,
+            inherit_from_server: None,
+            created_at: Utc::now() - Duration::minutes(minutes_ago),
+            created_by: None,
+        };
+        let older_full = rule(McpPermission::Full, 10);
+        let newer_denied = rule(McpPermission::Denied, 1);
+        for rules in [
+            vec![older_full.clone(), newer_denied.clone()],
+            vec![newer_denied.clone(), older_full.clone()],
+        ] {
+            let resolved = resolve_access_from_rules(&context, &rules, &departments).unwrap();
+            assert_eq!(resolved.permission, McpPermission::Denied);
+        }
     }
 
     #[test]
