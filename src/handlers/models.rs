@@ -149,7 +149,7 @@ pub async fn get_list_models(
             Ok(models) => models,
             Err(error) => {
                 eprintln!(
-                    "provider plugin model listing failed: {}",
+                    "provider plugin model listing failed for {provider_key}: {}",
                     crate::services::provider_chat::provider_error_class(&error)
                 );
                 continue;
