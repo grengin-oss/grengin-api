@@ -34,8 +34,7 @@ use crate::{
         auth_audit::{build_audit_payload, record_auth_event},
         authorization::{AuthorizationService, PermissionScopeMode},
         mcp_access::{
-            DelegatedRule, ensure_delegation_allowed, ensure_rule_removal_allowed,
-            resolve_role_reference,
+            DelegatedRule, ensure_rule_removal_allowed, insert_server_rule, resolve_role_reference,
         },
         mcp_helpers::build_access_rule_dtos,
     },
@@ -304,20 +303,6 @@ pub async fn create_mcp_access_rule(
             AuthError::DbTimeout
         })?
         .ok_or(AuthError::ResourceNotFound)?;
-    if req.access_type != McpAccessType::Role {
-        ensure_delegation_allowed(
-            &app_state.database,
-            claims.user_id,
-            &server,
-            &DelegatedRule {
-                access_type: req.access_type,
-                user_id: req.user_id,
-                department_id: req.department_id,
-                permission: req.permission,
-            },
-        )
-        .await?;
-    }
 
     let target_user_id = if req.access_type == McpAccessType::User {
         Some(req.user_id.ok_or(AuthError::ResourceNotFound)?)
@@ -397,10 +382,20 @@ pub async fn create_mcp_access_rule(
         created_at: Set(now),
     };
 
-    let inserted = rule.insert(&app_state.database).await.map_err(|e| {
-        eprintln!("mcp rule insert error: {e}");
-        AuthError::DbTimeout
-    })?;
+    let delegated = (req.access_type != McpAccessType::Role).then_some(DelegatedRule {
+        access_type: req.access_type,
+        user_id: req.user_id,
+        department_id: req.department_id,
+        permission: req.permission,
+    });
+    let inserted = insert_server_rule(
+        &app_state.database,
+        claims.user_id,
+        server.id,
+        delegated.as_ref(),
+        rule,
+    )
+    .await?;
 
     if let Some(payload) = build_audit_payload(McpAccessRuleCreatedPayload {
         rule_id,
