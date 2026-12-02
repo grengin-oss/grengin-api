@@ -114,11 +114,23 @@ pub async fn prepare_storage_root(root: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+// The chat refuses attachments over the configured size, so refuse them at upload instead of
+// storing a file that can never be sent.
+fn ensure_upload_within_limit(bytes: &[u8], max_file_bytes: u64) -> Result<(), AppError> {
+    if bytes.len() as u64 > max_file_bytes {
+        return Err(AppError::ValidationInvalidField {
+            field: "attachment.file",
+        });
+    }
+    Ok(())
+}
+
 pub async fn store_uploaded_file(
     db: &DatabaseConnection,
     root: &Path,
     user_id: Uuid,
     request: FileUploadRequest,
+    max_file_bytes: u64,
 ) -> Result<files::Model, AppError> {
     let file_name = safe_file_name(&request.attachment.name)
         .ok_or(AppError::ValidationEmptyField {
@@ -126,6 +138,7 @@ pub async fn store_uploaded_file(
         })?
         .to_string();
     let bytes = request.attachment.file.unwrap_or_default();
+    ensure_upload_within_limit(&bytes, max_file_bytes)?;
     let (bytes, content_sha256) = tokio::task::spawn_blocking(move || {
         let content_sha256 = sha256_hex(&bytes);
         (bytes, content_sha256)
@@ -524,15 +537,27 @@ async fn contained_stored_path(root: &Path, model: &files::Model) -> Result<Path
 #[cfg(test)]
 mod tests {
     use super::{
-        FileWrite, MAX_FILE_NAME_BYTES, StorageCategory, UPLOAD_LOCK_SQL, is_within_root,
-        link_or_write_file, new_file_path, prepare_storage_root, read_model_bytes, safe_file_name,
-        sha256_hex, store_file_bytes_with, write_file_atomically,
+        FileWrite, MAX_FILE_NAME_BYTES, StorageCategory, UPLOAD_LOCK_SQL,
+        ensure_upload_within_limit, is_within_root, link_or_write_file, new_file_path,
+        prepare_storage_root, read_model_bytes, safe_file_name, sha256_hex, store_file_bytes_with,
+        write_file_atomically,
     };
     use crate::models::files::{ActiveModel, FileUploadStatus, Model};
     use chrono::Utc;
     use std::path::{Path, PathBuf};
     use tokio::fs;
     use uuid::Uuid;
+
+    #[test]
+    fn uploads_over_the_attachment_limit_are_refused() {
+        assert!(ensure_upload_within_limit(&[0; 10], 10).is_ok());
+        assert!(matches!(
+            ensure_upload_within_limit(&[0; 11], 10),
+            Err(crate::error::AppError::ValidationInvalidField {
+                field: "attachment.file"
+            })
+        ));
+    }
 
     #[tokio::test]
     async fn staged_files_need_no_database_and_missing_bytes_are_distinct_from_root_failure() {
@@ -919,12 +944,19 @@ mod tests {
             },
         };
         let (first, second) = tokio::join!(
-            store_uploaded_file(&db, &root, owner, make_request("alpha.txt", "text/plain")),
             store_uploaded_file(
                 &db,
                 &root,
                 owner,
-                make_request("renamed.bin", "application/octet-stream")
+                make_request("alpha.txt", "text/plain"),
+                u64::MAX
+            ),
+            store_uploaded_file(
+                &db,
+                &root,
+                owner,
+                make_request("renamed.bin", "application/octet-stream"),
+                u64::MAX
             )
         );
         let first = first.expect("first upload");
@@ -952,6 +984,7 @@ mod tests {
             &root,
             Uuid::new_v4(),
             make_request("other.txt", "text/plain"),
+            u64::MAX,
         )
         .await
         .expect("other user upload");
