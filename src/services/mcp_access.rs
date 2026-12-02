@@ -343,13 +343,40 @@ async fn overrides_another_creator<C: ConnectionTrait>(
     )
 }
 
-// Rule changes for one server queue on its row, the same lock replace_server_access takes, and a
-// delegator is checked on that locked transaction: a rule someone else commits while this one waits
-// is seen by the check instead of being outranked by the rule inserted after it.
+// The permission a caller needs to add a server rule: org-wide MCP admin for role rules, delegate
+// rights over the target's department otherwise. Checked before queueing and again once locked.
+pub struct RuleAuthority {
+    pub permission: &'static str,
+    pub department_scope: Option<Uuid>,
+}
+
+impl RuleAuthority {
+    pub async fn ensure<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        actor_id: Uuid,
+        server_id: Uuid,
+    ) -> Result<(), AuthError> {
+        AuthorizationService::new(db)
+            .ensure_permission(
+                actor_id,
+                self.permission,
+                self.department_scope,
+                PermissionScopeMode::RequireOrgWide,
+                Some(server_id),
+            )
+            .await
+    }
+}
+
+// Rule changes for one server queue on its row, the same lock replace_server_access takes, and the
+// caller's rights and a delegator's ceiling are checked on that locked transaction: a revocation or a
+// rule someone else commits while this one waits is seen instead of being outrun by the insert.
 pub async fn insert_server_rule(
     db: &DatabaseConnection,
     actor_id: Uuid,
     server_id: Uuid,
+    authority: &RuleAuthority,
     delegated: Option<&DelegatedRule>,
     rule: mcp_access_policies::ActiveModel,
 ) -> Result<mcp_access_policies::Model, AuthError> {
@@ -360,6 +387,7 @@ pub async fn insert_server_rule(
         .await
         .map_err(|_| AuthError::DbTimeout)?
         .ok_or(AuthError::ResourceNotFound)?;
+    authority.ensure(&txn, actor_id, server_id).await?;
     if let Some(delegated) = delegated {
         ensure_delegation_allowed(&txn, actor_id, &server, delegated).await?;
     }
@@ -1164,6 +1192,63 @@ mod tests {
         );
     }
 
+    // Gives the user an org-wide custom role holding mcp_servers:delegate; returns the role and the
+    // assignment so the caller can revoke and clean up.
+    async fn grant_delegate_role(db: &DatabaseConnection, user: Uuid) -> (Uuid, Uuid) {
+        use sea_orm::ConnectionTrait;
+        let (role, assignment) = (Uuid::new_v4(), Uuid::new_v4());
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO roles (id, name, "isSystem", "createdAt", "updatedAt")
+                 VALUES ('{role}', 'mcp-delegate-{role}', false, now(), now());
+               INSERT INTO role_permissions ("roleId", "permissionId")
+                 SELECT '{role}', id FROM permissions WHERE domain = 'mcp_servers' AND action = 'delegate';
+               INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                 VALUES ('{assignment}', '{user}', '{role}', NULL, '{user}', now(), now());"#
+        ))
+        .await
+        .expect("delegate role");
+        (role, assignment)
+    }
+
+    fn delegated_user_rule(
+        server: Uuid,
+        delegator: Uuid,
+        target: Uuid,
+    ) -> (
+        RuleAuthority,
+        DelegatedRule,
+        mcp_access_policies::ActiveModel,
+    ) {
+        (
+            RuleAuthority {
+                permission: crate::auth::permissions::PERMISSION_MCP_DELEGATE,
+                department_scope: None,
+            },
+            DelegatedRule {
+                access_type: McpAccessType::User,
+                user_id: Some(target),
+                department_id: None,
+                permission: McpPermission::Full,
+            },
+            mcp_access_policies::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                target_type: Set(McpAccessTarget::Server),
+                server_id: Set(Some(server)),
+                tool_id: Set(None),
+                access_type: Set(McpAccessType::User),
+                permission: Set(McpPermission::Full),
+                role_id: Set(None),
+                role_name: Set(None),
+                department_id: Set(None),
+                user_id: Set(Some(target)),
+                inherit_departments: Set(true),
+                inherit_from_server: Set(None),
+                created_at: Set(Utc::now()),
+                created_by: Set(Some(delegator)),
+            },
+        )
+    }
+
     // Runs on the disposable security-test database: an admin's deny is committed while a
     // delegator's grant for the same user waits on the server row, and the grant must then be refused.
     #[tokio::test(flavor = "multi_thread")]
@@ -1187,6 +1272,7 @@ mod tests {
         ))
         .await
         .expect("fixture rows");
+        let (role, _) = grant_delegate_role(&db, delegator).await;
 
         let mut options = ConnectOptions::new(url);
         options
@@ -1218,35 +1304,10 @@ mod tests {
             .await
             .expect("admin deny under the server lock");
         let granting = tokio::spawn(async move {
-            insert_server_rule(
-                &pool,
-                delegator,
-                server,
-                Some(&DelegatedRule {
-                    access_type: McpAccessType::User,
-                    user_id: Some(target),
-                    department_id: None,
-                    permission: McpPermission::Full,
-                }),
-                mcp_access_policies::ActiveModel {
-                    id: Set(Uuid::new_v4()),
-                    target_type: Set(McpAccessTarget::Server),
-                    server_id: Set(Some(server)),
-                    tool_id: Set(None),
-                    access_type: Set(McpAccessType::User),
-                    permission: Set(McpPermission::Full),
-                    role_id: Set(None),
-                    role_name: Set(None),
-                    department_id: Set(None),
-                    user_id: Set(Some(target)),
-                    inherit_departments: Set(true),
-                    inherit_from_server: Set(None),
-                    created_at: Set(Utc::now()),
-                    created_by: Set(Some(delegator)),
-                },
-            )
-            .await
-            .map(|_| ())
+            let (authority, delegated, rule) = delegated_user_rule(server, delegator, target);
+            insert_server_rule(&pool, delegator, server, &authority, Some(&delegated), rule)
+                .await
+                .map(|_| ())
         });
         let mut waiting = false;
         for _ in 0..250 {
@@ -1272,7 +1333,8 @@ mod tests {
             .unwrap();
         db.execute_unprepared(&format!(
             r#"DELETE FROM mcp_access_policies WHERE "serverId" = '{server}'; DELETE FROM mcp_servers WHERE id = '{server}';
-               DELETE FROM users WHERE id IN ('{creator}', '{delegator}', '{target}');"#
+               DELETE FROM user_role_assignments WHERE "roleId" = '{role}'; DELETE FROM role_permissions WHERE "roleId" = '{role}';
+               DELETE FROM roles WHERE id = '{role}'; DELETE FROM users WHERE id IN ('{creator}', '{delegator}', '{target}');"#
         ))
         .await
         .expect("cleanup");
@@ -1284,6 +1346,101 @@ mod tests {
             delegated_rules.is_empty(),
             "a refused grant must not be inserted"
         );
+    }
+
+    // Runs on the disposable security-test database: the caller loses the right to delegate while
+    // the rule waits on the server row, and the rule must then be refused.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_delegate_right_revoked_while_a_rule_waits_is_honoured() {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database, Statement, TransactionTrait};
+        let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
+        assert!(
+            url.contains("/grengin_security_test"),
+            "refusing a non-test database"
+        );
+        let db = Database::connect(&url).await.expect("test database");
+        let [delegator, target, server] = std::array::from_fn(|_| Uuid::new_v4());
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                 VALUES ('{delegator}', 'active', 'd-{delegator}@example.invalid', true, false, now(), now(), now()),
+                        ('{target}', 'active', 't-{target}@example.invalid', true, false, now(), now(), now());
+               INSERT INTO mcp_servers (id, name, "transportType", "connectionConfig", enabled, "toolCount", "defaultAccess", "createdAt", "updatedAt")
+                 VALUES ('{server}', 'Delegate revocation fixture', 'http', '{{}}', true, 0, 'all_users', now(), now());"#
+        ))
+        .await
+        .expect("fixture rows");
+        let (role, assignment) = grant_delegate_role(&db, delegator).await;
+
+        let mut options = ConnectOptions::new(url);
+        options
+            .max_connections(1)
+            .min_connections(0)
+            .sqlx_logging(false);
+        let pool = Database::connect(options)
+            .await
+            .expect("single-connection pool");
+        let pid: i32 = pool
+            .query_one(Statement::from_string(
+                pool.get_database_backend(),
+                "SELECT pg_backend_pid() AS pid".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "pid")
+            .unwrap();
+        let holder = db.begin().await.expect("holder transaction");
+        holder
+            .execute_unprepared(&format!(
+                "SELECT id FROM mcp_servers WHERE id = '{server}' FOR UPDATE"
+            ))
+            .await
+            .expect("hold the server row");
+        let granting = tokio::spawn(async move {
+            let (authority, delegated, rule) = delegated_user_rule(server, delegator, target);
+            insert_server_rule(&pool, delegator, server, &authority, Some(&delegated), rule)
+                .await
+                .map(|_| ())
+        });
+        let mut waiting = false;
+        for _ in 0..250 {
+            // PostgreSQL's lock-wait state makes this interleaving independent of task scheduling.
+            let row = db.query_one(Statement::from_sql_and_values(db.get_database_backend(), "SELECT COALESCE(wait_event_type = 'Lock', false) AS waiting FROM pg_stat_activity WHERE pid = $1", [pid.into()])).await.unwrap().unwrap();
+            if row.try_get::<bool>("", "waiting").unwrap() {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(waiting, "the rule must queue on the server row");
+        db.execute_unprepared(&format!(
+            "DELETE FROM user_role_assignments WHERE id = '{assignment}'"
+        ))
+        .await
+        .expect("revoke the delegate right");
+        holder.commit().await.expect("release the server row");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), granting)
+            .await
+            .expect("the rule finishes")
+            .expect("rule task");
+        let inserted = mcp_access_policies::Entity::find()
+            .filter(mcp_access_policies::Column::ServerId.eq(server))
+            .all(&db)
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!(
+            r#"DELETE FROM mcp_access_policies WHERE "serverId" = '{server}'; DELETE FROM mcp_servers WHERE id = '{server}';
+               DELETE FROM role_permissions WHERE "roleId" = '{role}'; DELETE FROM roles WHERE id = '{role}';
+               DELETE FROM users WHERE id IN ('{delegator}', '{target}');"#
+        ))
+        .await
+        .expect("cleanup");
+        assert!(
+            matches!(result, Err(AuthError::PermissionDenied)),
+            "{result:?}"
+        );
+        assert!(inserted.is_empty(), "a refused rule must not be inserted");
     }
 
     // Runs on the disposable security-test database. With a two-connection pool, three replacements
