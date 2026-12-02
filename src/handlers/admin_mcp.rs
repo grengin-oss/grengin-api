@@ -18,7 +18,7 @@ use crate::{
     auth::{
         claims::Claims,
         error::{AuthError, Error},
-        permissions::{PERMISSION_MCP_ADMIN, PERMISSION_MCP_DELEGATE, PERMISSION_MCP_VIEW},
+        permissions::{PERMISSION_MCP_ADMIN, PERMISSION_MCP_VIEW},
     },
     dto::admin_mcp::{
         McpAccessDefault, McpAccessDefaultChangedPayload, McpAccessRuleCreatedPayload,
@@ -34,7 +34,7 @@ use crate::{
         auth_audit::{build_audit_payload, record_auth_event},
         authorization::{AuthorizationService, PermissionScopeMode},
         mcp_access::{
-            ensure_delegation_allowed, ensure_rule_removal_allowed, resolve_role_reference,
+            AccessRuleChange, delete_server_rule, insert_server_rule, resolve_role_reference,
         },
         mcp_helpers::build_access_rule_dtos,
     },
@@ -252,48 +252,15 @@ pub async fn create_mcp_access_rule(
     Path(server_id): Path<Uuid>,
     Json(req): Json<McpAccessRuleRequest>,
 ) -> Result<(StatusCode, Json<McpAccessRule>), AuthError> {
-    let authz = AuthorizationService::new(&app_state.database);
-
-    let mut target_department_scope: Option<Uuid> = None;
-    match req.access_type {
-        McpAccessType::Role => {
-            authz
-                .ensure_permission(
-                    claims.user_id,
-                    PERMISSION_MCP_ADMIN,
-                    None,
-                    PermissionScopeMode::RequireOrgWide,
-                    Some(server_id),
-                )
-                .await?;
-        }
-        McpAccessType::User | McpAccessType::Department => {
-            if req.access_type == McpAccessType::User {
-                let user_id = req.user_id.ok_or(AuthError::ResourceNotFound)?;
-                let user = users::Entity::find_by_id(user_id)
-                    .one(&app_state.database)
-                    .await
-                    .map_err(|e| {
-                        eprintln!("user lookup error: {e}");
-                        AuthError::DbTimeout
-                    })?
-                    .ok_or(AuthError::ResourceNotFound)?;
-                target_department_scope = user.department_id;
-            } else if req.access_type == McpAccessType::Department {
-                target_department_scope = req.department_id;
-            }
-
-            authz
-                .ensure_permission(
-                    claims.user_id,
-                    PERMISSION_MCP_DELEGATE,
-                    target_department_scope,
-                    PermissionScopeMode::RequireOrgWide,
-                    Some(server_id),
-                )
-                .await?;
-        }
-    }
+    let change = AccessRuleChange {
+        access_type: req.access_type,
+        user_id: req.user_id,
+        department_id: req.department_id,
+        permission: req.permission,
+    };
+    change
+        .ensure_authorized(&app_state.database, claims.user_id, server_id)
+        .await?;
 
     let server = mcp_servers::Entity::find_by_id(server_id)
         .one(&app_state.database)
@@ -303,10 +270,6 @@ pub async fn create_mcp_access_rule(
             AuthError::DbTimeout
         })?
         .ok_or(AuthError::ResourceNotFound)?;
-    if req.access_type != McpAccessType::Role {
-        ensure_delegation_allowed(&app_state.database, claims.user_id, &server, req.permission)
-            .await?;
-    }
 
     let target_user_id = if req.access_type == McpAccessType::User {
         Some(req.user_id.ok_or(AuthError::ResourceNotFound)?)
@@ -386,10 +349,14 @@ pub async fn create_mcp_access_rule(
         created_at: Set(now),
     };
 
-    let inserted = rule.insert(&app_state.database).await.map_err(|e| {
-        eprintln!("mcp rule insert error: {e}");
-        AuthError::DbTimeout
-    })?;
+    let inserted = insert_server_rule(
+        &app_state.database,
+        claims.user_id,
+        server.id,
+        &change,
+        rule,
+    )
+    .await?;
 
     if let Some(payload) = build_audit_payload(McpAccessRuleCreatedPayload {
         rule_id,
@@ -466,7 +433,7 @@ pub async fn create_mcp_access_rule(
         }
     };
 
-    let _ = authz
+    let _ = AuthorizationService::new(&app_state.database)
         .recompute_effective_permissions_for_users(&affected_users)
         .await;
 
@@ -498,70 +465,7 @@ pub async fn delete_mcp_access_rule(
     State(app_state): State<SharedState>,
     Path((server_id, rule_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AuthError> {
-    let authz = AuthorizationService::new(&app_state.database);
-
-    let rule = mcp_access_policies::Entity::find_by_id(rule_id)
-        .one(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("mcp rule lookup error: {e}");
-            AuthError::DbTimeout
-        })?
-        .ok_or(AuthError::ResourceNotFound)?;
-
-    if rule.target_type != McpAccessTarget::Server || rule.server_id != Some(server_id) {
-        return Err(AuthError::ResourceNotFound);
-    }
-
-    if rule.access_type == McpAccessType::Role {
-        authz
-            .ensure_permission(
-                claims.user_id,
-                PERMISSION_MCP_ADMIN,
-                None,
-                PermissionScopeMode::RequireOrgWide,
-                Some(server_id),
-            )
-            .await?;
-    } else {
-        let target_department_id = match rule.access_type {
-            McpAccessType::User => {
-                let Some(user_id) = rule.user_id else {
-                    return Err(AuthError::ResourceNotFound);
-                };
-                let user = users::Entity::find_by_id(user_id)
-                    .one(&app_state.database)
-                    .await
-                    .map_err(|e| {
-                        eprintln!("user lookup error: {e}");
-                        AuthError::DbTimeout
-                    })?
-                    .ok_or(AuthError::ResourceNotFound)?;
-                user.department_id
-            }
-            McpAccessType::Department => rule.department_id,
-            McpAccessType::Role => None,
-        };
-
-        authz
-            .ensure_permission(
-                claims.user_id,
-                PERMISSION_MCP_DELEGATE,
-                target_department_id,
-                PermissionScopeMode::RequireOrgWide,
-                Some(server_id),
-            )
-            .await?;
-        ensure_rule_removal_allowed(&app_state.database, claims.user_id, &rule).await?;
-    }
-
-    mcp_access_policies::Entity::delete_by_id(rule_id)
-        .exec(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("mcp rule delete error: {e}");
-            AuthError::DbTimeout
-        })?;
+    let rule = delete_server_rule(&app_state.database, claims.user_id, server_id, rule_id).await?;
 
     if let Some(payload) = build_audit_payload(McpAccessRuleDeletedPayload { rule_id, server_id }) {
         let _ = record_auth_event(
@@ -660,7 +564,7 @@ pub async fn delete_mcp_access_rule(
         }
     };
 
-    let _ = authz
+    let _ = AuthorizationService::new(&app_state.database)
         .recompute_effective_permissions_for_users(&affected_users)
         .await;
 

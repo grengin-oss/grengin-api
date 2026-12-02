@@ -97,7 +97,7 @@ pub fn department_budget_gate(
     available: Decimal,
     action_on_exceed: &ActionOnExceed,
 ) -> DepartmentBudgetGate {
-    if BudgetHealth::classify(allocated, available) != BudgetHealth::Exhausted {
+    if !BudgetHealth::is_exhausted(allocated, available) {
         return DepartmentBudgetGate::Open;
     }
     match action_on_exceed {

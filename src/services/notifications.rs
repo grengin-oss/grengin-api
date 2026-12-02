@@ -20,7 +20,7 @@ use crate::{
         departments, notifications, permissions, role_permissions, roles, user_role_assignments,
         users::{self, UserStatus},
     },
-    services::budget_allocation::{BudgetHealth, period_bounds},
+    services::budget_allocation::{BudgetHealth, period_bounds, sum_child_allocations},
     state::SharedState,
 };
 
@@ -87,7 +87,14 @@ pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Res
 
     let budget_available = dept.budget_available;
     let budget_allocated = dept.budget_allocated;
-    let kind = match BudgetHealth::classify(budget_allocated, budget_available) {
+    let budget_distributed = sum_child_allocations(&state.database, department_id, None)
+        .await
+        .map_err(|e| {
+            eprintln!("department child allocation lookup error: {e}");
+            AppError::DbTimeout
+        })?;
+    let kind = match BudgetHealth::classify(budget_allocated, budget_distributed, budget_available)
+    {
         BudgetHealth::Exhausted => BUDGET_EXHAUSTED_KIND,
         BudgetHealth::Low => BUDGET_LOW_KIND,
         BudgetHealth::Unlimited | BudgetHealth::Healthy => return Ok(()),
@@ -136,7 +143,8 @@ pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Res
         ),
         _ => (
             format!("Budget low for {}", dept.name),
-            "Department budget has fallen below 20% for the current period.".to_string(),
+            "The department has 20% or less of its own budget left for the current period."
+                .to_string(),
         ),
     };
 
@@ -144,6 +152,7 @@ pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Res
         "department_id": department_id,
         "budget_allocated": budget_allocated.to_string(),
         "budget_available": budget_available.to_string(),
+        "budget_distributed": budget_distributed.to_string(),
         "budget_period": dept.budget_period,
         "action_on_exceed": dept.action_on_exceed,
         "kind": kind,
