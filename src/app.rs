@@ -17,7 +17,7 @@ use crate::{
         audit_logs::spawn_audit_log_retention_worker, auth_session::SessionGuard,
         connectors_helpers::spawn_deleted_connector_cleanup,
         deployment_health::load_deployment_health, file_storage::prepare_storage_root,
-        startup_migrations::run_startup_migrations,
+        startup_migrations::run_startup_migrations, storage_alerts::spawn_storage_alerts,
     },
     state::{AppState, SharedState},
 };
@@ -71,6 +71,7 @@ pub async fn init_app() -> Result<(), Error> {
     crate::services::grengin_consent::spawn_reconciler(app_state.clone());
     spawn_analytics_cache_refresh(app_state.database.clone());
     spawn_audit_log_retention_worker(app_state.database.clone());
+    spawn_storage_alerts(app_state.clone());
     let configured_origins = std::env::var("CORS_ALLOWED_ORIGINS")
         .or_else(|_| std::env::var("REDIRECT_URL"))
         .ok();

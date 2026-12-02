@@ -217,7 +217,7 @@ fn mounted_disks(mounts: &str) -> Vec<String> {
 }
 
 #[cfg(unix)]
-fn disk_space(mount_point: &str) -> Option<(u64, u64)> {
+pub fn disk_space(mount_point: &str) -> Option<(u64, u64)> {
     let path = std::ffi::CString::new(mount_point).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: path is NUL-terminated and stat is a valid out-pointer; it is read only on success.
@@ -225,13 +225,14 @@ fn disk_space(mount_point: &str) -> Option<(u64, u64)> {
         return None;
     }
     let stat = unsafe { stat.assume_init() };
-    let block_size = stat.f_bsize as u64;
-    let total = block_size.saturating_mul(stat.f_blocks as u64);
-    (total > 0).then(|| (total, block_size.saturating_mul(stat.f_bavail as u64)))
+    // POSIX counts f_blocks and f_bavail in f_frsize units; f_bsize is only the preferred I/O size.
+    let fragment_size = stat.f_frsize as u64;
+    let total = fragment_size.saturating_mul(stat.f_blocks as u64);
+    (total > 0).then(|| (total, fragment_size.saturating_mul(stat.f_bavail as u64)))
 }
 
 #[cfg(not(unix))]
-fn disk_space(_mount_point: &str) -> Option<(u64, u64)> {
+pub fn disk_space(_mount_point: &str) -> Option<(u64, u64)> {
     None
 }
 

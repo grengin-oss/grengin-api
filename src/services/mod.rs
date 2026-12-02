@@ -96,6 +96,7 @@ mod sso_proxy_tests;
 pub mod sso_seed;
 pub mod sso_validation;
 pub mod startup_migrations;
+pub mod storage_alerts;
 pub mod swagger_ui;
 pub mod system_metrics;
 pub mod system_prompts;
