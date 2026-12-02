@@ -18,7 +18,7 @@ use crate::{
     auth::{
         claims::Claims,
         error::{AuthError, Error},
-        permissions::{PERMISSION_MCP_ADMIN, PERMISSION_MCP_DELEGATE, PERMISSION_MCP_VIEW},
+        permissions::{PERMISSION_MCP_ADMIN, PERMISSION_MCP_VIEW},
     },
     dto::admin_mcp::{
         McpAccessDefault, McpAccessDefaultChangedPayload, McpAccessRuleCreatedPayload,
@@ -34,8 +34,7 @@ use crate::{
         auth_audit::{build_audit_payload, record_auth_event},
         authorization::{AuthorizationService, PermissionScopeMode},
         mcp_access::{
-            DelegatedRule, RuleAuthority, delete_server_rule, insert_server_rule,
-            resolve_role_reference,
+            AccessRuleChange, delete_server_rule, insert_server_rule, resolve_role_reference,
         },
         mcp_helpers::build_access_rule_dtos,
     },
@@ -253,32 +252,14 @@ pub async fn create_mcp_access_rule(
     Path(server_id): Path<Uuid>,
     Json(req): Json<McpAccessRuleRequest>,
 ) -> Result<(StatusCode, Json<McpAccessRule>), AuthError> {
-    let target_department_scope = match req.access_type {
-        McpAccessType::Role => None,
-        McpAccessType::User => {
-            let user_id = req.user_id.ok_or(AuthError::ResourceNotFound)?;
-            users::Entity::find_by_id(user_id)
-                .one(&app_state.database)
-                .await
-                .map_err(|e| {
-                    eprintln!("user lookup error: {e}");
-                    AuthError::DbTimeout
-                })?
-                .ok_or(AuthError::ResourceNotFound)?
-                .department_id
-        }
-        McpAccessType::Department => req.department_id,
+    let change = AccessRuleChange {
+        access_type: req.access_type,
+        user_id: req.user_id,
+        department_id: req.department_id,
+        permission: req.permission,
     };
-    let authority = RuleAuthority {
-        permission: if req.access_type == McpAccessType::Role {
-            PERMISSION_MCP_ADMIN
-        } else {
-            PERMISSION_MCP_DELEGATE
-        },
-        department_scope: target_department_scope,
-    };
-    authority
-        .ensure(&app_state.database, claims.user_id, server_id)
+    change
+        .ensure_authorized(&app_state.database, claims.user_id, server_id)
         .await?;
 
     let server = mcp_servers::Entity::find_by_id(server_id)
@@ -368,18 +349,11 @@ pub async fn create_mcp_access_rule(
         created_at: Set(now),
     };
 
-    let delegated = (req.access_type != McpAccessType::Role).then_some(DelegatedRule {
-        access_type: req.access_type,
-        user_id: req.user_id,
-        department_id: req.department_id,
-        permission: req.permission,
-    });
     let inserted = insert_server_rule(
         &app_state.database,
         claims.user_id,
         server.id,
-        &authority,
-        delegated.as_ref(),
+        &change,
         rule,
     )
     .await?;

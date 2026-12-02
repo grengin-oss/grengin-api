@@ -41,6 +41,7 @@ pub struct ResolvedAccess {
     pub permission: McpPermission,
     pub resolved_via: McpResolvedVia,
     pub priority: i32,
+    pub decided_by: Option<Uuid>,
 }
 
 #[derive(Debug, sea_orm::FromQueryResult)]
@@ -53,6 +54,7 @@ struct DepartmentPath {
 pub struct McpAccessResolver<'a> {
     context: &'a McpAccessContext,
     departments: HashMap<Uuid, DepartmentPath>,
+    admin_tool_rule_creators: HashSet<Uuid>,
 }
 
 impl<'a> McpAccessResolver<'a> {
@@ -91,9 +93,34 @@ impl<'a> McpAccessResolver<'a> {
         } else {
             HashMap::new()
         };
+        let mut admin_tool_rule_creators = HashSet::new();
+        let creators: HashSet<Uuid> = rules
+            .iter()
+            .filter(|rule| rule.target_type == McpAccessTarget::Tool)
+            .filter_map(|rule| rule.created_by)
+            .collect();
+        let authz = AuthorizationService::new(db);
+        for creator in creators {
+            let is_admin = authz
+                .user_has_permission(
+                    creator,
+                    PERMISSION_MCP_ADMIN,
+                    None,
+                    PermissionScopeMode::RequireOrgWide,
+                )
+                .await
+                .map_err(|e| {
+                    eprintln!("mcp tool rule creator lookup error: {e:?}");
+                    AppError::DbTimeout
+                })?;
+            if is_admin {
+                admin_tool_rule_creators.insert(creator);
+            }
+        }
         Ok(Self {
             context,
             departments,
+            admin_tool_rule_creators,
         })
     }
 
@@ -117,6 +144,7 @@ impl<'a> McpAccessResolver<'a> {
             permission,
             resolved_via: McpResolvedVia::ServerDefault,
             priority: 0,
+            decided_by: None,
         }
     }
 
@@ -131,15 +159,38 @@ impl<'a> McpAccessResolver<'a> {
                 permission: server_access.permission,
                 resolved_via: McpResolvedVia::InheritedFromServer,
                 priority: server_access.priority,
+                decided_by: server_access.decided_by,
             };
         }
-        resolve_access_from_rules(self.context, rules, &self.departments).unwrap_or(
+        let decided = resolve_access_from_rules(self.context, rules, &self.departments).unwrap_or(
             ResolvedAccess {
                 permission: McpPermission::Denied,
                 resolved_via: McpResolvedVia::ToolDefault,
                 priority: 0,
+                decided_by: None,
             },
-        )
+        );
+        // A tool that stops inheriting still honours an explicit server rule that grants less, so
+        // a later server deny also revokes tool grants; only a tool rule made by an org-wide MCP
+        // admin (or a role rule, which only admins write) may lift it as a deliberate exception.
+        let server_rule_decided = matches!(
+            server_access.resolved_via,
+            McpResolvedVia::UserRule
+                | McpResolvedVia::DepartmentRule
+                | McpResolvedVia::DepartmentInherited
+                | McpResolvedVia::RoleRule
+        );
+        let lifted_by_admin = matches!(decided.resolved_via, McpResolvedVia::RoleRule)
+            || decided
+                .decided_by
+                .is_none_or(|creator| self.admin_tool_rule_creators.contains(&creator));
+        if server_rule_decided
+            && permission_rank(decided.permission) > permission_rank(server_access.permission)
+            && !lifted_by_admin
+        {
+            return server_access.clone();
+        }
+        decided
     }
 }
 
@@ -257,7 +308,7 @@ pub fn delegation_within_ceiling(holder: McpPermission, requested: McpPermission
     permission_rank(requested) <= permission_rank(holder)
 }
 
-pub struct DelegatedRule {
+pub struct AccessRuleChange {
     pub access_type: McpAccessType,
     pub user_id: Option<Uuid>,
     pub department_id: Option<Uuid>,
@@ -271,7 +322,7 @@ async fn ensure_delegation_allowed<C: ConnectionTrait>(
     db: &C,
     actor_id: Uuid,
     server: &mcp_servers::Model,
-    rule: &DelegatedRule,
+    rule: &AccessRuleChange,
 ) -> Result<(), AuthError> {
     let ctx = build_access_context(db, actor_id)
         .await
@@ -304,7 +355,7 @@ async fn ensure_delegation_allowed<C: ConnectionTrait>(
 // member of that department, plus role rules, which a department rule outranks for its members.
 async fn overrides_another_creator<C: ConnectionTrait>(
     db: &C,
-    rule: &DelegatedRule,
+    rule: &AccessRuleChange,
     others: &[mcp_access_policies::Model],
 ) -> Result<bool, AuthError> {
     let target = match rule.access_type {
@@ -346,25 +397,44 @@ async fn overrides_another_creator<C: ConnectionTrait>(
     )
 }
 
-// The permission a caller needs to add a server rule: org-wide MCP admin for role rules, delegate
-// rights over the target's department otherwise. Checked before queueing and again once locked.
-pub struct RuleAuthority {
-    pub permission: &'static str,
-    pub department_scope: Option<Uuid>,
-}
+impl AccessRuleChange {
+    fn of(rule: &mcp_access_policies::Model) -> Self {
+        Self {
+            access_type: rule.access_type,
+            user_id: rule.user_id,
+            department_id: rule.department_id,
+            permission: rule.permission,
+        }
+    }
 
-impl RuleAuthority {
-    pub async fn ensure<C: ConnectionTrait>(
+    // The right a caller needs to add or remove this server rule: org-wide MCP admin for role rules,
+    // delegate rights over the target's current department otherwise. Callers check it before
+    // queueing on the server row and again on the locked transaction, where a target user's
+    // department is read afresh.
+    pub async fn ensure_authorized<C: ConnectionTrait>(
         &self,
         db: &C,
         actor_id: Uuid,
         server_id: Uuid,
     ) -> Result<(), AuthError> {
+        let (permission, department_scope) = match self.access_type {
+            McpAccessType::Role => (PERMISSION_MCP_ADMIN, None),
+            McpAccessType::Department => (PERMISSION_MCP_DELEGATE, self.department_id),
+            McpAccessType::User => (
+                PERMISSION_MCP_DELEGATE,
+                users::Entity::find_by_id(self.user_id.ok_or(AuthError::ResourceNotFound)?)
+                    .one(db)
+                    .await
+                    .map_err(|_| AuthError::DbTimeout)?
+                    .ok_or(AuthError::ResourceNotFound)?
+                    .department_id,
+            ),
+        };
         AuthorizationService::new(db)
             .ensure_permission(
                 actor_id,
-                self.permission,
-                self.department_scope,
+                permission,
+                department_scope,
                 PermissionScopeMode::RequireOrgWide,
                 Some(server_id),
             )
@@ -379,8 +449,7 @@ pub async fn insert_server_rule(
     db: &DatabaseConnection,
     actor_id: Uuid,
     server_id: Uuid,
-    authority: &RuleAuthority,
-    delegated: Option<&DelegatedRule>,
+    change: &AccessRuleChange,
     rule: mcp_access_policies::ActiveModel,
 ) -> Result<mcp_access_policies::Model, AuthError> {
     let txn = db.begin().await.map_err(|_| AuthError::DbTimeout)?;
@@ -390,9 +459,9 @@ pub async fn insert_server_rule(
         .await
         .map_err(|_| AuthError::DbTimeout)?
         .ok_or(AuthError::ResourceNotFound)?;
-    authority.ensure(&txn, actor_id, server_id).await?;
-    if let Some(delegated) = delegated {
-        ensure_delegation_allowed(&txn, actor_id, &server, delegated).await?;
+    change.ensure_authorized(&txn, actor_id, server_id).await?;
+    if change.access_type != McpAccessType::Role {
+        ensure_delegation_allowed(&txn, actor_id, &server, change).await?;
     }
     let inserted = rule.insert(&txn).await.map_err(|e| {
         eprintln!("mcp rule insert error: {e}");
@@ -411,6 +480,11 @@ pub async fn delete_server_rule(
     server_id: Uuid,
     rule_id: Uuid,
 ) -> Result<mcp_access_policies::Model, AuthError> {
+    // Refuse callers without the right before they queue on the server row.
+    let unlocked = server_rule(db, server_id, rule_id).await?;
+    AccessRuleChange::of(&unlocked)
+        .ensure_authorized(db, actor_id, server_id)
+        .await?;
     let txn = db.begin().await.map_err(|_| AuthError::DbTimeout)?;
     mcp_servers::Entity::find_by_id(server_id)
         .lock_exclusive()
@@ -418,36 +492,10 @@ pub async fn delete_server_rule(
         .await
         .map_err(|_| AuthError::DbTimeout)?
         .ok_or(AuthError::ResourceNotFound)?;
-    let rule = mcp_access_policies::Entity::find_by_id(rule_id)
-        .one(&txn)
-        .await
-        .map_err(|_| AuthError::DbTimeout)?
-        .filter(|rule| {
-            rule.target_type == McpAccessTarget::Server && rule.server_id == Some(server_id)
-        })
-        .ok_or(AuthError::ResourceNotFound)?;
-    let authority = match rule.access_type {
-        McpAccessType::Role => RuleAuthority {
-            permission: PERMISSION_MCP_ADMIN,
-            department_scope: None,
-        },
-        McpAccessType::User => RuleAuthority {
-            permission: PERMISSION_MCP_DELEGATE,
-            department_scope: users::Entity::find_by_id(
-                rule.user_id.ok_or(AuthError::ResourceNotFound)?,
-            )
-            .one(&txn)
-            .await
-            .map_err(|_| AuthError::DbTimeout)?
-            .ok_or(AuthError::ResourceNotFound)?
-            .department_id,
-        },
-        McpAccessType::Department => RuleAuthority {
-            permission: PERMISSION_MCP_DELEGATE,
-            department_scope: rule.department_id,
-        },
-    };
-    authority.ensure(&txn, actor_id, server_id).await?;
+    let rule = server_rule(&txn, server_id, rule_id).await?;
+    AccessRuleChange::of(&rule)
+        .ensure_authorized(&txn, actor_id, server_id)
+        .await?;
     if rule.access_type != McpAccessType::Role {
         ensure_rule_removal_allowed(&txn, actor_id, &rule).await?;
     }
@@ -460,6 +508,21 @@ pub async fn delete_server_rule(
         })?;
     txn.commit().await.map_err(|_| AuthError::DbTimeout)?;
     Ok(rule)
+}
+
+async fn server_rule<C: ConnectionTrait>(
+    db: &C,
+    server_id: Uuid,
+    rule_id: Uuid,
+) -> Result<mcp_access_policies::Model, AuthError> {
+    mcp_access_policies::Entity::find_by_id(rule_id)
+        .one(db)
+        .await
+        .map_err(|_| AuthError::DbTimeout)?
+        .filter(|rule| {
+            rule.target_type == McpAccessTarget::Server && rule.server_id == Some(server_id)
+        })
+        .ok_or(AuthError::ResourceNotFound)
 }
 
 // Role-wide rules reach every department, so they stay with org-wide MCP admins like the server rules.
@@ -618,7 +681,7 @@ pub async fn replace_tool_access(
                 return Err(AuthError::PermissionDenied);
             }
             for rule in &change.rules {
-                let delegated = DelegatedRule {
+                let delegated = AccessRuleChange {
                     access_type: rule.access_type,
                     user_id: rule.user_id,
                     department_id: rule.department_id,
@@ -739,6 +802,7 @@ fn resolve_access_from_rules(
             permission: rule.permission,
             resolved_via: McpResolvedVia::UserRule,
             priority: 300,
+            decided_by: rule.created_by,
         });
     }
 
@@ -788,6 +852,7 @@ fn resolve_access_from_rules(
                     permission: rule.permission,
                     resolved_via,
                     priority: 200 - depth_diff,
+                    decided_by: rule.created_by,
                 });
             }
         }
@@ -830,6 +895,7 @@ fn resolve_access_from_rules(
                 permission,
                 resolved_via: McpResolvedVia::RoleRule,
                 priority: 100,
+                decided_by: None,
             });
         }
     }
@@ -1252,13 +1318,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let user_rule = |user_id, permission| DelegatedRule {
+        let user_rule = |user_id, permission| AccessRuleChange {
             access_type: McpAccessType::User,
             user_id: Some(user_id),
             department_id: None,
             permission,
         };
-        let department_rule = |department_id, permission| DelegatedRule {
+        let department_rule = |department_id, permission| AccessRuleChange {
             access_type: McpAccessType::Department,
             user_id: None,
             department_id: Some(department_id),
@@ -1332,17 +1398,9 @@ mod tests {
         server: Uuid,
         delegator: Uuid,
         target: Uuid,
-    ) -> (
-        RuleAuthority,
-        DelegatedRule,
-        mcp_access_policies::ActiveModel,
-    ) {
+    ) -> (AccessRuleChange, mcp_access_policies::ActiveModel) {
         (
-            RuleAuthority {
-                permission: crate::auth::permissions::PERMISSION_MCP_DELEGATE,
-                department_scope: None,
-            },
-            DelegatedRule {
+            AccessRuleChange {
                 access_type: McpAccessType::User,
                 user_id: Some(target),
                 department_id: None,
@@ -1422,8 +1480,8 @@ mod tests {
             .await
             .expect("admin deny under the server lock");
         let granting = tokio::spawn(async move {
-            let (authority, delegated, rule) = delegated_user_rule(server, delegator, target);
-            insert_server_rule(&pool, delegator, server, &authority, Some(&delegated), rule)
+            let (change, rule) = delegated_user_rule(server, delegator, target);
+            insert_server_rule(&pool, delegator, server, &change, rule)
                 .await
                 .map(|_| ())
         });
@@ -1516,8 +1574,8 @@ mod tests {
             .await
             .expect("hold the server row");
         let granting = tokio::spawn(async move {
-            let (authority, delegated, rule) = delegated_user_rule(server, delegator, target);
-            insert_server_rule(&pool, delegator, server, &authority, Some(&delegated), rule)
+            let (change, rule) = delegated_user_rule(server, delegator, target);
+            insert_server_rule(&pool, delegator, server, &change, rule)
                 .await
                 .map(|_| ())
         });
@@ -1667,6 +1725,90 @@ mod tests {
                 ("delete the delegator's own server rule", true),
             ]
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_later_server_deny_revokes_delegated_tool_grants_but_not_admin_exceptions() {
+        use crate::services::mcp_tools::resolve_listing_access;
+        use sea_orm::{ConnectionTrait, Database};
+        let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
+        assert!(
+            url.contains("/grengin_security_test"),
+            "refusing a non-test database"
+        );
+        let db = Database::connect(&url).await.expect("test database");
+        let [admin, delegator, target, server, delegated_tool, admin_tool] =
+            std::array::from_fn(|_| Uuid::new_v4());
+        let super_admin = roles::Entity::find()
+            .filter(roles::Column::Name.eq("Super Admin"))
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("seeded Super Admin role");
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                 VALUES ('{admin}', 'active', 'a-{admin}@example.invalid', true, false, now(), now(), now()),
+                        ('{delegator}', 'active', 'd-{delegator}@example.invalid', true, false, now(), now(), now()),
+                        ('{target}', 'active', 't-{target}@example.invalid', true, false, now(), now(), now());
+               INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                 VALUES ('{}', '{admin}', '{}', NULL, '{admin}', now(), now());
+               INSERT INTO mcp_servers (id, name, "transportType", "connectionConfig", enabled, "toolCount", "defaultAccess", "createdAt", "updatedAt")
+                 VALUES ('{server}', 'Revocation fixture', 'http', '{{}}', true, 2, 'all_users', now(), now());
+               INSERT INTO mcp_tools (id, "serverId", "serverName", name, "originalName", "inputSchema", parameters, enabled, "isReadOnly", "inheritAccessFromServer", "createdAt", "updatedAt")
+                 VALUES ('{delegated_tool}', '{server}', 'Revocation fixture', 'delegated_tool', 'delegated_tool', '{{}}', '{{}}', true, false, false, now(), now()),
+                        ('{admin_tool}', '{server}', 'Revocation fixture', 'admin_tool', 'admin_tool', '{{}}', '{{}}', true, false, false, now(), now());
+               INSERT INTO mcp_access_policies (id, "targetType", "serverId", "toolId", "accessType", permission, "userId", "inheritDepartments", "createdAt", "createdBy")
+                 VALUES ('{}', 'tool', '{server}', '{delegated_tool}', 'user', 'full', '{target}', true, now(), '{delegator}'),
+                        ('{}', 'tool', '{server}', '{admin_tool}', 'user', 'full', '{target}', true, now(), '{admin}');"#,
+            Uuid::new_v4(),
+            super_admin.id,
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        ))
+        .await
+        .expect("fixture rows");
+        let (delegate_role, _) = grant_delegate_role(&db, delegator).await;
+        let server_row = mcp_servers::Entity::find_by_id(server)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let usable = |db: DatabaseConnection, server_row: mcp_servers::Model| async move {
+            let tools = mcp_tools::Entity::find()
+                .filter(mcp_tools::Column::ServerId.eq(server_row.id))
+                .all(&db)
+                .await
+                .unwrap();
+            let mut names: Vec<_> = resolve_listing_access(&db, target, &[server_row], tools)
+                .await
+                .unwrap()
+                .tools
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+            names.sort();
+            names
+        };
+        let before = usable(db.clone(), server_row.clone()).await;
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO mcp_access_policies (id, "targetType", "serverId", "accessType", permission, "userId", "inheritDepartments", "createdAt", "createdBy")
+                 VALUES ('{}', 'server', '{server}', 'user', 'denied', '{target}', true, now(), '{admin}');"#,
+            Uuid::new_v4()
+        ))
+        .await
+        .expect("later server deny");
+        let after = usable(db.clone(), server_row).await;
+        db.execute_unprepared(&format!(
+            r#"DELETE FROM mcp_access_policies WHERE "serverId" = '{server}'; DELETE FROM mcp_tools WHERE "serverId" = '{server}';
+               DELETE FROM mcp_servers WHERE id = '{server}'; DELETE FROM user_role_assignments WHERE "userId" IN ('{admin}', '{delegator}');
+               DELETE FROM role_permissions WHERE "roleId" = '{delegate_role}'; DELETE FROM roles WHERE id = '{delegate_role}';
+               DELETE FROM users WHERE id IN ('{admin}', '{delegator}', '{target}');"#
+        ))
+        .await
+        .expect("cleanup");
+        assert_eq!(before, ["admin_tool", "delegated_tool"]);
+        assert_eq!(after, ["admin_tool"]);
     }
 
     // Runs on the disposable security-test database. With a two-connection pool, three replacements
