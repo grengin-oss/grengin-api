@@ -164,6 +164,30 @@ pub async fn lock_department<C: ConnectionTrait>(
     lock_department_node(conn, department_id).await.map(|_| ())
 }
 
+// Moving needs org-wide manage rights over both the department and its new parent. Callers check
+// before queueing on the hierarchy lock and again on the locked transaction, so a grant revoked
+// while the move waited is honoured.
+pub async fn ensure_department_move_allowed<C: ConnectionTrait>(
+    db: &C,
+    actor_id: Uuid,
+    department_id: Uuid,
+    new_parent_id: Uuid,
+) -> Result<(), AuthError> {
+    let authz = AuthorizationService::new(db);
+    for target in [department_id, new_parent_id] {
+        authz
+            .ensure_permission(
+                actor_id,
+                PERMISSION_DEPARTMENTS_MANAGE,
+                Some(target),
+                PermissionScopeMode::RequireOrgWide,
+                Some(target),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn lock_department_hierarchy<C: ConnectionTrait>(conn: &C) -> Result<(), AuthError> {
     // A queued request holds a pooled connection while it waits, so the wait is bounded rather
     // than letting a pile-up starve the request that holds the lock.
@@ -1071,5 +1095,183 @@ mod tests {
             &role_permissions,
             DepartmentScope::Department("p.new"),
         ));
+    }
+
+    fn security_test_settings(url: String) -> crate::config::setting::Settings {
+        use crate::{
+            config::setting::{AttachmentSettings, AuthSettings, RagSettings, ServerSettings},
+            services::client_ip::TrustedProxies,
+        };
+        use tokio::sync::RwLock;
+        crate::config::setting::Settings {
+            auth: AuthSettings {
+                jwt_secret: "test-only".to_string(),
+                app_key: [7; 32],
+                redirect_url: "http://127.0.0.1".to_string(),
+                database_url: url,
+                auto_migrate: false,
+                bootstrap_super_admin_email: None,
+            },
+            google: RwLock::new(None),
+            azure: RwLock::new(None),
+            server: ServerSettings {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                trusted_proxies: TrustedProxies::from_setting(None).expect("loopback proxies"),
+            },
+            ai_engines_cache: RwLock::new(std::collections::HashMap::new()),
+            embedding: RwLock::new(None),
+            rag: RagSettings {
+                enabled: false,
+                summary_enabled: false,
+                retrieval_enabled: false,
+                recent_message_pairs: 1,
+                retrieval_top_k: 1,
+                max_context_tokens: 1000,
+                summary_llm_provider: None,
+                summary_llm_model: None,
+            },
+            file_storage_root: std::env::temp_dir(),
+            attachments: AttachmentSettings {
+                accepted_types: vec!["*/*".into()],
+                max_file_bytes: 1024,
+                max_files_per_message: 1,
+            },
+        }
+    }
+
+    // Runs on the disposable security-test database: the move queues on the hierarchy lock, its
+    // caller loses the right to move departments while it waits, and the move must then be refused.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_move_revoked_while_queued_on_the_hierarchy_lock_is_refused() {
+        use crate::{
+            auth::claims::Claims, dto::admin_department::DepartmentMove,
+            handlers::admin_department::move_department, state::AppState,
+        };
+        use axum::{
+            Json,
+            extract::{Path, State},
+        };
+        use sea_orm::{ConnectOptions, Database};
+
+        let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
+        assert!(
+            url.contains("/grengin_security_test"),
+            "refusing a non-test database"
+        );
+        let db = Database::connect(&url).await.expect("test database");
+        let [actor, moving, new_parent, assignment] = std::array::from_fn(|_| Uuid::new_v4());
+        let super_admin = roles::Entity::find()
+            .filter(roles::Column::Name.eq(ROLE_SUPER_ADMIN))
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("seeded Super Admin role");
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO departments (id, name, path, depth, "createdAt", "updatedAt")
+                 VALUES ('{moving}', 'move-race-moving', 'd{}', 0, now(), now()),
+                        ('{new_parent}', 'move-race-parent', 'd{}', 0, now(), now());
+               INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                 VALUES ('{actor}', 'active', 'move-{actor}@example.invalid', true, false, now(), now(), now());
+               INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                 VALUES ('{assignment}', '{actor}', '{}', NULL, '{actor}', now(), now());"#,
+            moving.simple(),
+            new_parent.simple(),
+            super_admin.id
+        ))
+        .await
+        .expect("fixture rows");
+
+        let mut options = ConnectOptions::new(url.clone());
+        options
+            .max_connections(1)
+            .min_connections(0)
+            .sqlx_logging(false);
+        let pool = Database::connect(options)
+            .await
+            .expect("single-connection pool");
+        let pid: i32 = pool
+            .query_one(Statement::from_string(
+                pool.get_database_backend(),
+                "SELECT pg_backend_pid() AS pid".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "pid")
+            .unwrap();
+        let state = AppState::for_tests(pool, security_test_settings(url));
+
+        let holder = db.begin().await.expect("holder transaction");
+        holder
+            .execute_unprepared("SELECT pg_advisory_xact_lock(1769084371, 1)")
+            .await
+            .expect("hold the hierarchy lock");
+        let moving_task = tokio::spawn(async move {
+            move_department(
+                Claims {
+                    sub: "move-race".to_string(),
+                    name: None,
+                    user_id: actor,
+                    exp: usize::MAX,
+                },
+                State(state),
+                Path(moving),
+                Json(DepartmentMove {
+                    new_parent_id: new_parent,
+                }),
+            )
+            .await
+            .map(|_| ())
+        });
+        let mut waiting = false;
+        for _ in 0..100 {
+            // PostgreSQL's lock-wait state makes this interleaving independent of task scheduling.
+            let row = db
+                .query_one(Statement::from_sql_and_values(
+                    db.get_database_backend(),
+                    "SELECT COALESCE(wait_event_type = 'Lock', false) AS waiting FROM pg_stat_activity WHERE pid = $1",
+                    [pid.into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            if row.try_get::<bool>("", "waiting").unwrap() {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(waiting, "the move must queue on the hierarchy lock");
+        db.execute_unprepared(&format!(
+            "DELETE FROM user_role_assignments WHERE id = '{assignment}'"
+        ))
+        .await
+        .expect("revoke the move right");
+        holder.commit().await.expect("release the hierarchy lock");
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), moving_task)
+            .await
+            .expect("the move finishes")
+            .expect("move task");
+        let parent: Option<Uuid> = departments::Entity::find_by_id(moving)
+            .select_only()
+            .column(departments::Column::ParentId)
+            .into_tuple()
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("moving department");
+        db.execute_unprepared(&format!(
+            "DELETE FROM users WHERE id = '{actor}'; DELETE FROM departments WHERE id IN ('{moving}', '{new_parent}')"
+        ))
+        .await
+        .expect("cleanup");
+        assert!(
+            matches!(result, Err(AuthError::PermissionDenied)),
+            "{result:?}"
+        );
+        assert_eq!(parent, None, "a refused move must not reparent");
     }
 }

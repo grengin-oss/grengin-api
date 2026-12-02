@@ -36,9 +36,10 @@ use crate::{
             build_ltree_path, delete_department_with_scoped_assignments,
             department_budget_snapshot, departments_base_select, departments_tree_select,
             ensure_allocation_covers_children, ensure_allocation_fits_parent,
-            ensure_parent_outside_subtree, load_department_admin_ids_map, lock_department,
-            lock_department_hierarchy, plan_department_admin_sync, plan_new_department_admins,
-            reparent_department, sync_department_allowed_models,
+            ensure_department_move_allowed, ensure_parent_outside_subtree,
+            load_department_admin_ids_map, lock_department, lock_department_hierarchy,
+            plan_department_admin_sync, plan_new_department_admins, reparent_department,
+            sync_department_allowed_models,
         },
         department_policies::{
             load_allowed_models_map, validate_allowed_models_subset, validate_retention_days,
@@ -1033,30 +1034,19 @@ pub async fn move_department(
     Path(department_id): Path<Uuid>,
     Json(req): Json<DepartmentMove>,
 ) -> Result<(StatusCode, Json<Department>), AuthError> {
-    let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_DEPARTMENTS_MANAGE,
-            Some(department_id),
-            PermissionScopeMode::RequireOrgWide,
-            Some(department_id),
-        )
-        .await?;
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_DEPARTMENTS_MANAGE,
-            Some(req.new_parent_id),
-            PermissionScopeMode::RequireOrgWide,
-            Some(req.new_parent_id),
-        )
-        .await?;
+    ensure_department_move_allowed(
+        &app_state.database,
+        claims.user_id,
+        department_id,
+        req.new_parent_id,
+    )
+    .await?;
     let txn = app_state.database.begin().await.map_err(|e| {
         eprintln!("department move transaction error: {e}");
         AuthError::DbTimeout
     })?;
     lock_department_hierarchy(&txn).await?;
+    ensure_department_move_allowed(&txn, claims.user_id, department_id, req.new_parent_id).await?;
 
     let dept = departments_base_select()
         .filter(departments::Column::Id.eq(department_id))
@@ -1135,7 +1125,7 @@ pub async fn move_department(
         AuthError::DbTimeout
     })?;
 
-    let _ = authz
+    let _ = AuthorizationService::new(&app_state.database)
         .recompute_effective_permissions_for_department_scope(department_id)
         .await;
 
