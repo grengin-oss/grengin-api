@@ -441,6 +441,11 @@ fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
         .and_then(Value::as_i64)
         .map(|v| v as i32);
 
+    let supports_vision = value
+        .get("vision")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     Ok(ModelInfo {
         key,
         name,
@@ -472,10 +477,7 @@ fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
             .get("reasoning")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        supports_vision: value
-            .get("vision")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        supports_vision,
         supports_audio: value.get("audio").and_then(Value::as_bool).unwrap_or(false),
         supports_pdf_native: value
             .get("pdfNative")
@@ -485,11 +487,24 @@ fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
             .get("webSearch")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        supports_multiple_images: false,
-        max_images: None,
+        supports_multiple_images: multiple_images_support(value, supports_vision),
+        max_images: value
+            .get("maxImages")
+            .and_then(Value::as_i64)
+            .and_then(|count| i32::try_from(count).ok()),
         dimensions: None,
         price_per_image: None,
     })
+}
+
+// The catalog marks only exceptions. A vision model with no "supportsMultipleImages" entry takes
+// several images per message, as nearly every provider does; clients block extra images only on an
+// explicit false, so an unset entry must not be sent as false.
+pub fn multiple_images_support(metadata: &Value, supports_vision: bool) -> bool {
+    metadata
+        .get("supportsMultipleImages")
+        .and_then(Value::as_bool)
+        .unwrap_or(supports_vision)
 }
 
 fn parse_image_model(value: &Value) -> Result<ModelInfo, Error> {
@@ -724,6 +739,26 @@ mod tests {
         assert!(model.supports_audio);
         assert!(model.supports_web_search);
         assert_eq!(model.comment.as_deref(), Some("Reviewed model"));
+    }
+
+    #[test]
+    fn vision_models_take_several_images_unless_the_catalog_says_otherwise() {
+        let model = |extra: Value| {
+            let mut value = json!({"key": "m", "name": "M", "engine": "example"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parse_text_model(&value).unwrap()
+        };
+        assert!(model(json!({"vision": true})).supports_multiple_images);
+        assert!(!model(json!({})).supports_multiple_images);
+        let single = model(json!({"vision": true, "supportsMultipleImages": false}));
+        assert!(!single.supports_multiple_images);
+        let capped = model(json!({"vision": true, "maxImages": 10}));
+        assert_eq!(capped.max_images, Some(10));
+        let sent = serde_json::to_value(model(json!({"vision": true}))).unwrap();
+        assert_eq!(sent["supports_multiple_images"], json!(true));
     }
 
     #[test]

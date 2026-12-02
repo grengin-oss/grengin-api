@@ -146,7 +146,10 @@ pub fn to_model_info(provider_key: &str, model: ProviderModel) -> ModelInfo {
         supports_audio: metadata_bool(&model, "supportsAudio"),
         supports_pdf_native: metadata_bool(&model, "supportsPdfNative"),
         supports_web_search: metadata_bool(&model, "supportsWebSearch"),
-        supports_multiple_images: metadata_bool(&model, "supportsMultipleImages"),
+        supports_multiple_images: crate::services::models_cache::multiple_images_support(
+            &model.metadata,
+            chat.is_some_and(|chat| chat.vision),
+        ),
         max_images: metadata_i32(&model, "maxImages"),
         dimensions: metadata_i32(&model, "dimensions"),
         price_per_image: metadata_f64(&model, "pricePerImage"),
@@ -200,6 +203,34 @@ mod tests {
         }
         model.metadata = serde_json::json!({"supportsWebSearch": "false"});
         assert_eq!(native_web_search_support(&model), Some(false));
+    }
+
+    #[test]
+    fn plugin_vision_models_take_several_images_unless_marked_otherwise() {
+        let model = |vision: bool, metadata: serde_json::Value| {
+            to_model_info(
+                "example",
+                ProviderModel {
+                    id: ModelId::new("fixture"),
+                    name: "Fixture".into(),
+                    model_type: ProviderModelType::TextGenerator,
+                    capabilities: ProviderCapabilities {
+                        chat: Some(llm_plugin::ChatCapabilities {
+                            vision,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    metadata,
+                },
+            )
+        };
+        assert!(model(true, serde_json::json!({})).supports_multiple_images);
+        assert!(!model(false, serde_json::json!({})).supports_multiple_images);
+        assert!(
+            !model(true, serde_json::json!({"supportsMultipleImages": false}))
+                .supports_multiple_images
+        );
     }
 
     fn model_info(model_type: ModelType) -> ModelInfo {
