@@ -34,7 +34,8 @@ use crate::{
         auth_audit::{build_audit_payload, record_auth_event},
         authorization::{AuthorizationService, PermissionScopeMode},
         mcp_access::{
-            ensure_delegation_allowed, ensure_rule_removal_allowed, resolve_role_reference,
+            DelegatedRule, ensure_delegation_allowed, ensure_rule_removal_allowed,
+            resolve_role_reference,
         },
         mcp_helpers::build_access_rule_dtos,
     },
@@ -304,8 +305,18 @@ pub async fn create_mcp_access_rule(
         })?
         .ok_or(AuthError::ResourceNotFound)?;
     if req.access_type != McpAccessType::Role {
-        ensure_delegation_allowed(&app_state.database, claims.user_id, &server, req.permission)
-            .await?;
+        ensure_delegation_allowed(
+            &app_state.database,
+            claims.user_id,
+            &server,
+            &DelegatedRule {
+                access_type: req.access_type,
+                user_id: req.user_id,
+                department_id: req.department_id,
+                permission: req.permission,
+            },
+        )
+        .await?;
     }
 
     let target_user_id = if req.access_type == McpAccessType::User {
