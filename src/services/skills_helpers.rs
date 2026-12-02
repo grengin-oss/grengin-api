@@ -514,33 +514,39 @@ where
         })?;
 
     let now = Utc::now();
+    let mut rows = Vec::with_capacity(extracted.len());
     let mut inserted = Vec::with_capacity(extracted.len());
-
     for (file_name, content) in extracted {
+        let id = Uuid::new_v4();
         let char_count = content.chars().count() as i32;
-        let row = skill_knowledge::ActiveModel {
-            id: Set(Uuid::new_v4()),
+        inserted.push(SkillKnowledgeInfo {
+            id,
+            file_name: file_name.clone(),
+            char_count,
+            storage_mode: "inline".to_string(),
+            created_at: now,
+        });
+        rows.push(skill_knowledge::ActiveModel {
+            id: Set(id),
             skill_id: Set(skill_id),
             file_id: Set(Some(file_id)),
-            file_name: Set(file_name.clone()),
+            file_name: Set(file_name),
             content: Set(content),
             char_count: Set(char_count),
             storage_mode: Set("inline".to_string()),
             created_at: Set(now),
-        };
-        let saved = row.insert(db).await.map_err(|e| {
+        });
+    }
+    if rows.is_empty() {
+        return Ok(inserted);
+    }
+    skill_knowledge::Entity::insert_many(rows)
+        .exec(db)
+        .await
+        .map_err(|e| {
             eprintln!("db insert skill knowledge error: {e}");
             AuthError::DbTimeout
         })?;
-        inserted.push(SkillKnowledgeInfo {
-            id: saved.id,
-            file_name: saved.file_name,
-            char_count: saved.char_count,
-            storage_mode: saved.storage_mode,
-            created_at: saved.created_at,
-        });
-    }
-
     Ok(inserted)
 }
 

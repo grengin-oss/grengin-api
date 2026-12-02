@@ -100,13 +100,19 @@ pub enum BudgetHealth {
 }
 
 impl BudgetHealth {
-    pub fn classify(allocated: Decimal, available: Decimal) -> Self {
-        // budgetAllocated is NOT NULL DEFAULT 0, so zero is how "no budget configured" is stored.
+    // budgetAllocated is NOT NULL DEFAULT 0, so zero is how "no budget configured" is stored.
+    pub fn is_exhausted(allocated: Decimal, available: Decimal) -> bool {
+        allocated > Decimal::ZERO && available <= Decimal::ZERO
+    }
+
+    // budgetAvailable already excludes what was handed to child departments, so "low" is measured
+    // against the share the department kept for itself.
+    pub fn classify(allocated: Decimal, distributed: Decimal, available: Decimal) -> Self {
         if allocated <= Decimal::ZERO {
             Self::Unlimited
-        } else if available <= Decimal::ZERO {
+        } else if Self::is_exhausted(allocated, available) {
             Self::Exhausted
-        } else if available <= allocated * Decimal::new(2, 1) {
+        } else if available <= (allocated - distributed) * Decimal::new(2, 1) {
             Self::Low
         } else {
             Self::Healthy
@@ -499,7 +505,15 @@ mod tests {
     }
 
     fn health(allocated: i64, available: i64) -> BudgetHealth {
-        BudgetHealth::classify(Decimal::from(allocated), Decimal::from(available))
+        delegating_health(allocated, 0, available)
+    }
+
+    fn delegating_health(allocated: i64, distributed: i64, available: i64) -> BudgetHealth {
+        BudgetHealth::classify(
+            Decimal::from(allocated),
+            Decimal::from(distributed),
+            Decimal::from(available),
+        )
     }
 
     #[test]
@@ -523,6 +537,14 @@ mod tests {
     fn budget_at_or_below_twenty_percent_is_low() {
         assert_eq!(health(100, 20), BudgetHealth::Low);
         assert_eq!(health(100, 1), BudgetHealth::Low);
+    }
+
+    #[test]
+    fn low_is_measured_against_the_share_kept_after_funding_children() {
+        assert_eq!(delegating_health(100, 80, 20), BudgetHealth::Healthy);
+        assert_eq!(delegating_health(100, 60, 9), BudgetHealth::Healthy);
+        assert_eq!(delegating_health(100, 60, 8), BudgetHealth::Low);
+        assert_eq!(delegating_health(100, 100, 0), BudgetHealth::Exhausted);
     }
 
     #[test]
