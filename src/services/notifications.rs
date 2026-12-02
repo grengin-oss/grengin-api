@@ -3,16 +3,17 @@
 
 use std::collections::HashSet;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sea_orm::{
-    ColumnTrait, EntityTrait, JoinType, PaginatorTrait, QueryFilter, QuerySelect, RelationTrait,
-    Set,
+    ColumnTrait, ConnectionTrait, EntityTrait, JoinType, PaginatorTrait, QueryFilter, QuerySelect,
+    RelationTrait, Set,
 };
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
+    auth::permissions::{PERMISSION_DEPARTMENTS_VIEW, split_permission_key},
     dto::notifications::NotificationDto,
     error::AppError,
     models::{
@@ -125,38 +126,8 @@ pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Res
         })?;
     recipient_ids.extend(department_members);
 
-    let orgwide_view_users = user_role_assignments::Entity::find()
-        .select_only()
-        .column(user_role_assignments::Column::UserId)
-        .join(
-            JoinType::InnerJoin,
-            user_role_assignments::Relation::Users.def(),
-        )
-        .join(
-            JoinType::InnerJoin,
-            user_role_assignments::Relation::Roles.def(),
-        )
-        .join(JoinType::InnerJoin, roles::Relation::RolePermissions.def())
-        .join(
-            JoinType::InnerJoin,
-            role_permissions::Relation::Permissions.def(),
-        )
-        .filter(user_role_assignments::Column::ScopeDepartmentId.is_null())
-        .filter(permissions::Column::Domain.eq("departments"))
-        .filter(permissions::Column::Action.eq("view"))
-        .filter(users::Column::Status.eq(UserStatus::Active))
-        .into_tuple::<Uuid>()
-        .all(&state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("org-wide departments:view lookup error: {e}");
-            AppError::DbTimeout
-        })?;
-    recipient_ids.extend(orgwide_view_users);
-
-    if recipient_ids.is_empty() {
-        return Ok(());
-    }
+    recipient_ids
+        .extend(org_wide_permission_holders(&state.database, PERMISSION_DEPARTMENTS_VIEW).await?);
 
     let (title, body) = match kind {
         BUDGET_EXHAUSTED_KIND => (
@@ -178,22 +149,105 @@ pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Res
         "kind": kind,
     });
 
-    let created_at = Utc::now();
-    let mut inserts = Vec::new();
-    let mut events = Vec::new();
+    deliver(
+        state,
+        recipient_ids,
+        NotificationDraft {
+            department_id: Some(department_id),
+            kind: kind.to_string(),
+            title,
+            body,
+            payload,
+            period_start,
+        },
+    )
+    .await
+    .map(|_| ())
+}
 
-    for user_id in recipient_ids {
+pub struct NotificationDraft {
+    pub department_id: Option<Uuid>,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub payload: serde_json::Value,
+    pub period_start: DateTime<Utc>,
+}
+
+pub async fn org_wide_permission_holders<C: ConnectionTrait>(
+    db: &C,
+    permission: &str,
+) -> Result<Vec<Uuid>, AppError> {
+    let Some((domain, action)) = split_permission_key(permission) else {
+        return Ok(Vec::new());
+    };
+    user_role_assignments::Entity::find()
+        .select_only()
+        .column(user_role_assignments::Column::UserId)
+        .distinct()
+        .join(
+            JoinType::InnerJoin,
+            user_role_assignments::Relation::Users.def(),
+        )
+        .join(
+            JoinType::InnerJoin,
+            user_role_assignments::Relation::Roles.def(),
+        )
+        .join(JoinType::InnerJoin, roles::Relation::RolePermissions.def())
+        .join(
+            JoinType::InnerJoin,
+            role_permissions::Relation::Permissions.def(),
+        )
+        .filter(user_role_assignments::Column::ScopeDepartmentId.is_null())
+        .filter(permissions::Column::Domain.eq(domain))
+        .filter(permissions::Column::Action.eq(action))
+        .filter(users::Column::Status.eq(UserStatus::Active))
+        .into_tuple::<Uuid>()
+        .all(db)
+        .await
+        .map_err(|e| {
+            eprintln!("org-wide {permission} lookup error: {e}");
+            AppError::DbTimeout
+        })
+}
+
+pub async fn deliver(
+    state: &SharedState,
+    recipients: impl IntoIterator<Item = Uuid>,
+    draft: NotificationDraft,
+) -> Result<usize, AppError> {
+    let events = insert_notifications(&state.database, recipients, &draft).await?;
+    let delivered = events.len();
+    for event in events {
+        let _ = state.notification_hub.send(event);
+    }
+    Ok(delivered)
+}
+
+pub async fn insert_notifications<C: ConnectionTrait>(
+    db: &C,
+    recipients: impl IntoIterator<Item = Uuid>,
+    draft: &NotificationDraft,
+) -> Result<Vec<NotificationEvent>, AppError> {
+    let created_at = Utc::now();
+    let recipients = recipients.into_iter().collect::<HashSet<_>>();
+    if recipients.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut inserts = Vec::with_capacity(recipients.len());
+    let mut events = Vec::with_capacity(recipients.len());
+    for user_id in recipients {
         let id = Uuid::new_v4();
         inserts.push(notifications::ActiveModel {
             id: Set(id),
             user_id: Set(user_id),
             share_id: Set(None),
-            department_id: Set(Some(department_id)),
-            kind: Set(kind.to_string()),
-            title: Set(title.clone()),
-            body: Set(body.clone()),
-            payload: Set(payload.clone()),
-            period_start: Set(period_start),
+            department_id: Set(draft.department_id),
+            kind: Set(draft.kind.clone()),
+            title: Set(draft.title.clone()),
+            body: Set(draft.body.clone()),
+            payload: Set(draft.payload.clone()),
+            period_start: Set(draft.period_start),
             created_at: Set(created_at),
             read_at: Set(None),
         });
@@ -201,29 +255,23 @@ pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Res
             user_id,
             notification: NotificationDto {
                 id,
-                department_id: Some(department_id),
-                kind: kind.to_string(),
-                title: title.clone(),
-                body: body.clone(),
-                payload: payload.clone(),
-                period_start,
+                department_id: draft.department_id,
+                kind: draft.kind.clone(),
+                title: draft.title.clone(),
+                body: draft.body.clone(),
+                payload: draft.payload.clone(),
+                period_start: draft.period_start,
                 created_at,
                 read_at: None,
             },
         });
     }
-
     notifications::Entity::insert_many(inserts)
-        .exec(&state.database)
+        .exec(db)
         .await
         .map_err(|e| {
             eprintln!("notification insert error: {e}");
             AppError::DbTimeout
         })?;
-
-    for event in events {
-        let _ = state.notification_hub.send(event);
-    }
-
-    Ok(())
+    Ok(events)
 }
