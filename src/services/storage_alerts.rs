@@ -139,13 +139,28 @@ impl StorageUsage {
 #[derive(Debug)]
 struct StorageAlertMonitor {
     alerted: StorageLevel,
+    resumed: bool,
 }
 
 impl StorageAlertMonitor {
+    // Starts from the last alert sent. Whether usage fell and re-armed it before the restart is not
+    // recorded, so on the first reading every level the disk is below counts as re-armed.
+    fn resume(alerted: StorageLevel) -> Self {
+        Self {
+            alerted,
+            resumed: true,
+        }
+    }
+
     fn observe(&mut self, used_percent: f64) -> Option<StorageLevel> {
-        self.alerted = self.alerted.min(StorageLevel::from_used_percent(
-            used_percent + REARM_MARGIN_PERCENT,
-        ));
+        let margin = if std::mem::take(&mut self.resumed) {
+            0.0
+        } else {
+            REARM_MARGIN_PERCENT
+        };
+        self.alerted = self
+            .alerted
+            .min(StorageLevel::from_used_percent(used_percent + margin));
         let level = StorageLevel::from_used_percent(used_percent);
         (level > self.alerted).then_some(level)
     }
@@ -161,9 +176,7 @@ impl StorageAlertMonitor {
 
 pub fn spawn_storage_alerts(state: SharedState) {
     tokio::spawn(async move {
-        let mut monitor = StorageAlertMonitor {
-            alerted: last_alerted_level(&state.database).await,
-        };
+        let mut monitor = StorageAlertMonitor::resume(last_alerted_level(&state.database).await);
         let mut ticker = tokio::time::interval(CHECK_EVERY);
         loop {
             ticker.tick().await;
@@ -246,9 +259,7 @@ mod tests {
 
     #[test]
     fn each_level_alerts_once_until_usage_drops_well_below_it() {
-        let mut monitor = StorageAlertMonitor {
-            alerted: StorageLevel::Normal,
-        };
+        let mut monitor = StorageAlertMonitor::resume(StorageLevel::Normal);
         let mut alerts = Vec::new();
         for used in [
             50.0, 76.0, 80.0, 74.0, 76.0, 91.0, 88.0, 91.0, 84.0, 91.0, 60.0, 75.0,
@@ -271,26 +282,20 @@ mod tests {
 
     #[test]
     fn a_jump_past_both_thresholds_sends_only_the_critical_alert() {
-        let mut monitor = StorageAlertMonitor {
-            alerted: StorageLevel::Normal,
-        };
+        let mut monitor = StorageAlertMonitor::resume(StorageLevel::Normal);
         assert_eq!(monitor.observe(95.0), Some(StorageLevel::Critical));
     }
 
     #[test]
     fn an_undelivered_alert_is_retried_on_the_next_check() {
-        let mut monitor = StorageAlertMonitor {
-            alerted: StorageLevel::Normal,
-        };
+        let mut monitor = StorageAlertMonitor::resume(StorageLevel::Normal);
         assert_eq!(monitor.observe(80.0), Some(StorageLevel::NearFull));
         assert_eq!(monitor.observe(80.0), Some(StorageLevel::NearFull));
     }
 
     #[test]
     fn an_alert_nobody_received_is_sent_again_once_someone_can_receive_it() {
-        let mut monitor = StorageAlertMonitor {
-            alerted: StorageLevel::Normal,
-        };
+        let mut monitor = StorageAlertMonitor::resume(StorageLevel::Normal);
         let level = monitor.observe(92.0).expect("critical alert");
         monitor.delivered(level, 0);
         let level = monitor.observe(92.0).expect("still owed to an admin");
@@ -300,12 +305,21 @@ mod tests {
 
     #[test]
     fn a_restart_while_still_full_does_not_alert_again() {
-        let mut monitor = StorageAlertMonitor {
-            alerted: StorageLevel::Critical,
-        };
+        let mut monitor = StorageAlertMonitor::resume(StorageLevel::Critical);
         assert_eq!(monitor.observe(92.0), None);
         assert_eq!(monitor.observe(80.0), None);
         assert_eq!(monitor.observe(91.0), Some(StorageLevel::Critical));
+    }
+
+    #[test]
+    fn a_level_the_disk_is_below_after_a_restart_alerts_again() {
+        let mut monitor = StorageAlertMonitor::resume(StorageLevel::Critical);
+        assert_eq!(monitor.observe(87.0), None);
+        assert_eq!(monitor.observe(91.0), Some(StorageLevel::Critical));
+
+        let mut monitor = StorageAlertMonitor::resume(StorageLevel::NearFull);
+        assert_eq!(monitor.observe(72.0), None);
+        assert_eq!(monitor.observe(76.0), Some(StorageLevel::NearFull));
     }
 
     #[test]
