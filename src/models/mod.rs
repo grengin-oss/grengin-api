@@ -26,7 +26,6 @@ pub mod mcp_access_policies;
 pub mod mcp_connections;
 pub mod mcp_executions;
 pub mod mcp_oauth_states;
-pub mod mcp_server_access_rules;
 pub mod mcp_server_tools;
 pub mod mcp_servers;
 pub mod mcp_tools;
