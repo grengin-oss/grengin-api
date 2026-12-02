@@ -17,6 +17,7 @@ pub enum ZipError {
     Io(io::Error),
     UnsupportedCompression(u16),
     EntryTooLarge(String),
+    TooManyEntries(usize),
 }
 
 impl std::fmt::Display for ZipError {
@@ -27,6 +28,9 @@ impl std::fmt::Display for ZipError {
             ZipError::UnsupportedCompression(m) => write!(f, "unsupported compression method {m}"),
             ZipError::EntryTooLarge(name) => {
                 write!(f, "{name} is larger than {MAX_ENTRY_BYTES} bytes")
+            }
+            ZipError::TooManyEntries(count) => {
+                write!(f, "{count} entries is more than the limit of {MAX_ENTRIES}")
             }
         }
     }
@@ -39,6 +43,8 @@ impl From<io::Error> for ZipError {
 }
 
 pub const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
+// Entries can share one local header, so a tiny archive can declare 65,535 of them.
+pub const MAX_ENTRIES: usize = 500;
 
 pub struct ZipEntry<'a> {
     name: String,
@@ -93,6 +99,9 @@ impl<'a> ZipArchive<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self, ZipError> {
         let eocd = find_eocd(data)?;
         let total = eocd.total_entries as usize;
+        if total > MAX_ENTRIES {
+            return Err(ZipError::TooManyEntries(total));
+        }
         let mut entries = Vec::with_capacity(total);
         let mut pos = eocd.cd_offset as usize;
 
@@ -324,6 +333,27 @@ mod tests {
             .read_to_string(&mut buf)
             .unwrap();
         assert_eq!(buf.len(), 1024);
+    }
+
+    #[test]
+    fn archives_over_the_entry_limit_are_rejected_before_reading_entries() {
+        let names = (0..=MAX_ENTRIES)
+            .map(|i| format!("{i}.md"))
+            .collect::<Vec<_>>();
+        let entries = names
+            .iter()
+            .map(|name| (name.as_str(), b"x".as_slice()))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            ZipArchive::new(&make_stored_zip(&entries)),
+            Err(ZipError::TooManyEntries(count)) if count == MAX_ENTRIES + 1
+        ));
+        assert_eq!(
+            ZipArchive::new(&make_stored_zip(&entries[..MAX_ENTRIES]))
+                .unwrap()
+                .len(),
+            MAX_ENTRIES
+        );
     }
 
     #[test]
