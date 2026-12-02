@@ -17,9 +17,8 @@ use crate::{
     auth::claims::{Claiming, Claims},
     models::{
         ai_engines, branding, conversations, department_prompt_assignments, departments,
-        embedding_configs, mcp_access_policies, mcp_connections, mcp_server_access_rules,
-        mcp_servers, mcp_tools, messages, notifications, role_prompts, roles,
-        user_prompt_preferences, user_role_assignments, users,
+        embedding_configs, mcp_access_policies, mcp_connections, mcp_servers, mcp_tools, messages,
+        notifications, role_prompts, roles, user_prompt_preferences, user_role_assignments, users,
     },
     services::audit_logs::{AuditLogCreate, record_audit_log},
     state::SharedState,
@@ -44,7 +43,6 @@ enum SnapshotTarget {
     DepartmentPromptAssignment,
     McpServer,
     McpServerPolicies,
-    McpServerRules,
     McpToolPolicies,
     McpConnectionByActorServer,
     UserPromptPreferenceByActor,
@@ -72,7 +70,6 @@ impl SnapshotTarget {
             | SnapshotTarget::DepartmentPromptAssignment
             | SnapshotTarget::McpServer
             | SnapshotTarget::McpServerPolicies
-            | SnapshotTarget::McpServerRules
             | SnapshotTarget::McpToolPolicies
             | SnapshotTarget::McpConnectionByActorServer
             | SnapshotTarget::McpToolsByServer => SnapshotContent::Configuration,
@@ -376,18 +373,6 @@ async fn fetch_snapshot(
             let id = parse_uuid(resource_id)?;
             let rows = mcp_access_policies::Entity::find()
                 .filter(mcp_access_policies::Column::ServerId.eq(id))
-                .all(db)
-                .await
-                .ok()?;
-            Some(json!({
-                "count": rows.len(),
-                "items": rows
-            }))
-        }
-        SnapshotTarget::McpServerRules => {
-            let id = parse_uuid(resource_id)?;
-            let rows = mcp_server_access_rules::Entity::find()
-                .filter(mcp_server_access_rules::Column::ServerId.eq(id))
                 .all(db)
                 .await
                 .ok()?;
@@ -909,14 +894,14 @@ fn resolve_audit_action(method: &Method, route: &str) -> Option<AuditRouteAction
             action: "admin_mcp_access_rule_created",
             resource_type: Some("mcp_access_rule"),
             resource_param: Some("server_id"),
-            snapshot_target: SnapshotTarget::McpServerRules,
+            snapshot_target: SnapshotTarget::McpServerPolicies,
         }),
         ("DELETE", "/admin/mcp-servers/{server_id}/access/rules/{rule_id}") => {
             Some(AuditRouteAction {
                 action: "admin_mcp_access_rule_deleted",
                 resource_type: Some("mcp_access_rule"),
                 resource_param: Some("server_id"),
-                snapshot_target: SnapshotTarget::McpServerRules,
+                snapshot_target: SnapshotTarget::McpServerPolicies,
             })
         }
         ("PUT", "/admin/mcp-servers/{server_id}/tools/access") => Some(AuditRouteAction {
