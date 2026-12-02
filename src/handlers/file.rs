@@ -37,6 +37,7 @@ use uuid::Uuid;
     request_body = FileUploadRequest,
     responses(
         (status = 200, body = FileResponse),
+        (status = 400, content_type = "application/json", body = ErrorResponse, description = "File larger than the attachment limit in GET /models global_attachments (code=2003, field attachment.file)"),
         (status = 401, content_type = "application/json", body = AuthErrorResponse, description = "Invalid/expired token (code=6103)"),
         (status = 503, content_type = "application/json", body = ErrorResponse, description = "Database timeout/unavailable (code=5001/5000)"),
     ),
@@ -51,6 +52,7 @@ pub async fn upload_file(
         &app_state.settings.file_storage_root,
         claims.user_id,
         req,
+        app_state.settings.attachments.max_file_bytes,
     )
     .await?;
     let response = FileResponse {
