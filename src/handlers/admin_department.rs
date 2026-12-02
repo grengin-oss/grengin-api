@@ -1034,29 +1034,29 @@ pub async fn move_department(
     Json(req): Json<DepartmentMove>,
 ) -> Result<(StatusCode, Json<Department>), AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
+    authz
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_DEPARTMENTS_MANAGE,
+            Some(department_id),
+            PermissionScopeMode::RequireOrgWide,
+            Some(department_id),
+        )
+        .await?;
+    authz
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_DEPARTMENTS_MANAGE,
+            Some(req.new_parent_id),
+            PermissionScopeMode::RequireOrgWide,
+            Some(req.new_parent_id),
+        )
+        .await?;
     let txn = app_state.database.begin().await.map_err(|e| {
         eprintln!("department move transaction error: {e}");
         AuthError::DbTimeout
     })?;
     lock_department_hierarchy(&txn).await?;
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_DEPARTMENTS_MANAGE,
-            Some(department_id),
-            PermissionScopeMode::RequireOrgWide,
-            Some(department_id),
-        )
-        .await?;
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_DEPARTMENTS_MANAGE,
-            Some(req.new_parent_id),
-            PermissionScopeMode::RequireOrgWide,
-            Some(req.new_parent_id),
-        )
-        .await?;
 
     let dept = departments_base_select()
         .filter(departments::Column::Id.eq(department_id))
