@@ -76,9 +76,9 @@ use crate::{
         skills_helpers::{load_skill_knowledge_for_stream, load_skills_for_stream},
         system_prompts,
         web_search::{
-            WEB_SEARCH_TOOL_NAME, add_tool as add_web_search_tool,
-            available as web_search_available, query_from_arguments, search as run_web_search,
-            tool_output as web_search_tool_output,
+            WEB_SEARCH_TOOL_NAME, add_tool as add_web_search_tool, offered as web_search_offered,
+            provider_result as web_search_provider_result, query_from_arguments,
+            run_call as run_web_search_call, stream_result as web_search_stream_result,
         },
     },
     services::{
@@ -706,6 +706,10 @@ pub async fn handle_chat_stream(
             provider: provider.clone(),
         });
     }
+    let model_supports_tools = catalog_model
+        .as_ref()
+        .or(plugin_model_info.as_ref())
+        .is_none_or(|model| model.supports_tools);
     let model_supports_web_search = supports_native_web_search(
         plugin_model_supports_web_search,
         catalog_model_supports_web_search,
@@ -1186,12 +1190,12 @@ pub async fn handle_chat_stream(
     } else {
         mcp_tool_lookup
     };
-    // Models with their own search keep using it; Grengin's search covers the rest.
-    let grengin_web_search = requested_web_search
-        && !web_search
-        && supports_mcp_tools
-        && !via_gateway
-        && web_search_available();
+    let grengin_web_search = web_search_offered(
+        requested_web_search,
+        web_search,
+        supports_mcp_tools && model_supports_tools,
+        via_gateway,
+    );
     if supports_mcp_tools
         && !via_gateway
         && let Some(context) = build_mcp_server_context(&mcp_server_summaries, &mcp_tool_lookup)
@@ -2294,30 +2298,15 @@ pub async fn handle_chat_stream(
                        {
                            let mut provider_tool_results: Vec<llm_plugin::ToolResult> = Vec::new();
 
-                           for (call, query) in pending_web_searches.drain(..) {
-                               if cancel_handle.is_cancelled() {
+                           let last_round = tool_round + 1 >= max_tool_rounds;
+                           for (index, (call, query)) in pending_web_searches.drain(..).enumerate() {
+                               let Some(outcome) = run_web_search_call(query.as_deref(), index, &cancel_handle).await else {
                                    break;
-                               }
-                               let outcome = match query.as_deref() {
-                                   Some(query) => run_web_search(query).await,
-                                   None => Err("the search query is empty".to_string()),
                                };
-                               if let Err(error) = &outcome {
-                                   eprintln!("grengin web search failed: {error}");
-                               }
                                if let Some(id) = call.tool_id.as_ref() {
                                    completed_tr.insert(id.clone());
                                }
-                               let tool_result = ChatStreamToolResult {
-                                   mcp: None,
-                                   tool_name: Some(call.tool_name.clone()),
-                                   tool_id: call.tool_id.clone(),
-                                   kind: Some(ChatToolKind::WebSearch),
-                                   status: Some(if outcome.is_ok() { "success" } else { "error" }.to_string()),
-                                   output: None,
-                                   web_search: outcome.as_ref().ok().cloned(),
-                                   summary: None,
-                               };
+                               let tool_result = web_search_stream_result(&call, &outcome);
                                tool_results.push(serde_json::to_value(&tool_result).unwrap_or_else(|_| json!({})));
                                new_llm_message.tools_results = Set(tool_results.clone());
                                new_llm_message.updated_at = Set(Utc::now());
@@ -2333,14 +2322,7 @@ pub async fn handle_chat_stream(
                                    tool_result: Some(tool_result),
                                };
                                yield Event::default().event(ChatStreamEvents::ToolResult.to_string()).data(chat_stream.to_string());
-                               if let Some(call_id) = call.tool_id.clone() {
-                                   provider_tool_results.push(llm_plugin::ToolResult {
-                                       call_id: llm_plugin::ToolCallId::new(call_id),
-                                       name: call.tool_name.clone(),
-                                       output: web_search_tool_output(&outcome),
-                                       is_error: outcome.is_err(),
-                                   });
-                               }
+                               provider_tool_results.extend(web_search_provider_result(&call, &outcome, last_round));
                            }
 
                            for call in pending_mcp_tool_calls.drain(..) {

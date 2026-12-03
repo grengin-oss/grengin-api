@@ -432,8 +432,7 @@ impl GrenginGrant {
         })
     }
 
-    /// Web search through the service, which holds the search provider's key. Returns the
-    /// service's result document; errors are short messages meant for the model.
+    // The service holds the search provider's key; errors are short messages for the model.
     pub async fn search_web(&self, query: &str) -> Result<Vec<u8>, String> {
         let url = format!("{}{WEB_SEARCH_PATH}", self.service_origin);
         let body = serde_json::json!({ "query": query });

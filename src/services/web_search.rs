@@ -8,16 +8,24 @@ use serde_json::{Value, json};
 
 use crate::{
     dto::{
-        chat_stream::{ChatStreamWebSearchResult, ChatStreamWebSearchResultItem},
+        chat_stream::{
+            ChatStreamToolResult, ChatStreamWebSearchResult, ChatStreamWebSearchResultItem,
+            ChatToolKind,
+        },
         models::{ModelType, ProviderInfo},
     },
-    services::grengin_grant::GrenginGrant,
+    services::{
+        grengin_grant::GrenginGrant, mcp_execution::cancellable_tool_call,
+        provider_stream::ToolCall,
+    },
+    state::StreamCancel,
 };
 
 pub const WEB_SEARCH_TOOL_NAME: &str = "web_search";
 const MAX_RESULTS: usize = 8;
 const MAX_SNIPPET_CHARS: usize = 700;
 const MAX_QUERY_CHARS: usize = 400;
+const MAX_SEARCHES_PER_ROUND: usize = 3;
 
 #[derive(Deserialize)]
 struct SearchResponse {
@@ -36,11 +44,81 @@ struct SearchResult {
 
 // Grengin's own web search for models without a built-in search tool. Registered instances
 // (those with a Grengin identity) search through grengin-service, which holds the provider key.
-pub fn available() -> bool {
+fn available() -> bool {
     GrenginGrant::configured().is_ok()
 }
 
-pub async fn search(query: &str) -> Result<ChatStreamWebSearchResult, String> {
+// Models with their own search keep using it; Grengin's search covers chat models that can call
+// tools. Engines served through the Grengin gateway are not covered yet.
+pub fn offered(
+    requested: bool,
+    native: bool,
+    model_supports_tools: bool,
+    via_gateway: bool,
+) -> bool {
+    requested && !native && model_supports_tools && !via_gateway && available()
+}
+
+// One search a model asked for. Stop cancels it (None); calls past the per-round cap are refused
+// so one step cannot fan out into many slow, rate-limited searches.
+pub async fn run_call(
+    query: Option<&str>,
+    earlier_in_round: usize,
+    cancel: &StreamCancel,
+) -> Option<Result<ChatStreamWebSearchResult, String>> {
+    if earlier_in_round >= MAX_SEARCHES_PER_ROUND {
+        return Some(Err(format!(
+            "at most {MAX_SEARCHES_PER_ROUND} searches per step; answer with the results you have"
+        )));
+    }
+    let Some(query) = query else {
+        return Some(Err("the search query is empty".to_string()));
+    };
+    let outcome = cancellable_tool_call(cancel, search(query)).await?;
+    if let Err(error) = &outcome {
+        eprintln!("grengin web search failed: {error}");
+    }
+    Some(outcome)
+}
+
+pub fn stream_result(
+    call: &ToolCall,
+    outcome: &Result<ChatStreamWebSearchResult, String>,
+) -> ChatStreamToolResult {
+    ChatStreamToolResult {
+        mcp: None,
+        tool_name: Some(call.tool_name.clone()),
+        tool_id: call.tool_id.clone(),
+        kind: Some(ChatToolKind::WebSearch),
+        status: Some(if outcome.is_ok() { "success" } else { "error" }.to_string()),
+        output: None,
+        web_search: outcome.as_ref().ok().cloned(),
+        summary: None,
+    }
+}
+
+// The continuation still offers the tool, so on the last round the model is told to answer.
+pub fn provider_result(
+    call: &ToolCall,
+    outcome: &Result<ChatStreamWebSearchResult, String>,
+    last_round: bool,
+) -> Option<llm_plugin::ToolResult> {
+    let mut output = tool_output(outcome);
+    if last_round && let Some(object) = output.as_object_mut() {
+        object.insert(
+            "note".to_string(),
+            json!("No more searches are available for this reply; answer now with these results."),
+        );
+    }
+    Some(llm_plugin::ToolResult {
+        call_id: llm_plugin::ToolCallId::new(call.tool_id.clone()?),
+        name: call.tool_name.clone(),
+        output,
+        is_error: outcome.is_err(),
+    })
+}
+
+async fn search(query: &str) -> Result<ChatStreamWebSearchResult, String> {
     let grant = GrenginGrant::configured()
         .map_err(|_| "web search needs a registered Grengin instance".to_string())?;
     let bytes = grant.search_web(query).await?;
@@ -90,8 +168,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 }
 
 // On a registered instance, every chat model that can call tools can search in chat (with
-// its own search or Grengin's), so the picker offers the web search toggle for it. Engines served
-// through the Grengin gateway are not covered yet.
+// its own search or Grengin's), so the picker offers the web search toggle for it.
 pub fn advertise_search(providers: &mut [ProviderInfo]) {
     if available() {
         mark_searchable(providers);
@@ -142,7 +219,8 @@ pub fn add_tool(request: &mut ChatRequest) {
 
 pub fn query_from_arguments(arguments: &Value) -> Option<String> {
     let query = arguments.get("query")?.as_str()?.trim();
-    (!query.is_empty()).then(|| truncate_chars(query, MAX_QUERY_CHARS))
+    // Cut without an ellipsis: the service refuses queries over MAX_QUERY_CHARS.
+    (!query.is_empty()).then(|| query.chars().take(MAX_QUERY_CHARS).collect())
 }
 
 // What the model receives: the results as JSON, or the reason the search failed.
@@ -254,6 +332,9 @@ mod tests {
             Some("grengin")
         );
         assert_eq!(query_from_arguments(&json!({"query": "  "})), None);
+        let long = query_from_arguments(&json!({"query": "é".repeat(500)})).unwrap();
+        assert_eq!(long.chars().count(), MAX_QUERY_CHARS);
+        assert!(!long.ends_with('…'));
         assert_eq!(query_from_arguments(&json!({})), None);
     }
 
@@ -274,5 +355,37 @@ mod tests {
         assert_eq!(output["results"][0]["url"], "https://e.com");
         let failed = tool_output(&Err("timeout".into()));
         assert_eq!(failed["error"], "timeout");
+        let call = ToolCall {
+            tool_name: WEB_SEARCH_TOOL_NAME.into(),
+            tool_id: Some("call_1".into()),
+            input: None,
+            index: None,
+            raw: None,
+            web_search: None,
+        };
+        let last = provider_result(&call, &found, true).unwrap();
+        assert!(last.output["note"].as_str().unwrap().contains("answer now"));
+        assert!(!last.is_error);
+        assert!(
+            provider_result(&call, &found, false)
+                .unwrap()
+                .output
+                .get("note")
+                .is_none()
+        );
+        assert!(
+            provider_result(
+                &ToolCall {
+                    tool_id: None,
+                    ..call.clone()
+                },
+                &found,
+                true
+            )
+            .is_none()
+        );
+        let streamed = stream_result(&call, &Err("down".into()));
+        assert_eq!(streamed.status.as_deref(), Some("error"));
+        assert!(matches!(streamed.kind, Some(ChatToolKind::WebSearch)));
     }
 }
