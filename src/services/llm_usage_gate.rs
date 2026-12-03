@@ -15,7 +15,6 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    dto::models::ModelInfo,
     error::AppError,
     models::{
         usage_logs::{self, UsageLogStatus},
@@ -28,11 +27,11 @@ use crate::{
             ensure_model_whitelisted, model_identifiers,
         },
         department_policies::check_model_allowed,
+        model_pricing::ModelPricing,
         notifications::emit_budget_alerts,
         provider_models::resolve_model_info,
     },
     state::SharedState,
-    utils::cost_calc::calculate_cost_decimal,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,21 +73,6 @@ pub struct UsageSubject {
     pub user_id: Uuid,
     pub purpose: UsagePurpose,
     pub conversation_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct ModelRates {
-    pub input: Option<f64>,
-    pub output: Option<f64>,
-}
-
-impl From<Option<&ModelInfo>> for ModelRates {
-    fn from(model: Option<&ModelInfo>) -> Self {
-        Self {
-            input: model.and_then(|model| model.input_token_rate),
-            output: model.and_then(|model| model.output_token_rate),
-        }
-    }
 }
 
 // Providers resize images before charging for them; this is the common per-image ceiling.
@@ -175,7 +159,7 @@ pub struct UsageCharge {
     department_id: Option<Uuid>,
     provider_key: String,
     model: String,
-    rates: ModelRates,
+    rates: ModelPricing,
     unpriced_embedding: bool,
     started: Instant,
 }
@@ -187,7 +171,7 @@ impl UsageCharge {
         department_id: Option<Uuid>,
         provider_key: &str,
         model: &str,
-        rates: ModelRates,
+        rates: ModelPricing,
     ) -> Self {
         Self {
             id: Uuid::new_v4(),
@@ -202,12 +186,7 @@ impl UsageCharge {
     }
 
     pub fn cost(&self, tokens: TokenCounts) -> rust_decimal::Decimal {
-        calculate_cost_decimal(
-            tokens.input,
-            tokens.output,
-            self.rates.input,
-            self.rates.output,
-        )
+        self.rates.input_output_cost(tokens.input, tokens.output)
     }
 
     // The row id is fixed when the charge is authorized, so a write retried after an unknown
@@ -363,11 +342,11 @@ pub async fn authorize_usage(
             field: "model_pricing",
         });
     }
-    let mut rates = ModelRates::from(info.as_ref());
-    let unpriced_embedding = !check_model && rates.input.is_none();
+    let mut rates = ModelPricing::of(info.as_ref());
+    let unpriced_embedding = !check_model && rates.input_rate().is_none();
     if !check_model {
-        rates.input = Some(rates.input.unwrap_or(0.0));
-        rates.output = Some(0.0);
+        rates.ensure_input(0.0);
+        rates.without_output();
     }
     Ok(UsageCharge {
         id: Uuid::new_v4(),
@@ -454,7 +433,7 @@ async fn check_user_policy(
 mod tests {
     use super::*;
 
-    fn charge(rates: ModelRates) -> UsageCharge {
+    fn charge(rates: ModelPricing) -> UsageCharge {
         UsageCharge::pre_authorized(
             UsageSubject {
                 user_id: Uuid::new_v4(),
@@ -470,12 +449,9 @@ mod tests {
 
     #[test]
     fn background_spend_is_priced_with_the_model_rates() {
-        let rates = ModelRates {
-            input: Some(1.0),
-            output: Some(4.0),
-        };
+        let rates = ModelPricing::flat(Some(1.0), Some(4.0));
         assert_eq!(
-            charge(rates).cost(TokenCounts::reported(1_000, 500)),
+            charge(rates.clone()).cost(TokenCounts::reported(1_000, 500)),
             rust_decimal::Decimal::from_str_exact("0.003").unwrap()
         );
         assert_eq!(charge(rates).provider_key, "custom");

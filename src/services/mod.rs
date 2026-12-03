@@ -18,6 +18,8 @@ mod background_spend_tests;
 pub mod branding_helpers;
 pub mod budget_allocation;
 pub mod catalog_download;
+#[cfg(test)]
+mod catalog_spend_tests;
 pub mod chat_attachments;
 pub mod chat_helpers;
 pub mod chat_share_notifications;
@@ -64,6 +66,7 @@ pub mod me_skills_helpers;
 pub mod message_branches;
 pub mod message_helpers;
 pub mod model_picker;
+pub mod model_pricing;
 pub mod models_cache;
 pub mod native_connector_broker;
 pub mod notifications;

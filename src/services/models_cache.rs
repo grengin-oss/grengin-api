@@ -462,7 +462,7 @@ fn https_catalog_url(url: &str) -> Option<String> {
     }
 }
 
-fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
+pub(crate) fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
     let key = get_str(value, "key")?;
     let name = get_str(value, "name")?;
     let engine = get_str(value, "engine")?;
@@ -505,6 +505,7 @@ fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
         image_output_token_rate: None,
         cached_input_token_rate,
         cache_creation_token_rate,
+        pricing_tiers: crate::services::model_pricing::catalog_tiers(value.get("pricingPer1M")),
         max_input_tokens,
         max_output_tokens,
         supports_streaming: true,
@@ -589,6 +590,7 @@ fn parse_image_model(value: &Value) -> Result<ModelInfo, Error> {
         image_output_token_rate,
         cached_input_token_rate: None,
         cache_creation_token_rate: None,
+        pricing_tiers: Vec::new(),
         max_input_tokens: None,
         max_output_tokens: None,
         supports_streaming: false,
@@ -646,6 +648,7 @@ fn parse_embed_model(value: &Value, provider_key: &str) -> Result<ModelInfo, Err
         image_output_token_rate: None,
         cached_input_token_rate: None,
         cache_creation_token_rate: None,
+        pricing_tiers: Vec::new(),
         max_input_tokens,
         max_output_tokens: None,
         supports_streaming: false,

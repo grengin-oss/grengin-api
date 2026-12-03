@@ -400,6 +400,7 @@ mod tests {
             image_output_token_rate: None,
             cached_input_token_rate: None,
             cache_creation_token_rate: None,
+            pricing_tiers: Vec::new(),
             max_input_tokens: None,
             max_output_tokens: None,
             supports_streaming: true,

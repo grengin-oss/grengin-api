@@ -40,7 +40,8 @@ use crate::{
     services::{
         client_ip::TrustedProxies,
         file_storage::{FileWrite, StorageCategory, store_file_bytes},
-        llm_usage_gate::{ModelRates, UsageCharge, UsagePurpose, UsageSubject},
+        llm_usage_gate::{UsageCharge, UsagePurpose, UsageSubject},
+        model_pricing::ModelPricing,
         project_source_processing::process_project_source,
         rag::{EmbeddingTarget, embed_messages, update_conversation_summary},
     },
@@ -743,10 +744,7 @@ fn summary_charge(fixture: &Fixture, user: Uuid, conversation: Option<Uuid>) -> 
         Some(fixture.department),
         &fixture.engine_key,
         TEXT_MODEL,
-        ModelRates {
-            input: Some(2.0),
-            output: Some(8.0),
-        },
+        ModelPricing::flat(Some(2.0), Some(8.0)),
     )
 }
 

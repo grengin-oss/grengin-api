@@ -71,6 +71,20 @@ pub struct ProviderInfo {
     pub models: Vec<ModelInfo>,
 }
 
+// Rates for one provider request whose input exceeds `above_input_tokens`.
+#[derive(Serialize, Clone, Debug, PartialEq, ToSchema)]
+pub struct PricingTier {
+    pub above_input_tokens: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_token_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_token_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_input_token_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation_token_rate: Option<f64>,
+}
+
 #[derive(Serialize, Clone, ToSchema)]
 pub struct ModelInfo {
     pub key: String,
@@ -106,6 +120,8 @@ pub struct ModelInfo {
     pub cached_input_token_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_creation_token_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pricing_tiers: Vec<PricingTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]

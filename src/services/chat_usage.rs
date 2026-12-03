@@ -111,6 +111,8 @@ impl RoundUsage {
 #[derive(Debug, Clone)]
 pub struct TurnUsage {
     finished: UsageTotals,
+    // Each request is priced on its own, because long-context tiers depend on one request's input.
+    finished_rounds: Vec<UsageTotals>,
     round: RoundUsage,
     charged: Decimal,
 }
@@ -119,6 +121,7 @@ impl TurnUsage {
     pub fn new(estimated_input: i32) -> Self {
         Self {
             finished: UsageTotals::default(),
+            finished_rounds: Vec::new(),
             round: RoundUsage {
                 estimated_input,
                 started: true,
@@ -171,6 +174,7 @@ impl TurnUsage {
             .map(|result| estimate_text_tokens(&result.output.to_string()))
             .fold(0i32, i32::saturating_add);
         self.finished = self.finished.add(round);
+        self.finished_rounds.push(round);
         self.round = RoundUsage {
             estimated_input: round
                 .input
@@ -211,7 +215,18 @@ impl TurnUsage {
         .map(&cost_of)
         .min()
         .unwrap_or_default();
-        self.charge(cost_of(&self.finished) + floor)
+        self.charge(self.finished_cost(&cost_of) + floor)
+    }
+
+    pub fn cost_as(&self, end: TurnEnd, cost_of: impl Fn(&UsageTotals) -> Decimal) -> Decimal {
+        self.finished_cost(&cost_of) + cost_of(&self.round.totals(end))
+    }
+
+    fn finished_cost(&self, cost_of: &impl Fn(&UsageTotals) -> Decimal) -> Decimal {
+        self.finished_rounds
+            .iter()
+            .map(cost_of)
+            .fold(Decimal::ZERO, |total, cost| total + cost)
     }
 
     pub fn charge(&mut self, cost: Decimal) -> Decimal {
@@ -253,6 +268,38 @@ mod tests {
             (2_500, 430, 2_930, 200, 40)
         );
         assert!(!totals.estimated);
+    }
+
+    #[test]
+    fn each_tool_round_is_priced_on_its_own_input() {
+        // 1 per token up to 1_000 input tokens, 10 per token above: a long-context tier.
+        let cost_of = |round: &UsageTotals| {
+            Decimal::from(round.input)
+                * if round.input > 1_000 {
+                    Decimal::from(10)
+                } else {
+                    Decimal::ONE
+                }
+        };
+        let mut usage = TurnUsage::new(0);
+        usage.record(Some(800), Some(0), None, None, None);
+        usage.next_round(&[]);
+        usage.record(Some(900), Some(0), None, None, None);
+        assert_eq!(usage.totals().input, 1_700);
+        assert_eq!(
+            usage.cost_as(TurnEnd::Completed, cost_of),
+            Decimal::from(1_700)
+        );
+        usage.next_round(&[]);
+        usage.record(Some(1_200), Some(0), None, None, None);
+        assert_eq!(
+            usage.cost_as(TurnEnd::Completed, cost_of),
+            Decimal::from(1_700 + 12_000)
+        );
+        assert_eq!(
+            usage.checkpoint_cost(cost_of),
+            Decimal::from(1_700 + 12_000)
+        );
     }
 
     #[test]

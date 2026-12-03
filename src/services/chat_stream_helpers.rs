@@ -152,7 +152,11 @@ pub fn ensure_budget_pricing(
             }
             _ => valid_rate(model.output_token_rate),
         };
-        valid_rate(model.input_token_rate) && optional_rates_valid && output_priced
+        let output_required = model.model_type != crate::dto::models::ModelType::TextEmbedder;
+        valid_rate(model.input_token_rate)
+            && optional_rates_valid
+            && output_priced
+            && crate::services::model_pricing::tiers_valid(&model.pricing_tiers, output_required)
     });
     if priced {
         Ok(())
@@ -850,6 +854,7 @@ mod tests {
             image_output_token_rate: None,
             cached_input_token_rate: None,
             cache_creation_token_rate: None,
+            pricing_tiers: Vec::new(),
             max_input_tokens: None,
             max_output_tokens: None,
             supports_streaming: true,
@@ -898,6 +903,27 @@ mod tests {
             info.output_token_rate = Some(1.0);
             assert!(ensure_budget_pricing(true, Some(&info)).is_err());
         }
+    }
+
+    #[test]
+    fn a_long_context_tier_missing_a_rate_cannot_bypass_budget_accounting() {
+        let mut info = model("custom", "model", "Model");
+        info.input_token_rate = Some(1.0);
+        info.output_token_rate = Some(2.0);
+        let tier = crate::dto::models::PricingTier {
+            above_input_tokens: 200_000,
+            input_token_rate: Some(2.0),
+            output_token_rate: None,
+            cached_input_token_rate: None,
+            cache_creation_token_rate: None,
+        };
+        info.pricing_tiers = vec![tier.clone()];
+        assert!(ensure_budget_pricing(true, Some(&info)).is_err());
+        info.pricing_tiers = vec![crate::dto::models::PricingTier {
+            output_token_rate: Some(3.0),
+            ..tier
+        }];
+        assert!(ensure_budget_pricing(true, Some(&info)).is_ok());
     }
 
     #[test]

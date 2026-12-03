@@ -80,10 +80,11 @@ use crate::{
     },
     services::{
         image_gen_helpers::{ImageTokenRates, ImageTokens, generate_and_save},
+        model_pricing::ModelPricing,
         models_cache::get_model_info_cached,
     },
     state::SharedState,
-    utils::cost_calc::{calculate_llm_cost, to_chat_web_search_result, tool_input_to_value},
+    utils::cost_calc::{to_chat_web_search_result, tool_input_to_value},
     utils::llm_error::extract_llm_error_message,
 };
 use axum::{
@@ -652,8 +653,6 @@ pub async fn handle_chat_stream(
         output_rate,
         image_input_rate,
         image_output_rate,
-        cached_input_rate,
-        cache_creation_rate,
         max_output_tokens,
         is_image_gen,
         supports_multiple_images,
@@ -663,24 +662,13 @@ pub async fn handle_chat_stream(
             model.output_token_rate,
             model.image_input_token_rate,
             model.image_output_token_rate,
-            model.cached_input_token_rate,
-            model.cache_creation_token_rate,
             model.max_output_tokens,
             model.model_type == ModelType::ImageGenerator,
             model.supports_multiple_images,
         ),
-        None => (
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            plugin_is_image_only,
-            false,
-        ),
+        None => (None, None, None, None, None, plugin_is_image_only, false),
     };
+    let pricing = ModelPricing::of(catalog_model.as_ref().or(plugin_model_info.as_ref()));
     ensure_model_whitelisted(
         &app_state,
         &provider,
@@ -1254,16 +1242,7 @@ pub async fn handle_chat_stream(
        let mut usage = TurnUsage::new(
            provider_request.as_ref().map(estimate_request_tokens).unwrap_or_default(),
        );
-       let cost_of = move |totals: &UsageTotals| calculate_llm_cost(
-           totals.input,
-           totals.cached_input,
-           totals.cache_creation,
-           totals.output,
-           input_rate,
-           cached_input_rate,
-           cache_creation_rate,
-           output_rate,
-       );
+       let cost_of = |round: &UsageTotals| pricing.cost(round);
        let mut image_gen_cost: Decimal = Decimal::ZERO;
        let mut request_id: Option<String> = None;
        let mut tool_calls: Vec<serde_json::Value> = Vec::new();
@@ -1709,7 +1688,7 @@ pub async fn handle_chat_stream(
                biased;
                _ = cancel_handle.cancelled() => {
                    let totals = usage.ended_as(TurnEnd::Interrupted);
-                   let cancel_cost = usage.charge(cost_of(&totals));
+                   let cancel_cost = usage.charge(usage.cost_as(TurnEnd::Interrupted, cost_of));
                    let cancel_reason = cancel_handle.reason().unwrap_or(StopReason::UserCancelled);
                    stop_reason = Some(cancel_reason);
                    new_llm_message.updated_at = Set(Utc::now());
@@ -2187,7 +2166,7 @@ pub async fn handle_chat_stream(
                      LlmStreamError::Ended => {
                        usage.round_ended();
                        let totals = usage.totals();
-                       let message_cost = usage.charge(cost_of(&totals));
+                       let message_cost = usage.charge(usage.cost_as(TurnEnd::Completed, cost_of));
                        new_llm_message.latency = Set(latency);
                        new_llm_message.request_tokens = Set(totals.input);
                        new_llm_message.response_tokens = Set(totals.output);
@@ -2574,12 +2553,13 @@ pub async fn handle_chat_stream(
 
            if stream_finished {
                // A turn that stopped early is charged from estimates where the provider sent no usage.
-               let totals = usage.ended_as(match stop_reason {
+               let end = match stop_reason {
                    None => TurnEnd::Completed,
                    Some(StopReason::ProviderError) => TurnEnd::Refused,
                    Some(_) => TurnEnd::Interrupted,
-               });
-               let token_cost = usage.charge(cost_of(&totals));
+               };
+               let totals = usage.ended_as(end);
+               let token_cost = usage.charge(usage.cost_as(end, cost_of));
                let message_cost = token_cost + image_gen_cost;
                new_llm_message.request_tokens = Set(totals.input);
                new_llm_message.response_tokens = Set(totals.output);
