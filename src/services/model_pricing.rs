@@ -150,8 +150,19 @@ pub fn plugin_tiers(metadata: &Value) -> Vec<PricingTier> {
 // Malformed entries are kept with missing rates rather than dropped, so budgets refuse the model
 // instead of silently pricing long requests at the base rate.
 fn parse_tiers(value: Option<&Value>, keys: [&str; 4], threshold: &str) -> Vec<PricingTier> {
-    let Some(entries) = value.and_then(Value::as_array) else {
-        return Vec::new();
+    let entries = match value {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(entries)) => entries,
+        // A tiers field of the wrong shape still means the model has long-context prices.
+        Some(_) => {
+            return vec![PricingTier {
+                above_input_tokens: 0,
+                input_token_rate: None,
+                output_token_rate: None,
+                cached_input_token_rate: None,
+                cache_creation_token_rate: None,
+            }];
+        }
     };
     let rate = |entry: &Value, key: &str| entry.get(key).and_then(Value::as_f64);
     let mut tiers: Vec<PricingTier> = entries
@@ -288,7 +299,18 @@ mod tests {
             {"above_input_tokens": 10, "input": 2.0, "output": 2.0}
         ]})));
         assert!(!tiers_valid(&repeated, true));
-        assert!(catalog_tiers(Some(&json!({"tiers": "nope"}))).is_empty());
+        for shape in [json!("nope"), json!({"aboveInputTokens": 10}), json!(5)] {
+            assert!(!tiers_valid(
+                &catalog_tiers(Some(&json!({"tiers": shape.clone()}))),
+                true
+            ));
+            assert!(!tiers_valid(
+                &plugin_tiers(&json!({"pricingTiers": shape})),
+                true
+            ));
+        }
+        assert!(catalog_tiers(Some(&json!({"tiers": null}))).is_empty());
+        assert!(plugin_tiers(&json!({})).is_empty());
     }
 
     #[test]
