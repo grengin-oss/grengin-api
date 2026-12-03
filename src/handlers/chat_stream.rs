@@ -10,8 +10,8 @@ use crate::{
         chat_stream::{
             ActiveSkillInfo, ArtifactSavedPayload, BudgetWarningPayload, ChatInput, ChatStream,
             ChatStreamEvent, ChatStreamEvents, ChatStreamPayload, ChatStreamToolCall,
-            ChatStreamToolResult, ChatStreamWebSearchAction, ChatToolKind, ResumeStreamQuery,
-            SkillsActivePayload,
+            ChatStreamToolResult, ChatStreamToolStatus, ChatStreamWebSearchAction, ChatToolKind,
+            ResumeStreamQuery, SkillsActivePayload, ToolCallState,
         },
         files::File,
     },
@@ -46,7 +46,9 @@ use crate::{
             with_stop_reason,
         },
         chat_usage::{TurnEnd, TurnUsage, UsageTotals, with_usage_estimated},
-        connector_tool_summary::{connector_call_summary, result_summary, stored_tool_call},
+        connector_tool_summary::{
+            ToolFailure, connector_call_summary, result_summary, stored_tool_call, tool_details,
+        },
         conversation_access::{
             can_access_conversation, find_active_conversation_for_user,
             load_readable_linked_projects,
@@ -1314,7 +1316,7 @@ pub async fn handle_chat_stream(
 
           cache_creation_tokens:None,
 
-          tool_result:None,
+          tool_result:None, tool_status: None,
         };
         yield Event::default().event(ChatStreamEvents::Conversation.to_string()).data(first_chat_stream.to_string());
         let mut budget_warning = budget_warning;
@@ -1477,7 +1479,7 @@ pub async fn handle_chat_stream(
                         cost: image_gen_cost.to_f32(),
                         event: None,
                         tool_call: None,
-                        tool_result: None,
+                        tool_result: None, tool_status: None,
                     };
                     yield Event::default().event(ChatStreamEvents::StreamFinished.to_string()).data(finished.to_string());
                 }
@@ -1707,7 +1709,7 @@ pub async fn handle_chat_stream(
                 id: None, title: None, message_id: Some(new_message_id), user_message_id,
                 is_new: None, content: None, input_tokens: None, output_tokens: None,
                 cached_input_tokens: None, cache_creation_tokens: None,
-                latency_ms: None, cost: None, event: None, tool_call: None, tool_result: None,
+                latency_ms: None, cost: None, event: None, tool_call: None, tool_result: None, tool_status: None,
             }.to_string());
 
        let mut persist_error: Option<sea_orm::DbErr> = None;
@@ -1755,7 +1757,7 @@ pub async fn handle_chat_stream(
                        cost: cancel_cost.to_f32(),
                        event: None,
                        tool_call: None,
-                       tool_result: None,
+                       tool_result: None, tool_status: None,
                    };
                    yield Event::default()
                        .event(ChatStreamEvents::Cancelled.to_string())
@@ -1809,7 +1811,7 @@ pub async fn handle_chat_stream(
                                    input_tokens: None, output_tokens: None,
                                    cached_input_tokens: None, cache_creation_tokens: None,
                                    latency_ms: None, cost: None,
-                                   event: None, tool_call: None, tool_result: None,
+                                   event: None, tool_call: None, tool_result: None, tool_status: None,
                                };
                                yield Event::default().event(ChatStreamEvents::Delta.to_string()).data(chat_stream.to_string());
                            }
@@ -1932,7 +1934,7 @@ pub async fn handle_chat_stream(
                                        query: action.query,
                                        queries: action.queries,
                                    }),
-                                   summary: None,
+                                   ..Default::default()
                                })
                            } else if let (true, Some(tool_id), Some(input_value)) = (
                                grengin_web_search.is_some() && resolved_name == WEB_SEARCH_TOOL_NAME,
@@ -1955,13 +1957,11 @@ pub async fn handle_chat_stream(
                                    ));
                                    emitted_tc.insert(tool_id.clone(), resolved_name.clone());
                                    ChatStreamToolCall {
-                                       summary: None,
                                        tool_name: resolved_name.clone(),
                                        tool_id: Some(tool_id),
-                                       input_text: None,
-                                       input: None,
                                        kind: Some(ChatToolKind::WebSearch),
                                        web_search: Some(ChatStreamWebSearchAction { query, queries: None }),
+                                       ..Default::default()
                                    }
                                })
                            } else if let (Some(tool_id), Some(input_value)) =
@@ -1984,16 +1984,17 @@ pub async fn handle_chat_stream(
                                        summary: Some(connector_call_summary(descriptor, &resolved_name, Some(input_value))),
                                        tool_name: resolved_name.clone(),
                                        tool_id: Some(tool_id),
-                                       input_text: None,
-                                       input: None,
                                        kind: Some(ChatToolKind::Other),
-                                       web_search: None,
+                                       tool: descriptor.map(tool_details),
+                                       state: Some(ToolCallState::Preparing),
+                                       ..Default::default()
                                    }
                                })
                            } else {
                                None
                            };
-                           if let Some(tool_call) = tool_call {
+                           if let Some(mut tool_call) = tool_call {
+                               tool_call.text_offset = Some(message_content.encode_utf16().count());
                                tool_calls.push(stored_tool_call(&tool_call));
                                new_llm_message.tools_calls = Set(tool_calls.clone());
                                new_llm_message.updated_at = Set(Utc::now());
@@ -2017,7 +2018,7 @@ pub async fn handle_chat_stream(
 
                                    cache_creation_tokens:None,
 
-                                   tool_result:None,
+                                   tool_result:None, tool_status: None,
                                };
                                yield Event::default().event(ChatStreamEvents::ToolCall.to_string()).data(chat_stream.to_string());
                            }
@@ -2048,7 +2049,7 @@ pub async fn handle_chat_stream(
 
                                cache_creation_tokens:None,
 
-                               tool_result:None,
+                               tool_result:None, tool_status: None,
                            };
                            yield Event::default().event(ChatStreamEvents::Event.to_string()).data(chat_stream.to_string());
                        }
@@ -2071,13 +2072,12 @@ pub async fn handle_chat_stream(
                                    emitted_tc.insert(id.clone(), call.tool_name.clone());
                                }
                                let tool_call = ChatStreamToolCall {
-                                   summary: None,
-                                   input: None,
                                    tool_name: call.tool_name.clone(),
                                    tool_id: call.tool_id.clone(),
-                                   input_text: None,
                                    kind: Some(ChatToolKind::WebSearch),
                                    web_search: Some(ChatStreamWebSearchAction { query, queries: None }),
+                                   text_offset: Some(message_content.encode_utf16().count()),
+                                   ..Default::default()
                                };
                                tool_calls.push(stored_tool_call(&tool_call));
                                new_llm_message.tools_calls = Set(tool_calls.clone());
@@ -2091,7 +2091,7 @@ pub async fn handle_chat_stream(
                                    is_new: None, content: None, input_tokens: None, output_tokens: None,
                                    latency_ms: None, cost: None, event: None,
                                    tool_call: Some(tool_call),
-                                   cached_input_tokens: None, cache_creation_tokens: None, tool_result: None,
+                                   cached_input_tokens: None, cache_creation_tokens: None, tool_result: None, tool_status: None,
                                };
                                yield Event::default().event(ChatStreamEvents::ToolCall.to_string()).data(chat_stream.to_string());
                                continue;
@@ -2108,12 +2108,13 @@ pub async fn handle_chat_stream(
                            }
                            let tool_call = ChatStreamToolCall {
                                summary: Some(connector_call_summary(descriptor, &call.tool_name, Some(&arguments))),
-                               input: None,
                                tool_name: call.tool_name.clone(),
                                tool_id: call.tool_id.clone(),
-                               input_text: None,
                                kind: Some(ChatToolKind::Other),
-                               web_search: None,
+                               tool: descriptor.map(tool_details),
+                               state: Some(ToolCallState::Preparing),
+                               text_offset: Some(message_content.encode_utf16().count()),
+                               ..Default::default()
                            };
                            tool_calls.push(stored_tool_call(&tool_call));
                            new_llm_message.tools_calls = Set(tool_calls.clone());
@@ -2138,7 +2139,7 @@ pub async fn handle_chat_stream(
 
                                cache_creation_tokens:None,
 
-                               tool_result:None,
+                               tool_result:None, tool_status: None,
                            };
                            yield Event::default().event(ChatStreamEvents::ToolCall.to_string()).data(chat_stream.to_string());
                        }
@@ -2156,14 +2157,13 @@ pub async fn handle_chat_stream(
                                let tool_call = ChatStreamToolCall {
                                    tool_name: "web_search_call".to_string(),
                                    tool_id: Some(resolved_id),
-                                   input_text: None,
-                                   input: None,
                                    kind: Some(ChatToolKind::WebSearch),
                                    web_search: Some(ChatStreamWebSearchAction {
                                        query: entry.query.clone(),
                                        queries: entry.queries.clone(),
                                    }),
-                                   summary: None,
+                                   text_offset: Some(message_content.encode_utf16().count()),
+                                   ..Default::default()
                                };
                                tool_calls.push(stored_tool_call(&tool_call));
                                new_llm_message.tools_calls = Set(tool_calls.clone());
@@ -2188,7 +2188,7 @@ pub async fn handle_chat_stream(
 
                                    cache_creation_tokens:None,
 
-                                   tool_result:None,
+                                   tool_result:None, tool_status: None,
                                };
                                yield Event::default().event(ChatStreamEvents::ToolCall.to_string()).data(chat_stream.to_string());
                            }
@@ -2208,9 +2208,8 @@ pub async fn handle_chat_stream(
                                    tool_id: Some(resolved_id),
                                    kind: Some(ChatToolKind::WebSearch),
                                    status: Some("success".to_string()),
-                                   output: None,
                                    web_search: Some(to_chat_web_search_result(&entry)),
-                                   summary: None,
+                                   ..Default::default()
                                };
                                tool_results.push(serde_json::to_value(&tool_result).unwrap_or_else(|_| json!({})));
                                new_llm_message.tools_results = Set(tool_results.clone());
@@ -2235,7 +2234,7 @@ pub async fn handle_chat_stream(
 
                                    cache_creation_tokens:None,
 
-                                   tool_result:Some(tool_result),
+                                   tool_result:Some(tool_result), tool_status: None,
                                };
                                yield Event::default().event(ChatStreamEvents::ToolResult.to_string()).data(chat_stream.to_string());
                            }
@@ -2284,7 +2283,7 @@ pub async fn handle_chat_stream(
                                cache_creation_tokens: (totals.cache_creation > 0).then_some(totals.cache_creation),
                                latency_ms: Some(latency),
                                cost: message_cost.to_f32(),
-                               event: None, tool_call: None, tool_result: None,
+                               event: None, tool_call: None, tool_result: None, tool_status: None,
                            }.to_string());
                        if ((mcp_tooling_enabled && !pending_mcp_tool_calls.is_empty())
                            || !pending_web_searches.is_empty())
@@ -2312,9 +2311,8 @@ pub async fn handle_chat_stream(
                                    tool_id: call.tool_id.clone(),
                                    kind: Some(ChatToolKind::WebSearch),
                                    status: Some(if outcome.is_ok() { "success" } else { "error" }.to_string()),
-                                   output: None,
                                    web_search: outcome.as_ref().ok().cloned(),
-                                   summary: None,
+                                   ..Default::default()
                                };
                                tool_results.push(serde_json::to_value(&tool_result).unwrap_or_else(|_| json!({})));
                                new_llm_message.tools_results = Set(tool_results.clone());
@@ -2328,7 +2326,7 @@ pub async fn handle_chat_stream(
                                    is_new: None, content: None, input_tokens: None, output_tokens: None,
                                    latency_ms: None, cost: None, event: None, tool_call: None,
                                    cached_input_tokens: None, cache_creation_tokens: None,
-                                   tool_result: Some(tool_result),
+                                   tool_result: Some(tool_result), tool_status: None,
                                };
                                yield Event::default().event(ChatStreamEvents::ToolResult.to_string()).data(chat_stream.to_string());
                                if let Some(call_id) = call.tool_id.clone() {
@@ -2375,7 +2373,7 @@ pub async fn handle_chat_stream(
                                let mut oauth_prompt_event: Option<McpOauthPrompt> = None;
                                let exec_start = Instant::now();
                                let call_result = if let Some(error) = access_error {
-                                   Err(error)
+                                   Err(ToolFailure::new(error, ToolCallState::Blocked))
                                } else {
                                    let client = app_state.mcp_clients.read().await.get(&tool_ref.server_id).cloned();
                                    let requirement = client.as_ref().map(|client| client.connection_requirement());
@@ -2442,8 +2440,15 @@ pub async fn handle_chat_stream(
                                                        .event("mcp_oauth_required")
                                                        .data(data);
                                                }
-                                               Err("mcp oauth connection required".to_string())
+                                               Err(ToolFailure::new("mcp oauth connection required", ToolCallState::NeedsInput))
                                            } else {
+                                               if let Some(tool_id) = call.tool_id.clone() {
+                                                   let chat_stream = ChatStream {
+                                                       tool_status: Some(ChatStreamToolStatus { tool_id, state: ToolCallState::Running }),
+                                                       ..Default::default()
+                                                   };
+                                                   yield Event::default().event(ChatStreamEvents::ToolStatus.to_string()).data(chat_stream.to_string());
+                                               }
                                                match crate::services::mcp_execution::cancellable_tool_call(
                                                    &cancel_handle,
                                                    crate::services::mcp_tools::call_with_current_access(
@@ -2455,20 +2460,20 @@ pub async fn handle_chat_stream(
                                                        claims.user_id,
                                                    ),
                                                ).await {
-                                                   Some(result) => result.map_err(|e| e.to_string()),
+                                                   Some(result) => result.map_err(ToolFailure::from),
                                                    None => break,
                                                }
                                            }
                                        }
-                                       None => Err(format!(
-                                           "mcp server {} not connected",
-                                           tool_ref.server_id
+                                       None => Err(ToolFailure::new(
+                                           format!("mcp server {} not connected", tool_ref.server_id),
+                                           ToolCallState::Unreachable,
                                        )),
                                    }
                                };
 
                                let duration_ms = exec_start.elapsed().as_millis() as i32;
-                               let (output_payload, result_value, is_error) = match call_result {
+                               let (output_payload, result_value, is_error, state, timeout_s) = match call_result {
                                    Ok(result) => {
                                        let result_value =
                                            serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
@@ -2477,9 +2482,10 @@ pub async fn handle_chat_stream(
                                            .clone()
                                            .unwrap_or_else(|| result_value.clone());
                                        let is_error = result.is_error.unwrap_or(false);
-                                       (output_payload, result_value, is_error)
+                                       let state = if is_error { ToolCallState::AppError } else { ToolCallState::Done };
+                                       (output_payload, result_value, is_error, state, None)
                                    }
-                                   Err(error) => {
+                                   Err(ToolFailure { error, state, timeout_s }) => {
                                        let error_payload = if let Some(prompt) = oauth_prompt.clone() {
                                            let payload = McpOauthErrorPayload {
                                                error,
@@ -2496,7 +2502,7 @@ pub async fn handle_chat_stream(
                                                "is_error": true
                                            })
                                        };
-                                       (error_payload.clone(), error_payload, true)
+                                       (error_payload.clone(), error_payload, true, state, timeout_s)
                                    }
                                };
 
@@ -2511,7 +2517,7 @@ pub async fn handle_chat_stream(
                                    user_id: Set(Some(claims.user_id)),
                                    user_email: Set(Some(claims.sub.clone())),
                                    arguments: Set(Some(args_for_call.clone())),
-                                   result: Set(Some(result_value.clone())),
+                                   result: Set(Some(crate::services::mcp_execution::result_for_storage(result_value.clone()))),
                                    is_error: Set(is_error),
                                    duration_ms: Set(Some(duration_ms)),
                                    executed_at: Set(executed_at),
@@ -2537,9 +2543,11 @@ pub async fn handle_chat_stream(
                                    tool_id: call.tool_id.clone(),
                                    kind: Some(ChatToolKind::Other),
                                    status: Some(if is_error { "error" } else { "success" }.to_string()),
-                                   output: None,
-                                   web_search: None,
                                    summary: Some(result_summary(&output_payload, is_error)),
+                                   state: Some(state),
+                                   duration_ms: Some(duration_ms),
+                                   timeout_s,
+                                   ..Default::default()
                                };
                                tool_results.push(
                                    serde_json::to_value(&tool_result).unwrap_or_else(|_| json!({})),
@@ -2566,7 +2574,7 @@ pub async fn handle_chat_stream(
 
                                    cache_creation_tokens:None,
 
-                                   tool_result:Some(tool_result),
+                                   tool_result:Some(tool_result), tool_status: None,
                                };
                                yield Event::default().event(ChatStreamEvents::ToolResult.to_string()).data(chat_stream.to_string());
 
@@ -2574,7 +2582,9 @@ pub async fn handle_chat_stream(
                                    provider_tool_results.push(llm_plugin::ToolResult {
                                        call_id: llm_plugin::ToolCallId::new(call_id),
                                        name: call.tool_name.clone(),
-                                       output: if via_gateway { gateway_tool_output(&result_value, is_error) } else { output_payload },
+                                       output: crate::services::mcp_execution::output_for_model(
+                                           if via_gateway { gateway_tool_output(&result_value, is_error) } else { output_payload },
+                                       ),
                                        is_error,
                                    });
                                }
@@ -2732,9 +2742,9 @@ pub async fn handle_chat_stream(
                            tool_id: Some(tool_id.clone()),
                            kind: Some(ChatToolKind::Other),
                            status: Some("error".to_string()),
-                           output: None,
-                           web_search: None,
                            summary: Some(result_summary(&json!({"error": "Tool execution did not complete"}), true)),
+                           state: Some(ToolCallState::Stopped),
+                           ..Default::default()
                        };
                        tool_results.push(serde_json::to_value(&failed).unwrap_or_else(|_| json!({})));
                        new_llm_message.tools_results = Set(tool_results.clone());
@@ -2743,7 +2753,7 @@ pub async fn handle_chat_stream(
                            content: None, input_tokens: None, output_tokens: None,
                            cached_input_tokens: None, cache_creation_tokens: None,
                            latency_ms: None, cost: None, event: None, tool_call: None,
-                           tool_result: Some(failed),
+                           tool_result: Some(failed), tool_status: None,
                        };
                        yield Event::default().event(ChatStreamEvents::ToolResult.to_string()).data(chat_stream.to_string());
                    }
@@ -2784,7 +2794,7 @@ pub async fn handle_chat_stream(
                        input_tokens: None, output_tokens: None,
                        cached_input_tokens: None, cache_creation_tokens: None,
                        latency_ms: None, cost: None,
-                       event: None, tool_call: None, tool_result: None,
+                       event: None, tool_call: None, tool_result: None, tool_status: None,
                    };
                    yield Event::default().event(ChatStreamEvents::Delta.to_string()).data(chat_stream.to_string());
                }
@@ -2903,7 +2913,7 @@ pub async fn handle_chat_stream(
                    cost: message_cost.to_f32(),
                    event: None,
                    tool_call: None,
-                   tool_result: None,
+                   tool_result: None, tool_status: None,
                };
                let mut turn_visible = edit_in_progress.is_none()
                    && matches!(is_shown(&app_state.database, new_message_id).await, Ok(true));

@@ -81,6 +81,23 @@ pub fn to_server_dto(state: &SharedState, model: mcp_servers::Model, connected: 
     }
 }
 
+pub fn set_tool_details(model: &mut mcp_tools::ActiveModel, tool: &rmcp::model::Tool) {
+    let annotations = tool.annotations.as_ref();
+    model.title = Set(tool
+        .title
+        .clone()
+        .or_else(|| annotations.and_then(|a| a.title.clone()))
+        .filter(|title| !title.trim().is_empty()));
+    model.is_read_only = Set(annotations.and_then(|a| a.read_only_hint).unwrap_or(false));
+    model.destructive_hint = Set(annotations.and_then(|a| a.destructive_hint));
+    model.idempotent_hint = Set(annotations.and_then(|a| a.idempotent_hint));
+    model.open_world_hint = Set(annotations.and_then(|a| a.open_world_hint));
+    model.output_schema = Set(tool
+        .output_schema
+        .as_ref()
+        .and_then(|schema| serde_json::to_value(schema.as_ref()).ok()));
+}
+
 pub fn to_tool_dto(model: &mcp_tools::Model) -> McpTool {
     McpTool {
         id: model.id,
@@ -1142,6 +1159,42 @@ async fn delete_oauth_state(state: &SharedState, oauth_state_id: Uuid) -> Result
 #[cfg(test)]
 mod tests {
     use super::{OAuthCallbackOutcome, retain_refresh_token};
+
+    #[test]
+    fn synced_tools_keep_title_hints_and_output_schema() {
+        use crate::models::mcp_tools;
+        use rmcp::model::{Tool, ToolAnnotations};
+        use sea_orm::ActiveValue;
+        use std::sync::Arc;
+
+        let schema = Arc::new(serde_json::Map::new());
+        let mut tool = Tool::new("search_issues", "Search", schema.clone());
+        let mut annotations = ToolAnnotations::new();
+        annotations.title = Some("Search issues".into());
+        annotations.read_only_hint = Some(true);
+        annotations.destructive_hint = Some(false);
+        tool.annotations = Some(annotations);
+        tool.output_schema = Some(schema);
+        let mut model = mcp_tools::ActiveModel::default();
+        super::set_tool_details(&mut model, &tool);
+        assert_eq!(model.title, ActiveValue::Set(Some("Search issues".into())));
+        assert_eq!(model.is_read_only, ActiveValue::Set(true));
+        assert_eq!(model.destructive_hint, ActiveValue::Set(Some(false)));
+        assert_eq!(model.idempotent_hint, ActiveValue::Set(None));
+        assert_eq!(
+            model.output_schema,
+            ActiveValue::Set(Some(serde_json::json!({})))
+        );
+
+        tool.title = Some("Find issues".into());
+        tool.annotations = None;
+        tool.output_schema = None;
+        super::set_tool_details(&mut model, &tool);
+        assert_eq!(model.title, ActiveValue::Set(Some("Find issues".into())));
+        assert_eq!(model.is_read_only, ActiveValue::Set(false));
+        assert_eq!(model.destructive_hint, ActiveValue::Set(None));
+        assert_eq!(model.output_schema, ActiveValue::Set(None));
+    }
     use crate::services::mcp_client::{McpClientError, McpOAuthTokens};
 
     #[test]

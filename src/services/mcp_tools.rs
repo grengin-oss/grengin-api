@@ -66,11 +66,16 @@ pub struct McpToolDescriptor {
     pub server_id: Uuid,
     pub server_name: String,
     pub server_description: Option<String>,
+    pub server_icon: Option<String>,
     pub tool_id: Uuid,
     pub original_name: String,
+    pub title: Option<String>,
     pub description: Option<String>,
     pub input_schema: Value,
     pub is_read_only: bool,
+    pub destructive_hint: Option<bool>,
+    pub idempotent_hint: Option<bool>,
+    pub open_world_hint: Option<bool>,
     pub permission: mcp_access_policies::McpPermission,
 }
 
@@ -364,7 +369,7 @@ async fn ensure_current_access(
     user: Uuid,
 ) -> Result<(), McpClientError> {
     let unavailable = |_| McpClientError::Config("mcp authorization unavailable".into());
-    let denied = || McpClientError::Config("mcp access denied or configuration changed".into());
+    let denied = || McpClientError::AccessDenied;
     let owner = users::Entity::find_by_id(user)
         .one(db)
         .await
@@ -600,11 +605,16 @@ pub async fn load_mcp_tools(
             server_id: tool.server_id,
             server_name: server_name.clone(),
             server_description: server_description.clone(),
+            server_icon: server_model.icon.clone(),
             tool_id: tool.id,
             original_name: tool.original_name.clone(),
+            title: tool.title.clone(),
             description: tool.description.clone(),
             input_schema: normalize_openai_parameters(&tool.input_schema),
             is_read_only: tool.is_read_only,
+            destructive_hint: tool.destructive_hint,
+            idempotent_hint: tool.idempotent_hint,
+            open_world_hint: tool.open_world_hint,
             permission: tool_access.permission,
         };
 
