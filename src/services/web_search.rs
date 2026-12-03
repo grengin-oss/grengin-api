@@ -8,7 +8,10 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::dto::chat_stream::{ChatStreamWebSearchResult, ChatStreamWebSearchResultItem};
+use crate::dto::{
+    chat_stream::{ChatStreamWebSearchResult, ChatStreamWebSearchResultItem},
+    models::{ModelType, ProviderInfo},
+};
 
 pub const WEB_SEARCH_TOOL_NAME: &str = "web_search";
 const MAX_RESULTS: usize = 8;
@@ -138,6 +141,28 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+// With Grengin's search configured, every chat model that can call tools can search in chat (with
+// its own search or Grengin's), so the picker offers the web search toggle for it. Engines served
+// through the Grengin gateway are not covered yet.
+pub fn advertise_search(providers: &mut [ProviderInfo]) {
+    if SearxngSearch::from_env().is_some() {
+        mark_searchable(providers);
+    }
+}
+
+fn mark_searchable(providers: &mut [ProviderInfo]) {
+    for provider in providers
+        .iter_mut()
+        .filter(|provider| provider.key != "grengin")
+    {
+        for model in &mut provider.models {
+            if model.model_type == ModelType::TextGenerator && model.supports_tools {
+                model.supports_web_search = true;
+            }
+        }
+    }
+}
+
 // Adds the search tool next to any connector tools; the model decides when to call it.
 pub fn add_tool(request: &mut ChatRequest) {
     request.tools.push(ToolDefinition {
@@ -248,6 +273,47 @@ mod tests {
         }]);
         assert_eq!(items[0].title, "docs.rs");
         assert_eq!(items[0].snippet, None);
+    }
+
+    #[test]
+    fn tool_capable_chat_models_are_offered_search_except_through_the_gateway() {
+        let model = |key: &str, model_type: ModelType, tools: bool| crate::dto::models::ModelInfo {
+            model_type,
+            supports_tools: tools,
+            supports_web_search: false,
+            ..crate::services::models_cache::parse_text_model(
+                &json!({"key": key, "name": key, "engine": "cerebras"}),
+            )
+            .unwrap()
+        };
+        let provider = |key: &str, models| ProviderInfo {
+            key: key.into(),
+            name: key.into(),
+            icon: String::new(),
+            icon_dark: String::new(),
+            status: "enabled".into(),
+            models,
+        };
+        let mut providers = vec![
+            provider(
+                "cerebras",
+                vec![
+                    model("chat", ModelType::TextGenerator, true),
+                    model("no-tools", ModelType::TextGenerator, false),
+                    model("image", ModelType::ImageGenerator, true),
+                ],
+            ),
+            provider(
+                "grengin",
+                vec![model("routed", ModelType::TextGenerator, true)],
+            ),
+        ];
+        mark_searchable(&mut providers);
+        let searchable = |p: usize, m: usize| providers[p].models[m].supports_web_search;
+        assert!(searchable(0, 0));
+        assert!(!searchable(0, 1));
+        assert!(!searchable(0, 2));
+        assert!(!searchable(1, 0));
     }
 
     #[test]

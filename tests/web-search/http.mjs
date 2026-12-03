@@ -94,6 +94,10 @@ try {
   const config = { manifest: { ...manifest, id: 'searchless', name: 'Searchless' }, configuration: {}, baseUrlOverride: `http://127.0.0.1:${model.address().port}/v1/`, allowInsecureHttp: true, allowPrivateNetwork: true };
   await call('POST', '/admin/ai-engines', { display_name: 'Searchless', api_key: 'sk-local', is_enabled: true, whitelisted_models: ['mock-chat'], default_model: 'mock-chat', plugin_config: config }, 201);
 
+  const picker = JSON.parse(await call('GET', '/models', undefined, 200));
+  const offeredModel = picker.providers.find(p => p.key === 'searchless')?.models.find(m => m.key === 'mock-chat');
+  ok('0 the picker offers web search for a tool-capable model without built-in search', offeredModel?.supports_web_search === true, JSON.stringify(offeredModel ?? null).slice(0, 300));
+
   const stream = await call('POST', '/chat/stream', { provider: 'searchless', model_name: 'mock-chat', web_search: true, messages: [{ role: 'user', content: 'What is new in Grengin?', files: [] }] }, 200);
   const events = [...stream.matchAll(/^data: (.+)$/gm)].flatMap(m => { try { return [JSON.parse(m[1])]; } catch { return []; } });
   const toolCall = events.map(e => e.tool_call).find(Boolean);
