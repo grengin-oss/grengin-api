@@ -126,6 +126,7 @@ pub struct DeclarativeProvider {
     stream_client: Client,
     runtime: Arc<ProviderRuntimeConfig>,
     authorization: Option<Arc<dyn RequestAuthorization>>,
+    includes_declared_models: bool,
 }
 
 /// Chooses how an operation's `timeoutMs` is enforced.
@@ -231,7 +232,13 @@ impl DeclarativeProvider {
             stream_client,
             runtime: Arc::new(runtime),
             authorization,
+            includes_declared_models: false,
         })
+    }
+
+    pub fn with_declared_models(mut self) -> Self {
+        self.includes_declared_models = true;
+        self
     }
 
     pub fn manifest(&self) -> &ProviderManifestV1 {
@@ -635,6 +642,10 @@ impl DeclarativeProvider {
 }
 
 impl ProviderPlugin for DeclarativeProvider {
+    fn includes_declared_models(&self) -> bool {
+        self.includes_declared_models
+    }
+
     fn descriptor(&self) -> &ProviderDescriptor {
         &self.descriptor
     }
@@ -1233,6 +1244,10 @@ fn dispatch_error(error: ProviderError, authorized: bool) -> ProviderError {
 
 #[async_trait]
 impl ModelProvider for DeclarativeProvider {
+    fn has_live_listing(&self) -> bool {
+        self.manifest.operations.list_models.is_some()
+    }
+
     fn static_models(&self) -> Vec<ProviderModel> {
         self.manifest
             .models

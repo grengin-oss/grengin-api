@@ -275,7 +275,12 @@ pub fn compile_engine(
             catalog.clone(),
         )?));
     }
-    Ok(Arc::new(compile_provider(config, engine_key, api_key)?))
+    let provider = compile_provider(config, engine_key, api_key)?;
+    Ok(Arc::new(if catalog.is_none() {
+        provider.with_declared_models()
+    } else {
+        provider
+    }))
 }
 
 pub fn provider_plugin_version(engine: &ai_engines::Model) -> Option<String> {

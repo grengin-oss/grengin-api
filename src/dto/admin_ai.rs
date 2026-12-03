@@ -178,6 +178,10 @@ pub struct AIEngineConnectionTest {
     pub mode: String,
     pub models_available: Option<usize>,
     pub error_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_results: Option<AIEngineModels>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_status: Option<ApiKeyStatus>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -187,12 +191,29 @@ pub struct AIEngineValidation {
     pub models_available: i64,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct AIEngineModels {
     pub models: Vec<AiModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<ModelDiscovery>,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ModelDiscovery {
+    pub status: ModelDiscoveryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelDiscoveryStatus {
+    Live,
+    ConfiguredOnly,
+    Failed,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct AiModel {
     pub model_id: String,
     pub display_name: String,
@@ -213,7 +234,7 @@ pub struct AiModel {
     pub price_per_image: Option<f64>,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct AiModelCapabilities {
     pub vision: bool,
     pub function_calling: bool,
@@ -353,10 +374,13 @@ mod tests {
             mode: "model_list".to_string(),
             models_available: Some(3),
             error_class: None,
+            model_results: None,
+            api_key_status: Some(ApiKeyStatus::Invalid),
         };
         let value = serde_json::to_value(response).expect("connection test response JSON");
 
         assert_eq!(value["models_available"], 3);
+        assert_eq!(value["api_key_status"], "invalid");
         assert!(value.get("error_class").is_some());
         assert!(value.get("modelsAvailable").is_none());
         assert!(value.get("errorClass").is_none());
