@@ -474,6 +474,7 @@ impl DiscoveryCatalog {
                     .map(|version| version.version.clone())
                     .unwrap_or_default(),
                 available_versions,
+                model_count: None,
             });
         }
         providers.sort_by(|left, right| left.id.cmp(&right.id));

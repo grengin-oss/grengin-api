@@ -77,10 +77,6 @@ use crate::{
         reply_ledger::{charge_unsaved_reply, save_reply},
         skills_helpers::{load_skill_knowledge_for_stream, load_skills_for_stream},
         system_prompts,
-        web_search::{
-            SearxngSearch, WEB_SEARCH_TOOL_NAME, add_tool as add_web_search_tool,
-            query_from_arguments, tool_output as web_search_tool_output,
-        },
     },
     services::{
         image_gen_helpers::{ImageTokenRates, ImageTokens, generate_and_save},
@@ -1137,8 +1133,8 @@ pub async fn handle_chat_stream(
     let artifact_enabled = active_skills
         .iter()
         .any(|s| s.identifier == "artifact-create");
-    let requested_web_search = web_search || skill_web_search;
-    let web_search = effective_native_web_search(requested_web_search, model_supports_web_search);
+    let web_search =
+        effective_native_web_search(web_search || skill_web_search, model_supports_web_search);
     let selected_mcp_servers = {
         let mut merged = selected_mcp_servers;
         for id in skill_mcp_server_ids {
@@ -1187,11 +1183,6 @@ pub async fn handle_chat_stream(
     } else {
         mcp_tool_lookup
     };
-    // Models with their own search keep using it; Grengin's search covers the rest.
-    let grengin_web_search =
-        (requested_web_search && !web_search && supports_mcp_tools && !via_gateway)
-            .then(SearxngSearch::from_env)
-            .flatten();
     if supports_mcp_tools
         && !via_gateway
         && let Some(context) = build_mcp_server_context(&mcp_server_summaries, &mcp_tool_lookup)
@@ -1227,9 +1218,6 @@ pub async fn handle_chat_stream(
             && let Some(tool_name) = mcp_tool_lookup.keys().next()
         {
             provider_request.tool_choice = Some(llm_plugin::ToolChoice::Named(tool_name.clone()));
-        }
-        if grengin_web_search.is_some() {
-            add_web_search_tool(&mut provider_request);
         }
         Some(provider_request)
     } else {
@@ -1292,7 +1280,6 @@ pub async fn handle_chat_stream(
        let mut tool_round: usize = 0;
        let max_tool_rounds: usize = 3;
        let mut pending_mcp_tool_calls: Vec<ToolCall> = Vec::new();
-       let mut pending_web_searches: Vec<(ToolCall, Option<String>)> = Vec::new();
        // tool_id → tool_name for every tool_call SSE emitted to the client (non-artifact).
        // Used to flush unresolved calls as failed results when the stream ends early.
        let mut emitted_tc: HashMap<String, String> = HashMap::new();
@@ -1936,34 +1923,6 @@ pub async fn handle_chat_stream(
                                    }),
                                    ..Default::default()
                                })
-                           } else if let (true, Some(tool_id), Some(input_value)) = (
-                               grengin_web_search.is_some() && resolved_name == WEB_SEARCH_TOOL_NAME,
-                               tool_input.tool_id.clone(),
-                               parsed_input.as_ref(),
-                           ) {
-                               // Grengin's own search, announced once its arguments are complete.
-                               seen_tool_call_ids.insert(tool_id.clone()).then(|| {
-                                   let query = query_from_arguments(input_value);
-                                   pending_web_searches.push((
-                                       ToolCall {
-                                           tool_name: resolved_name.clone(),
-                                           tool_id: Some(tool_id.clone()),
-                                           input: Some(ToolInput::Json(input_value.clone())),
-                                           index: tool_input.index,
-                                           raw: None,
-                                           web_search: None,
-                                       },
-                                       query.clone(),
-                                   ));
-                                   emitted_tc.insert(tool_id.clone(), resolved_name.clone());
-                                   ChatStreamToolCall {
-                                       tool_name: resolved_name.clone(),
-                                       tool_id: Some(tool_id),
-                                       kind: Some(ChatToolKind::WebSearch),
-                                       web_search: Some(ChatStreamWebSearchAction { query, queries: None }),
-                                       ..Default::default()
-                                   }
-                               })
                            } else if let (Some(tool_id), Some(input_value)) =
                                (tool_input.tool_id.clone(), parsed_input.as_ref())
                            {
@@ -2064,37 +2023,6 @@ pub async fn handle_chat_stream(
                                if !arguments.is_null() {
                                    tool_inputs.insert(tool_id.clone(), arguments.clone());
                                }
-                           }
-                           if grengin_web_search.is_some() && call.tool_name == WEB_SEARCH_TOOL_NAME {
-                               let query = query_from_arguments(&arguments);
-                               pending_web_searches.push((call.clone(), query.clone()));
-                               if let Some(id) = call.tool_id.as_ref() {
-                                   emitted_tc.insert(id.clone(), call.tool_name.clone());
-                               }
-                               let tool_call = ChatStreamToolCall {
-                                   tool_name: call.tool_name.clone(),
-                                   tool_id: call.tool_id.clone(),
-                                   kind: Some(ChatToolKind::WebSearch),
-                                   web_search: Some(ChatStreamWebSearchAction { query, queries: None }),
-                                   text_offset: Some(message_content.encode_utf16().count()),
-                                   ..Default::default()
-                               };
-                               tool_calls.push(stored_tool_call(&tool_call));
-                               new_llm_message.tools_calls = Set(tool_calls.clone());
-                               new_llm_message.updated_at = Set(Utc::now());
-                               if let Err(error) = save_reply(&app_state.database, claims.user_id, &new_llm_message).await {
-                                   persist_error = Some(error);
-                                   break 'events;
-                               }
-                               let chat_stream = ChatStream {
-                                   id: None, title: None, message_id: None, user_message_id: None,
-                                   is_new: None, content: None, input_tokens: None, output_tokens: None,
-                                   latency_ms: None, cost: None, event: None,
-                                   tool_call: Some(tool_call),
-                                   cached_input_tokens: None, cache_creation_tokens: None, tool_result: None, tool_status: None,
-                               };
-                               yield Event::default().event(ChatStreamEvents::ToolCall.to_string()).data(chat_stream.to_string());
-                               continue;
                            }
                            // Only function tools end in a call, so this is always a connector's, resolved or not.
                            let descriptor = mcp_tooling_enabled
@@ -2285,59 +2213,11 @@ pub async fn handle_chat_stream(
                                cost: message_cost.to_f32(),
                                event: None, tool_call: None, tool_result: None, tool_status: None,
                            }.to_string());
-                       if ((mcp_tooling_enabled && !pending_mcp_tool_calls.is_empty())
-                           || !pending_web_searches.is_empty())
+                       if mcp_tooling_enabled
+                           && !pending_mcp_tool_calls.is_empty()
                            && tool_round < max_tool_rounds
                        {
                            let mut provider_tool_results: Vec<llm_plugin::ToolResult> = Vec::new();
-
-                           for (call, query) in pending_web_searches.drain(..) {
-                               if cancel_handle.is_cancelled() {
-                                   break;
-                               }
-                               let outcome = match (grengin_web_search.as_ref(), query.as_deref()) {
-                                   (Some(search), Some(query)) => search.search(&app_state.req_client, query).await,
-                                   _ => Err("the search query is empty".to_string()),
-                               };
-                               if let Err(error) = &outcome {
-                                   eprintln!("grengin web search failed: {error}");
-                               }
-                               if let Some(id) = call.tool_id.as_ref() {
-                                   completed_tr.insert(id.clone());
-                               }
-                               let tool_result = ChatStreamToolResult {
-                                   mcp: None,
-                                   tool_name: Some(call.tool_name.clone()),
-                                   tool_id: call.tool_id.clone(),
-                                   kind: Some(ChatToolKind::WebSearch),
-                                   status: Some(if outcome.is_ok() { "success" } else { "error" }.to_string()),
-                                   web_search: outcome.as_ref().ok().cloned(),
-                                   ..Default::default()
-                               };
-                               tool_results.push(serde_json::to_value(&tool_result).unwrap_or_else(|_| json!({})));
-                               new_llm_message.tools_results = Set(tool_results.clone());
-                               new_llm_message.updated_at = Set(Utc::now());
-                               if let Err(error) = save_reply(&app_state.database, claims.user_id, &new_llm_message).await {
-                                   persist_error = Some(error);
-                                   break 'events;
-                               }
-                               let chat_stream = ChatStream {
-                                   id: None, title: None, message_id: None, user_message_id: None,
-                                   is_new: None, content: None, input_tokens: None, output_tokens: None,
-                                   latency_ms: None, cost: None, event: None, tool_call: None,
-                                   cached_input_tokens: None, cache_creation_tokens: None,
-                                   tool_result: Some(tool_result), tool_status: None,
-                               };
-                               yield Event::default().event(ChatStreamEvents::ToolResult.to_string()).data(chat_stream.to_string());
-                               if let Some(call_id) = call.tool_id.clone() {
-                                   provider_tool_results.push(llm_plugin::ToolResult {
-                                       call_id: llm_plugin::ToolCallId::new(call_id),
-                                       name: call.tool_name.clone(),
-                                       output: web_search_tool_output(&outcome),
-                                       is_error: outcome.is_err(),
-                                   });
-                               }
-                           }
 
                            for call in pending_mcp_tool_calls.drain(..) {
                                if cancel_handle.is_cancelled() {

@@ -15,7 +15,10 @@ use crate::{
         AiProviderDiscoveryResponse, AuthProviderDiscoveryResponse,
         ConnectorPluginDiscoveryResponse, DiscoveryListResponse, DiscoveryQuery,
     },
-    services::discovery_catalog::{DiscoveryError, sha256_hex},
+    services::{
+        discovery_catalog::{DiscoveryError, sha256_hex},
+        models_cache::with_catalog_model_counts,
+    },
     state::SharedState,
 };
 
@@ -148,6 +151,7 @@ pub async fn list_ai_provider_plugins(
         .list_ai(query.version.as_deref())
         .await
         .map_err(map_discovery_error)?;
+    let response = with_catalog_model_counts(&state.req_client, response).await;
     discovery_response(&headers, &response)
 }
 
