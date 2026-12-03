@@ -5,7 +5,7 @@ use crate::models::mcp_servers::McpTransportType;
 use crate::services::http_client::HttpTimeouts;
 use chrono::{DateTime, Duration, Utc};
 use connector_plugin::{
-    CallContext, CompiledConnector, SessionCache, SessionCachePolicy, SessionLease,
+    CallContext, CompiledConnector, ConnectorError, SessionCache, SessionCachePolicy, SessionLease,
 };
 use oauth2::{
     EndpointNotSet as OAuthEndpointNotSet, EndpointSet as OAuthEndpointSet, basic::BasicClient,
@@ -51,7 +51,44 @@ pub enum McpClientError {
     #[error("mcp config error: {0}")]
     Config(String),
     #[error("mcp tool execution deadline exceeded")]
-    Timeout,
+    Timeout(std::time::Duration),
+    #[error("mcp access denied or configuration changed")]
+    AccessDenied,
+    #[error("mcp server unreachable: {0}")]
+    Unreachable(String),
+    #[error("mcp tool error: {0}")]
+    App(String),
+}
+
+impl McpClientError {
+    fn from_call(error: rmcp::ServiceError) -> Self {
+        match error {
+            rmcp::ServiceError::McpError(error) => Self::App(error.message.to_string()),
+            rmcp::ServiceError::Timeout { timeout } => Self::Timeout(timeout),
+            error
+            @ (rmcp::ServiceError::TransportSend(_) | rmcp::ServiceError::TransportClosed) => {
+                Self::Unreachable(error.to_string())
+            }
+            error => Self::Rmcp(error.to_string()),
+        }
+    }
+
+    fn from_plugin(error: ConnectorError, timeout: std::time::Duration) -> Self {
+        match error {
+            ConnectorError::Timeout => Self::Timeout(timeout),
+            ConnectorError::Transport | ConnectorError::Busy => {
+                Self::Unreachable(error.to_string())
+            }
+            error => Self::App(error.to_string()),
+        }
+    }
+
+    fn unreachable(self) -> Self {
+        match self {
+            Self::Rmcp(message) => Self::Unreachable(message),
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1162,10 +1199,10 @@ impl McpServerClient {
         // Include connection and lease acquisition; dropping rmcp's call future sends cancellation.
         tokio::time::timeout(
             timeout,
-            self.call_tool_inner(tool_name, args, auth_token, user_id),
+            self.call_tool_inner(tool_name, args, auth_token, user_id, timeout),
         )
         .await
-        .map_err(|_| McpClientError::Timeout)?
+        .map_err(|_| McpClientError::Timeout(timeout))?
     }
 
     async fn call_tool_inner(
@@ -1174,6 +1211,7 @@ impl McpServerClient {
         args: serde_json::Value,
         auth_token: Option<String>,
         user_id: Option<Uuid>,
+        timeout: std::time::Duration,
     ) -> Result<CallToolResult, McpClientError> {
         if let Some(plugin) = self.connector_plugin()? {
             let user_id = user_id.ok_or_else(|| {
@@ -1189,14 +1227,17 @@ impl McpServerClient {
                     },
                 )
                 .await
-                .map_err(|error| McpClientError::Rmcp(error.to_string()))?;
+                .map_err(|error| McpClientError::from_plugin(error, timeout))?;
             return Ok(CallToolResult::structured(result));
         }
         match (self.transport_type, auth_token, user_id) {
             (McpTransportType::Http | McpTransportType::Sse, Some(token), Some(user_id)) => {
-                let client = self.authenticated_http_client(token, user_id).await?;
+                let client = self
+                    .authenticated_http_client(token, user_id)
+                    .await
+                    .map_err(McpClientError::unreachable)?;
                 let entry = client.as_ref().ok_or_else(|| {
-                    McpClientError::Rmcp("rmcp client not initialized".to_string())
+                    McpClientError::Unreachable("rmcp client not initialized".to_string())
                 })?;
                 let arguments = rmcp_args_from_value(args)?;
                 entry
@@ -1206,15 +1247,17 @@ impl McpServerClient {
                             .with_arguments(arguments.unwrap_or_default()),
                     )
                     .await
-                    .map_err(|e| McpClientError::Rmcp(e.to_string()))
+                    .map_err(McpClientError::from_call)
             }
             (McpTransportType::Http | McpTransportType::Sse, Some(_), None) => Err(
                 McpClientError::Config("user_id required for oauth mcp calls".to_string()),
             ),
             _ => {
-                self.ensure_connected().await?;
+                self.ensure_connected()
+                    .await
+                    .map_err(McpClientError::unreachable)?;
                 let service = self.client.lock().await.clone().ok_or_else(|| {
-                    McpClientError::Rmcp("rmcp client not initialized".to_string())
+                    McpClientError::Unreachable("rmcp client not initialized".to_string())
                 })?;
                 let arguments = rmcp_args_from_value(args)?;
                 service
@@ -1223,7 +1266,7 @@ impl McpServerClient {
                             .with_arguments(arguments.unwrap_or_default()),
                     )
                     .await
-                    .map_err(|e| McpClientError::Rmcp(e.to_string()))
+                    .map_err(McpClientError::from_call)
             }
         }
     }
@@ -2269,7 +2312,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(matches!(result, Err(McpClientError::Timeout)));
+            assert!(matches!(result, Err(McpClientError::Timeout(_))));
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 before + 1,
@@ -2316,7 +2359,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(result, Err(McpClientError::Timeout)));
+        assert!(matches!(result, Err(McpClientError::Timeout(_))));
         drop(lease);
         assert!(
             client

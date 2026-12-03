@@ -3,7 +3,33 @@
 
 use std::future::Future;
 
+use serde_json::{Value, json};
+
 use crate::state::StreamCancel;
+
+const MODEL_OUTPUT_LIMIT: usize = 256 * 1024;
+const STORED_RESULT_LIMIT: usize = 1024 * 1024;
+
+pub fn output_for_model(output: Value) -> Value {
+    capped(output, MODEL_OUTPUT_LIMIT)
+}
+
+pub fn result_for_storage(result: Value) -> Value {
+    capped(result, STORED_RESULT_LIMIT)
+}
+
+// A remote MCP server's result has no size limit of its own; plugin connectors cap theirs at 1 MiB.
+fn capped(value: Value, limit: usize) -> Value {
+    let text = value.to_string();
+    if text.len() <= limit {
+        return value;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    json!({"truncated": true, "omitted_bytes": text.len() - end, "text": &text[..end]})
+}
 
 pub async fn cancellable_tool_call<T>(
     cancel: &StreamCancel,
@@ -19,6 +45,24 @@ pub async fn cancellable_tool_call<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_results_are_cut_to_valid_json_that_keeps_the_start() {
+        let small = json!({"issues": [{"key": "ENG-1"}]});
+        assert_eq!(output_for_model(small.clone()), small);
+        let big = json!({"text": "é".repeat(MODEL_OUTPUT_LIMIT)});
+        let full = big.to_string();
+        let cut = output_for_model(big.clone());
+        let text = cut["text"].as_str().unwrap();
+        assert_eq!(cut["truncated"], true);
+        assert!(text.len() <= MODEL_OUTPUT_LIMIT && full.starts_with(text));
+        assert_eq!(
+            cut["omitted_bytes"].as_u64().unwrap() as usize,
+            full.len() - text.len()
+        );
+        assert!(serde_json::from_str::<Value>(&cut.to_string()).is_ok());
+        assert_eq!(result_for_storage(big.clone()), big);
+    }
     use crate::models::messages::StopReason;
     use std::sync::Arc;
     use tokio::sync::{Mutex, Notify};

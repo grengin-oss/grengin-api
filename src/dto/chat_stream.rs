@@ -55,6 +55,7 @@ pub enum ChatStreamEvents {
     MessageEnd,
     Event,
     ToolCall,
+    ToolStatus,
     ToolResult,
     Cancelled,
     Done,
@@ -84,7 +85,7 @@ impl ChatStreamEvents {
     }
 }
 
-#[derive(Serialize, ToSchema, IntoParams)]
+#[derive(Default, Serialize, ToSchema, IntoParams)]
 pub struct ChatStream {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Uuid>,
@@ -116,6 +117,8 @@ pub struct ChatStream {
     pub tool_call: Option<ChatStreamToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_result: Option<ChatStreamToolResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_status: Option<ChatStreamToolStatus>,
 }
 
 impl ChatStream {
@@ -133,7 +136,7 @@ pub struct ChatStreamEvent {
     pub data: Option<ChatStreamPayload>,
 }
 
-#[derive(Serialize, ToSchema, IntoParams)]
+#[derive(Default, Serialize, ToSchema, IntoParams)]
 pub struct ChatStreamToolCall {
     pub tool_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -148,9 +151,16 @@ pub struct ChatStreamToolCall {
     pub web_search: Option<ChatStreamWebSearchAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<ConnectorCallSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ToolCallState>,
+    // UTF-16 code units of reply text streamed before this call, so steps interleave with text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_offset: Option<usize>,
 }
 
-#[derive(Serialize, ToSchema, IntoParams)]
+#[derive(Default, Serialize, ToSchema, IntoParams)]
 pub struct ChatStreamToolResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp: Option<crate::dto::connector_console::McpToolResultDetails>,
@@ -169,6 +179,55 @@ pub struct ChatStreamToolResult {
     pub web_search: Option<ChatStreamWebSearchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<ConnectorResultSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ToolCallState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallState {
+    Preparing,
+    Running,
+    Done,
+    AppError,
+    Unreachable,
+    TimedOut,
+    Blocked,
+    NeedsInput,
+    Stopped,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ChatStreamToolStatus {
+    pub tool_id: String,
+    pub state: ToolCallState,
+}
+
+// The same shape for every connector, built from the synced tool and its server.
+#[derive(Debug, PartialEq, Serialize, ToSchema)]
+pub struct ToolDetails {
+    pub app: ToolApp,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destructive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_world: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, Serialize, ToSchema)]
+pub struct ToolApp {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 // What the user sees of a connector call; its arguments stay server-side.
@@ -296,6 +355,7 @@ mod tests {
             event: None,
             tool_call: None,
             tool_result: None,
+            tool_status: None,
         }
     }
 

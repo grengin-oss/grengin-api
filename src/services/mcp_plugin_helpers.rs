@@ -534,6 +534,7 @@ async fn sync_tools<C: sea_orm::ConnectionTrait>(
         model.input_schema = Set(tool.input_schema.clone());
         model.parameters = Set(tool.input_schema.clone());
         model.is_read_only = Set(tool.read_only);
+        model.destructive_hint = Set(Some(tool.destructive));
         model.last_synced_at = Set(Some(Utc::now()));
         model.updated_at = Set(Utc::now());
         if is_new {

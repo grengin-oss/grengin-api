@@ -51,8 +51,8 @@ use crate::{
     services::mcp_catalog_helpers::*,
     services::mcp_helpers::{
         authorize_user_mcp_connection, build_access_rule_dtos, complete_oauth_authorization,
-        encrypt_db_url_in_config, resolve_mcp_oauth_token, to_server_dto, to_tool_dto,
-        upsert_connection,
+        encrypt_db_url_in_config, resolve_mcp_oauth_token, set_tool_details, to_server_dto,
+        to_tool_dto, upsert_connection,
     },
     services::mcp_service::{map_mcp_access_error, resolve_server_connected},
     services::mcp_tools::{filter_tools_for_user, sanitize_tool_name},
@@ -524,11 +524,6 @@ pub async fn sync_mcp_server_tools(
         let sanitized_name = sanitize_tool_name(tool.name.as_ref());
         let input_schema = serde_json::to_value(&tool.input_schema).unwrap_or_else(|_| json!({}));
         let parameters = input_schema.clone();
-        let is_read_only = tool
-            .annotations
-            .as_ref()
-            .and_then(|a| a.read_only_hint)
-            .unwrap_or(false);
 
         if let Some(existing) = existing_by_name.remove(&original_name) {
             let inherit_from_server = existing.inherit_access_from_server;
@@ -538,7 +533,7 @@ pub async fn sync_mcp_server_tools(
             active.input_schema = Set(input_schema);
             active.parameters = Set(parameters);
             active.enabled = Set(true);
-            active.is_read_only = Set(is_read_only);
+            set_tool_details(&mut active, &tool);
             active.inherit_access_from_server = Set(inherit_from_server);
             active.last_synced_at = Set(Some(Utc::now()));
             active.updated_at = Set(Utc::now());
@@ -548,7 +543,7 @@ pub async fn sync_mcp_server_tools(
                 tools_updated += 1;
             }
         } else {
-            let model = mcp_tools::ActiveModel {
+            let mut model = mcp_tools::ActiveModel {
                 id: Set(Uuid::new_v4()),
                 server_id: Set(server_id),
                 server_name: Set(server.name.clone()),
@@ -558,12 +553,13 @@ pub async fn sync_mcp_server_tools(
                 input_schema: Set(input_schema),
                 parameters: Set(parameters),
                 enabled: Set(true),
-                is_read_only: Set(is_read_only),
                 inherit_access_from_server: Set(true),
                 last_synced_at: Set(Some(Utc::now())),
                 created_at: Set(Utc::now()),
                 updated_at: Set(Utc::now()),
+                ..Default::default()
             };
+            set_tool_details(&mut model, &tool);
             if let Err(e) = model.insert(&state.database).await {
                 eprintln!("mcp tool insert error: {e}");
             } else {

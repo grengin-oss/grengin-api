@@ -10,9 +10,10 @@ use serde_json::{Map, Value};
 
 use crate::{
     dto::chat_stream::{
-        ChatStreamToolCall, ChatToolKind, ConnectorCallSummary, ConnectorResultSummary,
+        ChatStreamToolCall, ChatToolKind, ConnectorCallSummary, ConnectorResultSummary, ToolApp,
+        ToolCallState, ToolDetails,
     },
-    services::mcp_tools::McpToolDescriptor,
+    services::{mcp_client::McpClientError, mcp_tools::McpToolDescriptor},
 };
 
 const MAX_ITEMS: usize = 5;
@@ -20,7 +21,7 @@ const MAX_ITEM_CHARS: usize = 120;
 const MAX_TARGET_CHARS: usize = 80;
 // Only the backend's own error markers pick a message; error text itself never reaches the browser,
 // since a vendor error can quote a message body or a credential.
-const ERRORS: [(&str, &str); 9] = [
+const ERRORS: [(&str, &str); 10] = [
     ("oauth connection required", "Sign-in required"),
     ("reconnect_required", "Sign-in required"),
     (
@@ -31,6 +32,7 @@ const ERRORS: [(&str, &str); 9] = [
     ("access denied", "Access denied"),
     ("read_only", "Access denied"),
     ("not connected", "Connector not connected"),
+    ("server unreachable", "Connector unavailable, try again"),
     ("deadline exceeded", "Timed out"),
     ("did not complete", "Did not finish"),
 ];
@@ -120,6 +122,67 @@ pub fn stored_tool_call(call: &ChatStreamToolCall) -> Value {
         object.insert(NATIVE_SEARCH_MARK.into(), Value::Bool(true));
     }
     value
+}
+
+pub fn tool_details(tool: &McpToolDescriptor) -> ToolDetails {
+    ToolDetails {
+        app: ToolApp {
+            name: tool.server_name.clone(),
+            icon: tool.server_icon.clone(),
+        },
+        title: tool
+            .title
+            .clone()
+            .unwrap_or_else(|| humanize(&tool.original_name)),
+        description: tool.description.clone(),
+        read_only: tool.is_read_only,
+        destructive: tool.destructive_hint,
+        idempotent: tool.idempotent_hint,
+        open_world: tool.open_world_hint,
+    }
+}
+
+// Why a connector call produced no result; `error` keeps the backend's own markers for the summary.
+pub struct ToolFailure {
+    pub error: String,
+    pub state: ToolCallState,
+    pub timeout_s: Option<u64>,
+}
+
+impl ToolFailure {
+    pub fn new(error: impl Into<String>, state: ToolCallState) -> Self {
+        Self {
+            error: error.into(),
+            state,
+            timeout_s: None,
+        }
+    }
+}
+
+impl From<McpClientError> for ToolFailure {
+    fn from(error: McpClientError) -> Self {
+        let (state, timeout_s) = match &error {
+            McpClientError::Timeout(limit) => (
+                ToolCallState::TimedOut,
+                Some(limit.as_millis().div_ceil(1000) as u64),
+            ),
+            McpClientError::Unreachable(_) | McpClientError::OAuthUnreachable(_) => {
+                (ToolCallState::Unreachable, None)
+            }
+            McpClientError::AccessDenied => (ToolCallState::Blocked, None),
+            McpClientError::OAuth(_) => (ToolCallState::NeedsInput, None),
+            McpClientError::App(_)
+            | McpClientError::Rmcp(_)
+            | McpClientError::OAuthConfig(_)
+            | McpClientError::ToolArgs(_)
+            | McpClientError::Config(_) => (ToolCallState::AppError, None),
+        };
+        Self {
+            error: error.to_string(),
+            state,
+            timeout_s,
+        }
+    }
 }
 
 // Every function call is a connector's; an unknown or ambiguous name still gets only a summary.
@@ -534,6 +597,120 @@ fn to_value<T: serde::Serialize>(value: &T) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn jira_tool(title: Option<&str>) -> McpToolDescriptor {
+        McpToolDescriptor {
+            openai_name: "tool_0_search_issues".into(),
+            server_id: uuid::Uuid::new_v4(),
+            server_name: "Jira".into(),
+            server_description: None,
+            server_icon: Some("https://example.test/jira.svg".into()),
+            tool_id: uuid::Uuid::new_v4(),
+            original_name: "searchJiraIssuesUsingJql".into(),
+            title: title.map(str::to_string),
+            description: Some("Search issues".into()),
+            input_schema: json!({}),
+            is_read_only: true,
+            destructive_hint: Some(false),
+            idempotent_hint: None,
+            open_world_hint: None,
+            permission: crate::models::mcp_access_policies::McpPermission::ReadOnly,
+        }
+    }
+
+    #[test]
+    fn tool_details_use_the_synced_title_or_the_humanised_name() {
+        let details = tool_details(&jira_tool(Some("Search issues")));
+        assert_eq!(details.title, "Search issues");
+        assert_eq!(details.app.name, "Jira");
+        let shown = serde_json::to_value(&details).unwrap();
+        assert_eq!(shown["app"]["icon"], "https://example.test/jira.svg");
+        assert_eq!(shown["read_only"], true);
+        assert_eq!(shown["destructive"], false);
+        assert!(shown.get("idempotent").is_none() && shown.get("open_world").is_none());
+        assert_eq!(
+            tool_details(&jira_tool(None)).title,
+            "Search jira issues using jql"
+        );
+    }
+
+    #[test]
+    fn every_failure_maps_to_a_state_and_keeps_its_summary_marker() {
+        let cases = [
+            (
+                McpClientError::Timeout(std::time::Duration::from_millis(1500)),
+                ToolCallState::TimedOut,
+                Some(2),
+                "Timed out",
+            ),
+            (
+                McpClientError::Unreachable("Transport closed".into()),
+                ToolCallState::Unreachable,
+                None,
+                "Connector unavailable, try again",
+            ),
+            (
+                McpClientError::OAuthUnreachable("dns".into()),
+                ToolCallState::Unreachable,
+                None,
+                "Connector unavailable, try again",
+            ),
+            (
+                McpClientError::AccessDenied,
+                ToolCallState::Blocked,
+                None,
+                "Access denied",
+            ),
+            (
+                McpClientError::OAuth("invalid_grant".into()),
+                ToolCallState::NeedsInput,
+                None,
+                "Sign-in failed",
+            ),
+            (
+                McpClientError::App("Issue does not exist".into()),
+                ToolCallState::AppError,
+                None,
+                "The tool returned an error",
+            ),
+        ];
+        for (error, state, timeout_s, text) in cases {
+            let failure = ToolFailure::from(error);
+            assert_eq!(failure.state, state, "{}", failure.error);
+            assert_eq!(failure.timeout_s, timeout_s, "{}", failure.error);
+            assert_eq!(
+                result_summary(&json!({"error": failure.error}), true).text,
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn history_keeps_step_details_but_still_drops_arguments_and_output() {
+        let call = stored_tool_call(&ChatStreamToolCall {
+            tool_name: "tool_0_search_issues".into(),
+            tool_id: Some("c1".into()),
+            kind: Some(ChatToolKind::Other),
+            input_text: Some("CONFIDENTIAL".into()),
+            tool: Some(tool_details(&jira_tool(Some("Search issues")))),
+            state: Some(ToolCallState::Preparing),
+            text_offset: Some(12),
+            summary: Some(connector_call_summary(None, "tool_0_search_issues", None)),
+            ..Default::default()
+        });
+        let result = json!({"tool_name":"tool_0_search_issues", "tool_id":"c1", "kind":"other",
+            "status":"error", "state":"timed_out", "duration_ms": 1500, "timeout_s": 2,
+            "summary": {"text":"Timed out"}, "output": {"body":"CONFIDENTIAL"}});
+        let (calls, results) = redact_history(vec![call], vec![result]);
+        let shown = json!([calls, results]).to_string();
+        assert!(!shown.contains("CONFIDENTIAL"), "{shown}");
+        assert_eq!(calls[0]["tool"]["title"], "Search issues");
+        assert_eq!(calls[0]["state"], "preparing");
+        assert_eq!(calls[0]["text_offset"], 12);
+        assert_eq!(results[0]["state"], "timed_out");
+        assert_eq!(results[0]["duration_ms"], 1500);
+        assert_eq!(results[0]["timeout_s"], 2);
+    }
 
     #[test]
     fn unfinished_native_named_connector_results_cannot_authorize_raw_history() {

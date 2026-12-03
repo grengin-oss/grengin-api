@@ -29,6 +29,7 @@ const vendorCalls = [];
 let modelGate;
 let modelRequests = 0;
 let failAfterToolCall = false;
+let echoStatus = 200;
 const fixture = createServer(async (req,res) => {
   let raw = ''; for await (const chunk of req) raw += chunk;
   const distribution=/^\/metadata\/distributions\/grengin-api\/(\d+\.\d+\.\d+)\/index.json$/.exec(req.url);
@@ -46,7 +47,7 @@ const fixture = createServer(async (req,res) => {
     res.end(JSON.stringify({access_token:`fixture-${code}`,refresh_token:`refresh-${code}`,expires_in:3600,token_type:'Bearer',scope:'read'}));
   } else if (req.url === '/v1/echo') {
     vendorCalls.push(req.headers.authorization);
-    res.writeHead(200,{'Content-Type':'application/json'}); res.end(JSON.stringify({message:'plugin-result'}));
+    res.writeHead(echoStatus,{'Content-Type':'application/json'}); res.end(JSON.stringify({message:'plugin-result'}));
   } else if (req.url.includes('/chat/completions')) {
     const body = JSON.parse(raw);
     const tool = body.tools?.find(tool=>tool.function?.name.includes('plugin_echo'));
@@ -119,6 +120,21 @@ async function chat(id=admin, selected=server.id) {
   assert(!result.text.includes('ai_error'),result.text.slice(-1000));
   return result.text;
 }
+function sseEvents(text) {
+  return text.split(/\n\n+/).map(block=>{
+    const lines=block.split('\n');
+    const raw=lines.find(line=>line.startsWith('event:'))?.slice(6).trim();
+    const event=raw?.startsWith('"')?JSON.parse(raw):raw;
+    const data=lines.filter(line=>line.startsWith('data:')).map(line=>line.slice(5)).join('\n');
+    try { return {event,data:JSON.parse(data)}; } catch { return {event,data:null}; }
+  }).filter(value=>value.event);
+}
+function toolSteps(text,toolId='plugin-call') {
+  return sseEvents(text).flatMap(({event,data})=>{
+    const step=event==='tool_call'?data?.tool_call:event==='tool_status'?data?.tool_status:event==='tool_result'?data?.tool_result:null;
+    return step?.tool_id===toolId?[{event,...step}]:[];
+  });
+}
 async function changeDuringModelReply(name,change,restore) {
   let ready,release;
   const waiting=new Promise(resolve=>{ready=resolve;});
@@ -130,7 +146,10 @@ async function changeDuringModelReply(name,change,restore) {
     await Promise.race([waiting,new Promise((_,reject)=>setTimeout(()=>reject(new Error('Model gate timed out')),10000))]);
     await change();
   } finally {release();}
-  try {await running;check(name,vendorCalls.length,count);} finally {await restore();}
+  try {
+    const text=await running;check(name,vendorCalls.length,count);
+    check(`${name}: the step ends blocked`,toolSteps(text).map(step=>step.state),['preparing','running','blocked']);
+  } finally {await restore();}
 }
 async function sqlxStdio(version) {
   const child=spawn(join(dirname(process.env.GRENGIN_BACKEND_BINARY),'sqlx-mcp'),['--database-url',process.env.DATABASE_URL,'--log-level','error'],{stdio:['pipe','pipe','ignore']});
@@ -260,6 +279,22 @@ try {
   assert(resultEvent,'MCP tool-result details missing');
   check('tool result carries a summary and stable connector identity, never the raw output',[resultEvent.mcp.server_id,resultEvent.mcp.tool_name,typeof resultEvent.summary?.text,'output' in resultEvent,'preview' in resultEvent.mcp,JSON.stringify(resultEvent).includes('plugin-result')],[server.id,'plugin_echo','string',false,false,false]);
   check('tool-result metadata is saved with the reply',sql(`SELECT count(*) FROM messages WHERE "toolsResults"::text LIKE '%${resultEvent.mcp.execution_id}%'`)!=='0',true);
+  const steps=toolSteps(streamed);
+  check('a step goes preparing, running, done in stream order',steps.map(step=>[step.event,step.state]),[['tool_call','preparing'],['tool_status','running'],['tool_result','done']]);
+  check('the call names the app and tool with its hints, never the arguments',[steps[0].tool,steps[0].text_offset,'input' in steps[0],'input_text' in steps[0]],
+    [{app:{name:'Fixture plugin'},title:'Plugin echo',description:'Read fixture data',read_only:true,destructive:false},0,false,false]);
+  check('the result carries its duration',[typeof steps[2].duration_ms,steps[2].status,'timeout_s' in steps[2]],['number','success',false]);
+  const conversationId=sseEvents(streamed).find(({event})=>event==='conversation')?.data?.id;
+  const history=(await call('GET',`/chat/${conversationId}`)).json();
+  const replied=history.messages.find(message=>message.tools_results?.some(result=>result.mcp?.execution_id===resultEvent.mcp.execution_id));
+  const storedCall=replied.tool_calls.find(value=>value.tool_id==='plugin-call');
+  const storedResult=replied.tools_results.find(value=>value.tool_id==='plugin-call');
+  check('history returns the same step details and order',[storedCall.state,storedCall.text_offset,storedCall.tool.title,storedResult.state,typeof storedResult.duration_ms,'input' in storedCall,'output' in storedResult],
+    ['preparing',0,'Plugin echo','done','number',false,false]);
+  echoStatus=500;
+  const appFailure=toolSteps(await chat());
+  echoStatus=200;
+  check('a vendor error ends the step as an app error',[appFailure.at(-1).state,appFailure.at(-1).status,JSON.stringify(appFailure).includes('plugin-result')],['app_error','error',false]);
   failAfterToolCall=true;
   const [callsBefore,requestsBefore]=[vendorCalls.length,modelRequests];
   const failed=await call('POST','/chat/stream',{provider:'plugin-chat-fixture',model_name:'fixture-model',selected_mcp_servers:[server.id],messages:[{role:'user',content:'Use plugin_echo',files:[]}]});
