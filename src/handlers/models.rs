@@ -23,7 +23,6 @@ use crate::{
             add_provider_models, is_chat_selectable_model, selectable_plugin_models,
             sort_models_newest_first,
         },
-        web_search::advertise_search as advertise_web_search,
     },
     state::SharedState,
 };
@@ -228,7 +227,6 @@ pub async fn get_list_models(
     }
     sort_models_newest_first(&mut filtered_providers);
     localize(&mut filtered_providers, query.locale.as_deref());
-    advertise_web_search(&mut filtered_providers);
     // A missing remote catalog must not hide working local providers from the picker.
     let status = if filtered_providers.is_empty() {
         status

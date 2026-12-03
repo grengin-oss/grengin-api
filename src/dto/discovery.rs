@@ -35,6 +35,10 @@ pub struct DiscoveryProviderSummary {
     pub selected_version: String,
     pub latest_version: String,
     pub available_versions: Vec<DiscoveryVersion>,
+    /// AI providers only: chat and image models the catalog lists, whether or not the provider is
+    /// installed. Absent when the model catalog is unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]

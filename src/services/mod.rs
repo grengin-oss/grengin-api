@@ -101,4 +101,3 @@ pub mod swagger_ui;
 pub mod system_metrics;
 pub mod system_prompts;
 pub mod task_models;
-pub mod web_search;
