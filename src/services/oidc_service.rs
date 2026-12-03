@@ -1608,10 +1608,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            engine.is_enabled
-                && engine.whitelist_models.is_empty()
-                && engine.default_model.is_empty()
+        assert!(engine.is_enabled);
+        assert_eq!(engine.whitelist_models.len(), 7);
+        assert_eq!(engine.default_model, "anthropic/claude-sonnet-5-5");
+        assert_eq!(
+            engine.default_image_gen_model.as_deref(),
+            Some("gemini/gemini-nano-banana-2.1")
         );
         assert!(engine.api_key.is_none() && engine.plugin_config.is_none());
 

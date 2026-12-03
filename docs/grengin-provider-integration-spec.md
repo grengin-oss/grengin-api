@@ -335,7 +335,11 @@ reject either field if provided. Persist exactly one `ai_engines` row with both
 fields NULL. Startup and catalog reads must not create/recreate a deleted row or
 auto-install direct providers. For a new managed workspace with an attached identity,
 the first creator’s verified SSO login installs the native engine enabled in the
-owner transaction. The allowlist starts empty and neither model default is set.
+owner transaction. The text default is `anthropic/claude-sonnet-5-5`. The
+other enabled text models are `anthropic/claude-opus-5-5`, `gemini/gemini-4-hydrogen`,
+`openai/gpt-6-luna` and `openai/gpt-6.2-sol`. The image default is
+`gemini/gemini-nano-banana-2.1`, with `openai/gpt-image-2.6-sunburst` also
+enabled. Administrators can change the allowlist and both defaults.
 Login requires no service status or consent request. Model requests still require
 an authorized workspace identity and service access. Later logins preserve
 administrator changes and deletion. Existing managed confirmations from earlier
@@ -688,7 +692,7 @@ second Rust-only approximation. Use ephemeral test keys, never workspace secrets
 | Pairing | Pending/denied/expired/approved flows; device code private; managed mode rejected; polling grant never used for inference; separate hybrid refresh required. |
 | Rotation/revocation | New key version rejects old grant; lost rotation response and restart recover using saved pending keys without overwriting old; revoked state cannot be recreated by restart or retry. |
 | Engine policy | First managed creator preinstallation and explicit administrator installation; reserved key cannot take custom plugin/API key; deletion stays deleted after restart; empty list denies all; bounded defaults; invalid defaults/model capabilities rejected. |
-| Configuration | Manage permission on every administrator mutation; view-only cannot enable; explicit installs default to disabled; managed first-creator installs start enabled with empty model policy; pending operations survive restart; timeout/readback; concurrent revisions; disable closes local routing across processes; delete/reinstall changes generation so stale completion cannot re-enable. |
+| Configuration | Manage permission on every administrator mutation; view-only cannot enable; explicit installs default to disabled; managed first-creator installs start enabled with all seven models and both configured defaults; pending operations survive restart; timeout/readback; concurrent revisions; disable closes local routing across processes; delete/reinstall changes generation so stale completion cannot re-enable. |
 | Routing | Native OpenAI Responses, Anthropic Messages, Mistral Conversations, Gemini content and compatible chat; image generate/edit and embeddings; reject unsupported routes/queries; service sees bearer only and exact native model ID. |
 | Continuations | Grant expires between tool rounds: next dispatch uses fresh grant without replaying previous output or tool execution. No grant captured by a long-lived cloned plugin session. |
 | Models/provenance | First-slash parsing and case preserved; same listing/dispatch precedence; department policy retained; own-key failures never charge Grengin; cache invalidation works across config/key/identity changes. |
@@ -724,7 +728,8 @@ the public keys from the correct regional network without changing its UUID,
 organization, origin credential or existing credit receipts.
 
 Verify a hybrid refresh/introspection, status and catalog. Confirm the new managed
-creator sees the enabled engine with no models allowed, then configure the tenant’s model allowlist. With an operator-authorized small generation,
+creator sees the enabled engine with five text models and two image models.
+Verify that Sonnet 5.5 is the text default and Nano Banana 2.1 is the image default. With an operator-authorized small generation,
 prove native response/stream success and service usage/wallet settlement; record
 only safe IDs, timestamps and amounts. Exercise a later request after grant
 refresh and a restart to prove durable identity and continued routing. Own-key

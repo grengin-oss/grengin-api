@@ -37,6 +37,18 @@ use crate::{
 
 const ENGINE_KEY: &str = "grengin";
 const LIFECYCLE_ROW: i16 = 1;
+// What a new managed workspace starts with; administrators can change all of it.
+const STARTER_TEXT_DEFAULT: &str = "anthropic/claude-sonnet-5-5";
+const STARTER_IMAGE_DEFAULT: &str = "gemini/gemini-nano-banana-2.1";
+const STARTER_MODELS: [&str; 7] = [
+    "openai/gpt-6-luna",
+    "openai/gpt-6.2-sol",
+    "openai/gpt-image-2.6-sunburst",
+    STARTER_TEXT_DEFAULT,
+    "anthropic/claude-opus-5-5",
+    "gemini/gemini-4-hydrogen",
+    STARTER_IMAGE_DEFAULT,
+];
 
 pub fn require_consent(enable: bool, consent_version: Option<&str>) -> Result<(), AuthError> {
     if enable && consent_version != Some(GRENGIN_CONSENT_VERSION) {
@@ -86,10 +98,12 @@ pub(super) async fn preinstall_for_managed_creator(
             .map_err(|_| AuthError::DbTimeout)?
             .is_none()
     {
-        ai_engines::ActiveModel::native(ENGINE_KEY.into(), "Grengin".into(), true, Utc::now())
-            .insert(txn)
-            .await
-            .map_err(|_| AuthError::DbTimeout)?;
+        let mut engine =
+            ai_engines::ActiveModel::native(ENGINE_KEY.into(), "Grengin".into(), true, Utc::now());
+        engine.whitelist_models = Set(STARTER_MODELS.map(String::from).to_vec());
+        engine.default_model = Set(STARTER_TEXT_DEFAULT.into());
+        engine.default_image_gen_model = Set(Some(STARTER_IMAGE_DEFAULT.into()));
+        engine.insert(txn).await.map_err(|_| AuthError::DbTimeout)?;
     }
     Ok(())
 }
@@ -995,14 +1009,15 @@ mod tests {
         assert!(crate::services::ai_plugin::is_catalog_grengin(&initial));
         assert_eq!(initial.display_name, "Grengin");
         assert_eq!(initial.api_key_status, ApiKeyStatus::NotConfigured);
-        assert!(
-            initial.is_enabled
-                && initial.whitelist_models.is_empty()
-                && initial.default_model.is_empty()
+        assert!(initial.is_enabled);
+        assert_eq!(initial.default_model, STARTER_TEXT_DEFAULT);
+        assert_eq!(
+            initial.default_image_gen_model.as_deref(),
+            Some(STARTER_IMAGE_DEFAULT)
         );
+        assert_eq!(initial.whitelist_models, STARTER_MODELS);
         assert!(
-            initial.default_image_gen_model.is_none()
-                && initial.base_url_override.is_none()
+            initial.base_url_override.is_none()
                 && initial.api_key.is_none()
                 && initial.api_key_validated_at.is_none()
         );
@@ -1020,7 +1035,9 @@ mod tests {
         assert_eq!(managed_creator(&custom_db).await, custom);
 
         let mut edited: ai_engines::ActiveModel = initial.clone().into();
-        edited.whitelist_models = Set(vec!["openai/example".into()]);
+        edited.whitelist_models = Set(vec!["openai/gpt-6-luna".into()]);
+        edited.default_model = Set("openai/gpt-6-luna".into());
+        edited.default_image_gen_model = Set(None);
         let edited = edited.update(&db).await.unwrap();
         assert_eq!(managed_creator(&db).await, edited);
         assert!(operations::Entity::find().one(&db).await.unwrap().is_none());
