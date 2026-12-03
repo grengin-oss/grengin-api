@@ -27,6 +27,8 @@ use tokio::sync::Mutex;
 const MAX_BYTES: usize = 64 * 1024;
 const REFRESH_PATH: &str = "/v1/connect/refresh";
 const INTROSPECT_PATH: &str = "/v1/connect/introspect";
+const WEB_SEARCH_PATH: &str = "/v1/search/web";
+const WEB_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 const REFRESH_DOMAIN: &str = "grengin-connect-v2";
 const INTROSPECT_DOMAIN: &str = "grengin-introspect-v2";
 // A grant the gateway rejects this soon after it was issued points at the identity, not expiry.
@@ -427,6 +429,38 @@ impl GrenginGrant {
         Err(ProviderError::HttpStatus {
             status: status.as_u16(),
             message: service_error_type(&bytes).unwrap_or_else(|| "rejected".into()),
+        })
+    }
+
+    /// Web search through the service, which holds the search provider's key. Returns the
+    /// service's result document; errors are short messages meant for the model.
+    pub async fn search_web(&self, query: &str) -> Result<Vec<u8>, String> {
+        let url = format!("{}{WEB_SEARCH_PATH}", self.service_origin);
+        let body = serde_json::json!({ "query": query });
+        let response = self
+            .send_with_grant(|bearer| {
+                self.client
+                    .post(&url)
+                    .bearer_auth(bearer)
+                    .timeout(WEB_SEARCH_TIMEOUT)
+                    .json(&body)
+            })
+            .await
+            .map_err(|error| match error {
+                ProviderError::HttpStatus { message, .. } => format!("search refused: {message}"),
+                _ => "search service unavailable".to_string(),
+            })?;
+        let status = response.status();
+        let bytes = read_body_capped(response, MAX_BYTES)
+            .await
+            .map_err(|_| "search response unreadable".to_string())?;
+        if status.is_success() {
+            return Ok(bytes);
+        }
+        Err(match service_error_type(&bytes).as_deref() {
+            Some("rate_limited") => "search rate limit reached; try again shortly".to_string(),
+            Some(kind) => format!("search unavailable: {kind}"),
+            None => format!("search returned {status}"),
         })
     }
 
@@ -971,6 +1005,91 @@ mod tests {
         assert!(Identity::load(Path::new("relative.json")).is_err());
         std::fs::remove_file(link).unwrap();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_search_sends_the_grant_and_query_and_maps_refusals() {
+        let bytes = serde_json::to_vec(&document()).unwrap();
+        let issued = Arc::new(AtomicUsize::new(0));
+        let refresh_count = issued.clone();
+        let refresh = post(move || {
+            let issued = refresh_count.clone();
+            async move {
+                let n = issued.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(json!({"connection_grant": format!("token-{n}"), "expires_in": 3600}))
+            }
+        });
+        let introspect = post(|| async {
+            Json(
+                json!({"active":true,"status":"connected","installation_id":"inst_a","organization_id":"org_a"}),
+            )
+        });
+        let search = post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            let bearer = headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let error =
+                |status, kind: &str| (status, Json(json!({"error":{"type":kind}}))).into_response();
+            match (bearer.as_str(), body["query"].as_str()) {
+                ("Bearer token-1", _) => {
+                    error(StatusCode::UNAUTHORIZED, "invalid_connection_grant")
+                }
+                (_, Some("busy")) => error(StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+                (_, Some("down")) => {
+                    error(StatusCode::SERVICE_UNAVAILABLE, "web_search_not_configured")
+                }
+                (_, Some("revoked")) => error(StatusCode::UNAUTHORIZED, "workspace_disconnected"),
+                (_, Some(query)) => Json(
+                    json!({"query": query, "results": [{"title": "T", "url": "https://e.com"}]}),
+                )
+                .into_response(),
+                _ => error(StatusCode::BAD_REQUEST, "invalid_query"),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let mut grant = GrenginGrant::new(Identity::parse(&bytes).unwrap(), None).unwrap();
+        grant.refresh_url = format!("{origin}{REFRESH_PATH}");
+        grant.introspect_url = format!("{origin}{INTROSPECT_PATH}");
+        grant.service_origin = origin.clone();
+        let server = tokio::spawn(
+            axum::serve(
+                listener,
+                Router::new()
+                    .route(REFRESH_PATH, refresh)
+                    .route(INTROSPECT_PATH, introspect)
+                    .route(WEB_SEARCH_PATH, search),
+            )
+            .into_future(),
+        );
+
+        // The first grant is refused as stale: dropped, and the search sent once more.
+        assert_eq!(grant.bearer().await.unwrap(), "token-1");
+        grant.state.lock().await.grant.as_mut().unwrap().issued_at =
+            Instant::now() - Duration::from_secs(600);
+        let found: Value =
+            serde_json::from_slice(&grant.search_web("nvidia").await.unwrap()).unwrap();
+        assert_eq!(found["query"], "nvidia");
+        assert_eq!(found["results"][0]["url"], "https://e.com");
+        assert_eq!(issued.load(Ordering::SeqCst), 2);
+
+        assert_eq!(
+            grant.search_web("busy").await.unwrap_err(),
+            "search rate limit reached; try again shortly"
+        );
+        assert_eq!(
+            grant.search_web("down").await.unwrap_err(),
+            "search unavailable: web_search_not_configured"
+        );
+        assert_eq!(
+            grant.search_web("revoked").await.unwrap_err(),
+            "search refused: workspace_disconnected"
+        );
+        assert_eq!(issued.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 
     #[tokio::test]

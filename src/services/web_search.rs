@@ -1,111 +1,59 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
-use std::time::Duration;
-
 use llm_plugin::{ChatRequest, ToolChoice, ToolDefinition};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::dto::{
-    chat_stream::{ChatStreamWebSearchResult, ChatStreamWebSearchResultItem},
-    models::{ModelType, ProviderInfo},
+use crate::{
+    dto::{
+        chat_stream::{ChatStreamWebSearchResult, ChatStreamWebSearchResultItem},
+        models::{ModelType, ProviderInfo},
+    },
+    services::grengin_grant::GrenginGrant,
 };
 
 pub const WEB_SEARCH_TOOL_NAME: &str = "web_search";
 const MAX_RESULTS: usize = 8;
-const MAX_SNIPPET_CHARS: usize = 400;
+const MAX_SNIPPET_CHARS: usize = 700;
 const MAX_QUERY_CHARS: usize = 400;
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
-
-// Grengin's own web search for models without a built-in search tool. It queries the
-// organisation's SearXNG instance (WEB_SEARCH_SEARXNG_URL), which admins run and trust, so
-// private-network URLs are allowed.
-#[derive(Clone, Debug)]
-pub struct SearxngSearch {
-    base: Url,
-}
 
 #[derive(Deserialize)]
-struct SearxngResponse {
+struct SearchResponse {
     #[serde(default)]
-    results: Vec<SearxngResult>,
+    results: Vec<SearchResult>,
 }
 
 #[derive(Deserialize)]
-struct SearxngResult {
+struct SearchResult {
     url: Option<String>,
     title: Option<String>,
-    content: Option<String>,
-    engine: Option<String>,
-    #[serde(rename = "publishedDate")]
-    published_date: Option<String>,
+    snippet: Option<String>,
+    source: Option<String>,
+    published: Option<String>,
 }
 
-impl SearxngSearch {
-    pub fn from_env() -> Option<Self> {
-        Self::from_base_url(&std::env::var("WEB_SEARCH_SEARXNG_URL").ok()?)
-    }
-
-    fn from_base_url(raw: &str) -> Option<Self> {
-        let raw = raw.trim();
-        if raw.is_empty() {
-            return None;
-        }
-        // Url::join replaces the last path segment unless the base ends in '/'.
-        let mut base = Url::parse(raw).ok()?;
-        if !matches!(base.scheme(), "http" | "https") || base.host_str().is_none() {
-            return None;
-        }
-        if !base.path().ends_with('/') {
-            let path = format!("{}/", base.path());
-            base.set_path(&path);
-        }
-        base.set_query(None);
-        base.set_fragment(None);
-        Some(Self { base })
-    }
-
-    fn search_url(&self, query: &str) -> Url {
-        let mut url = self
-            .base
-            .join("search")
-            .unwrap_or_else(|_| self.base.clone());
-        url.query_pairs_mut()
-            .append_pair("q", query)
-            .append_pair("format", "json")
-            .append_pair("safesearch", "1");
-        url
-    }
-
-    pub async fn search(
-        &self,
-        client: &reqwest::Client,
-        query: &str,
-    ) -> Result<ChatStreamWebSearchResult, String> {
-        let response = client
-            .get(self.search_url(query))
-            .timeout(SEARCH_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| format!("search request failed: {error}"))?;
-        if !response.status().is_success() {
-            return Err(format!("search returned {}", response.status()));
-        }
-        let body: SearxngResponse = response
-            .json()
-            .await
-            .map_err(|error| format!("search response unreadable: {error}"))?;
-        Ok(ChatStreamWebSearchResult {
-            query: Some(query.to_string()),
-            queries: None,
-            results: result_items(body.results),
-        })
-    }
+// Grengin's own web search for models without a built-in search tool. Registered instances
+// (those with a Grengin identity) search through grengin-service, which holds the provider key.
+pub fn available() -> bool {
+    GrenginGrant::configured().is_ok()
 }
 
-fn result_items(results: Vec<SearxngResult>) -> Vec<ChatStreamWebSearchResultItem> {
+pub async fn search(query: &str) -> Result<ChatStreamWebSearchResult, String> {
+    let grant = GrenginGrant::configured()
+        .map_err(|_| "web search needs a registered Grengin instance".to_string())?;
+    let bytes = grant.search_web(query).await?;
+    let body: SearchResponse =
+        serde_json::from_slice(&bytes).map_err(|_| "search response unreadable".to_string())?;
+    Ok(ChatStreamWebSearchResult {
+        query: Some(query.to_string()),
+        queries: None,
+        results: result_items(body.results),
+    })
+}
+
+fn result_items(results: Vec<SearchResult>) -> Vec<ChatStreamWebSearchResultItem> {
     results
         .into_iter()
         .filter_map(|result| {
@@ -122,11 +70,11 @@ fn result_items(results: Vec<SearxngResult>) -> Vec<ChatStreamWebSearchResultIte
             Some(ChatStreamWebSearchResultItem {
                 title,
                 url,
-                source: result.engine,
-                page_age: result.published_date,
+                source: result.source,
+                page_age: result.published,
                 snippet: result
-                    .content
-                    .map(|content| truncate_chars(content.trim(), MAX_SNIPPET_CHARS))
+                    .snippet
+                    .map(|snippet| truncate_chars(snippet.trim(), MAX_SNIPPET_CHARS))
                     .filter(|snippet| !snippet.is_empty()),
             })
         })
@@ -141,11 +89,11 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
-// With Grengin's search configured, every chat model that can call tools can search in chat (with
+// On a registered instance, every chat model that can call tools can search in chat (with
 // its own search or Grengin's), so the picker offers the web search toggle for it. Engines served
 // through the Grengin gateway are not covered yet.
 pub fn advertise_search(providers: &mut [ProviderInfo]) {
-    if SearxngSearch::from_env().is_some() {
+    if available() {
         mark_searchable(providers);
     }
 }
@@ -218,33 +166,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base_urls_are_normalised_and_unsafe_ones_refused() {
-        let search = SearxngSearch::from_base_url("http://searx.internal:8080/sx?x=1#f").unwrap();
-        assert_eq!(
-            search.search_url("rust 1.91 release").as_str(),
-            "http://searx.internal:8080/sx/search?q=rust+1.91+release&format=json&safesearch=1"
-        );
-        assert!(SearxngSearch::from_base_url("https://search.example.com/").is_some());
-        for refused in [
-            "",
-            "   ",
-            "ftp://search.example.com",
-            "file:///etc/passwd",
-            "not a url",
-        ] {
-            assert!(SearxngSearch::from_base_url(refused).is_none(), "{refused}");
-        }
-    }
-
-    #[test]
     fn results_keep_web_links_trim_snippets_and_cap_the_count() {
-        let body: SearxngResponse = serde_json::from_value(json!({
+        let body: SearchResponse = serde_json::from_value(json!({
+            "query": "q",
             "results": (0..12).map(|i| json!({
                 "url": format!("https://example.com/{i}"),
                 "title": format!(" Result {i} "),
-                "content": "x".repeat(500),
-                "engine": "duckduckgo",
-                "publishedDate": "2026-11-30T00:00:00"
+                "snippet": "x".repeat(900),
+                "source": "Example Finance",
+                "published": "2026-11-30T00:00:00"
             })).chain([
                 json!({"url": "javascript:alert(1)", "title": "bad"}),
                 json!({"title": "no url"}),
@@ -254,7 +184,8 @@ mod tests {
         let items = result_items(body.results);
         assert_eq!(items.len(), MAX_RESULTS);
         assert_eq!(items[0].title, "Result 0");
-        assert_eq!(items[0].source.as_deref(), Some("duckduckgo"));
+        assert_eq!(items[0].source.as_deref(), Some("Example Finance"));
+        assert_eq!(items[0].page_age.as_deref(), Some("2026-11-30T00:00:00"));
         assert_eq!(
             items[0].snippet.as_ref().unwrap().chars().count(),
             MAX_SNIPPET_CHARS + 1
@@ -264,12 +195,12 @@ mod tests {
 
     #[test]
     fn untitled_results_fall_back_to_the_host() {
-        let items = result_items(vec![SearxngResult {
+        let items = result_items(vec![SearchResult {
             url: Some("https://docs.rs/tokio".into()),
             title: Some("  ".into()),
-            content: None,
-            engine: None,
-            published_date: None,
+            snippet: None,
+            source: None,
+            published: None,
         }]);
         assert_eq!(items[0].title, "docs.rs");
         assert_eq!(items[0].snippet, None);

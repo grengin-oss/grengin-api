@@ -76,8 +76,9 @@ use crate::{
         skills_helpers::{load_skill_knowledge_for_stream, load_skills_for_stream},
         system_prompts,
         web_search::{
-            SearxngSearch, WEB_SEARCH_TOOL_NAME, add_tool as add_web_search_tool,
-            query_from_arguments, tool_output as web_search_tool_output,
+            WEB_SEARCH_TOOL_NAME, add_tool as add_web_search_tool,
+            available as web_search_available, query_from_arguments, search as run_web_search,
+            tool_output as web_search_tool_output,
         },
     },
     services::{
@@ -1186,10 +1187,11 @@ pub async fn handle_chat_stream(
         mcp_tool_lookup
     };
     // Models with their own search keep using it; Grengin's search covers the rest.
-    let grengin_web_search =
-        (requested_web_search && !web_search && supports_mcp_tools && !via_gateway)
-            .then(SearxngSearch::from_env)
-            .flatten();
+    let grengin_web_search = requested_web_search
+        && !web_search
+        && supports_mcp_tools
+        && !via_gateway
+        && web_search_available();
     if supports_mcp_tools
         && !via_gateway
         && let Some(context) = build_mcp_server_context(&mcp_server_summaries, &mcp_tool_lookup)
@@ -1226,7 +1228,7 @@ pub async fn handle_chat_stream(
         {
             provider_request.tool_choice = Some(llm_plugin::ToolChoice::Named(tool_name.clone()));
         }
-        if grengin_web_search.is_some() {
+        if grengin_web_search {
             add_web_search_tool(&mut provider_request);
         }
         Some(provider_request)
@@ -1935,7 +1937,7 @@ pub async fn handle_chat_stream(
                                    summary: None,
                                })
                            } else if let (true, Some(tool_id), Some(input_value)) = (
-                               grengin_web_search.is_some() && resolved_name == WEB_SEARCH_TOOL_NAME,
+                               grengin_web_search && resolved_name == WEB_SEARCH_TOOL_NAME,
                                tool_input.tool_id.clone(),
                                parsed_input.as_ref(),
                            ) {
@@ -2064,7 +2066,7 @@ pub async fn handle_chat_stream(
                                    tool_inputs.insert(tool_id.clone(), arguments.clone());
                                }
                            }
-                           if grengin_web_search.is_some() && call.tool_name == WEB_SEARCH_TOOL_NAME {
+                           if grengin_web_search && call.tool_name == WEB_SEARCH_TOOL_NAME {
                                let query = query_from_arguments(&arguments);
                                pending_web_searches.push((call.clone(), query.clone()));
                                if let Some(id) = call.tool_id.as_ref() {
@@ -2296,9 +2298,9 @@ pub async fn handle_chat_stream(
                                if cancel_handle.is_cancelled() {
                                    break;
                                }
-                               let outcome = match (grengin_web_search.as_ref(), query.as_deref()) {
-                                   (Some(search), Some(query)) => search.search(&app_state.req_client, query).await,
-                                   _ => Err("the search query is empty".to_string()),
+                               let outcome = match query.as_deref() {
+                                   Some(query) => run_web_search(query).await,
+                                   None => Err("the search query is empty".to_string()),
                                };
                                if let Err(error) = &outcome {
                                    eprintln!("grengin web search failed: {error}");
