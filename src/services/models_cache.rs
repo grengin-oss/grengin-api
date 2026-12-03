@@ -11,7 +11,10 @@ use std::{
 use tokio::sync::{OnceCell, RwLock};
 
 use crate::{
-    dto::models::{ModelInfo, ModelType, ProviderInfo},
+    dto::{
+        discovery::DiscoveryListResponse,
+        models::{ModelInfo, ModelType, ProviderInfo},
+    },
     services::{
         catalog_download::{MAX_CATALOG_DOCUMENT_BYTES, read_body_capped},
         model_picker::{
@@ -73,6 +76,39 @@ pub async fn load_models_cache(req_client: &reqwest::Client) -> Result<Providers
 
 // One background refresh at a time, and a failing catalog is retried every few minutes,
 // not on every request.
+impl ProvidersCache {
+    // Chat and image models per provider key (lower-cased); embedders are not offered in chat.
+    fn selectable_model_counts(&self) -> HashMap<String, usize> {
+        self.providers
+            .iter()
+            .map(|provider| {
+                let count = provider
+                    .models
+                    .iter()
+                    .filter(|model| model.model_type != ModelType::TextEmbedder)
+                    .count();
+                (provider.key.to_ascii_lowercase(), count)
+            })
+            .collect()
+    }
+}
+
+// The browse view lists every catalog provider, installed or not, so its model counts come from
+// the shared model catalog rather than from the installed engines in GET /models.
+pub async fn with_catalog_model_counts(
+    req_client: &reqwest::Client,
+    mut list: DiscoveryListResponse,
+) -> DiscoveryListResponse {
+    let Ok(cache) = load_models_cache(req_client).await else {
+        return list;
+    };
+    let counts = cache.selectable_model_counts();
+    for provider in &mut list.providers {
+        provider.model_count = counts.get(&provider.id.to_ascii_lowercase()).copied();
+    }
+    list
+}
+
 fn claim_refresh() -> bool {
     let mut last = LAST_REFRESH_ATTEMPT
         .lock()
@@ -788,6 +824,37 @@ mod tests {
                 "undated-a",
                 "undated-z"
             ]
+        );
+    }
+
+    #[test]
+    fn model_counts_cover_chat_and_image_models_but_not_embedders() {
+        let model = |key: &str, model_type: ModelType| ModelInfo {
+            model_type,
+            ..parse_text_model(&json!({"key": key, "name": key, "engine": "acme"})).unwrap()
+        };
+        let cache = ProvidersCache {
+            providers: vec![ProviderInfo {
+                key: "Acme".to_string(),
+                name: "Acme".to_string(),
+                icon: String::new(),
+                icon_dark: String::new(),
+                status: "enabled".to_string(),
+                models: vec![
+                    model("chat", ModelType::TextGenerator),
+                    model("image", ModelType::ImageGenerator),
+                    model("embed", ModelType::TextEmbedder),
+                ],
+            }],
+            models_by_key: HashMap::new(),
+            title_model_by_engine: HashMap::new(),
+            plugin_url_by_key: HashMap::new(),
+            picker: crate::services::model_picker::PickerMetadata::built_in(),
+            fetched_at: Instant::now(),
+        };
+        assert_eq!(
+            cache.selectable_model_counts(),
+            HashMap::from([("acme".to_string(), 2)])
         );
     }
 
