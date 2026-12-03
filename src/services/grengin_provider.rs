@@ -646,6 +646,34 @@ struct CatalogModel {
     status: String,
     input_per_million_microdollars: i64,
     output_per_million_microdollars: i64,
+    #[serde(default)]
+    pricing_tiers: Option<Value>,
+}
+
+// The gateway publishes long-context tiers in microdollars; plugin metadata carries dollars.
+// A malformed shape is passed on as is, so budgets refuse the model instead of the listing.
+fn gateway_pricing_tiers(tiers: &Value) -> Value {
+    let Some(entries) = tiers.as_array() else {
+        return tiers.clone();
+    };
+    let rate = |entry: &Value, key: &str| {
+        entry
+            .get(key)
+            .and_then(Value::as_i64)
+            .map(|microdollars| microdollars as f64 / 1_000_000.0)
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "aboveInputTokens": entry.get("above_input_tokens"),
+                "inputTokenRate": rate(entry, "input_per_million_microdollars"),
+                "outputTokenRate": rate(entry, "output_per_million_microdollars"),
+                "cachedInputTokenRate": rate(entry, "cached_input_per_million_microdollars"),
+                "cacheCreationTokenRate": rate(entry, "cache_creation_per_million_microdollars"),
+            })
+        })
+        .collect()
 }
 
 fn model_capabilities(
@@ -746,6 +774,13 @@ fn catalog_models(
                 "inputPerMillionMicrodollars": model.input_per_million_microdollars,
                 "outputPerMillionMicrodollars": model.output_per_million_microdollars,
             });
+            if let Some(tiers) = model
+                .pricing_tiers
+                .as_ref()
+                .filter(|tiers| !tiers.is_null())
+            {
+                metadata["pricingTiers"] = gateway_pricing_tiers(tiers);
+            }
             if model_type == ProviderModelType::ImageGenerator {
                 // The gateway publishes base tariffs only. Do not price image inputs as free
                 // or substitute a native provider's tariff for the workspace tariff.
@@ -1295,5 +1330,51 @@ mod tests {
                 .resolve("nvidia/nvidia/nemotron-3-ultra-550b-a55b")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn gateway_long_context_tiers_price_grengin_models_like_direct_ones() {
+        let model = |id: &str, tiers: Value| {
+            json!({"id":format!("qwen/{id}"),"native_model_id":id,"name":id,"capability":"text","status":"available",
+            "input_per_million_microdollars":8_000_000,"output_per_million_microdollars":40_000_000,"pricing_tiers":tiers})
+        };
+        let catalog = json!({"providers":[{"id":"qwen","status":"available","models":[
+            model("tiered", json!([{"above_input_tokens":272_000,"input_per_million_microdollars":16_000_000,
+                "output_per_million_microdollars":60_000_000,"cached_input_per_million_microdollars":800_000}])),
+            model("broken", json!({"above_input_tokens":272_000})),
+            model("flat", Value::Null)
+        ]}]});
+        let mut qwen = ProviderManifestV1::from_json(include_bytes!(
+            "../../llm-plugin/examples/openai.provider.json"
+        ))
+        .unwrap();
+        qwen.id = "qwen".into();
+        let qwen = prepare_native_manifest("qwen", qwen).unwrap();
+        let manifests = BTreeMap::from([("qwen".into(), &qwen)]);
+        let models = catalog_models(
+            serde_json::from_value(catalog).unwrap(),
+            &manifests,
+            &declared(),
+        )
+        .unwrap();
+        let info = |id: &str| {
+            let model = models.iter().find(|model| model.id.as_str() == id).unwrap();
+            crate::services::provider_models::to_model_info("grengin", model.clone())
+        };
+        let tiered = info("qwen/tiered");
+        let pricing = crate::services::model_pricing::ModelPricing::of(Some(&tiered));
+        assert_eq!(
+            pricing.input_output_cost(300_000, 1_000),
+            rust_decimal::Decimal::from_str_exact("4.86").unwrap()
+        );
+        assert!(crate::services::model_pricing::tiers_valid(
+            &tiered.pricing_tiers,
+            true
+        ));
+        assert!(!crate::services::model_pricing::tiers_valid(
+            &info("qwen/broken").pricing_tiers,
+            true
+        ));
+        assert!(info("qwen/flat").pricing_tiers.is_empty());
     }
 }
