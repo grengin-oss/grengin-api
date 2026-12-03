@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use chrono::Utc;
+use llm_plugin::ProviderError;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
     DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter, Statement, TransactionTrait,
@@ -17,14 +18,19 @@ use crate::{
         permissions::{PERMISSION_AI_PLATFORM_MANAGE, PERMISSION_AI_PLATFORM_VIEW},
     },
     dto::admin_ai::{
-        AIEngineConnectionTest, AIEngineCreate, AIEngineDetail, AIEnginePluginValidationResponse,
-        AIEngineUpdate, AIEngineValidation,
+        AIEngineConnectionTest, AIEngineCreate, AIEngineDetail, AIEngineModels,
+        AIEnginePluginValidationResponse, AIEngineUpdate, AIEngineValidation, ModelDiscovery,
+        ModelDiscoveryStatus,
     },
     models::ai_engines::{self, ApiKeyStatus},
     services::{
         ai_engine_defaults::{enabled_after_key, starter_models},
+        ai_engine_helpers::save_engine_if_unchanged,
         authorization::{AuthorizationService, PermissionScopeMode},
         provider_chat::provider_error_class,
+        provider_models::{
+            ai_model_from_info, is_chat_selectable_model, merge_declared_models, to_model_info,
+        },
         provider_runtime::{
             ProviderLoadError, build_provider, compile_engine, parse_manifest, parse_plugin_config,
             provider_plugin_version,
@@ -142,21 +148,19 @@ pub async fn find_engine(
 async fn update_validation(
     state: &SharedState,
     engine: ai_engines::Model,
-    valid: bool,
-) -> Result<(), AuthError> {
-    let mut active = engine.into_active_model();
-    active.api_key_status = Set(if valid {
-        ApiKeyStatus::Valid
-    } else {
-        ApiKeyStatus::Invalid
-    });
+    status: ApiKeyStatus,
+) -> Result<ApiKeyStatus, AuthError> {
+    // An outage or a broken listing says nothing about the key, so it must not clear the last
+    // conclusive answer; saving a new key is what resets the status.
+    if status == ApiKeyStatus::NotValidated {
+        return Ok(engine.api_key_status);
+    }
+    let mut active = engine.clone().into_active_model();
+    active.api_key_status = Set(status.clone());
     active.api_key_validated_at = Set(Some(Utc::now()));
     active.updated_at = Set(Utc::now());
-    active
-        .update(&state.database)
-        .await
-        .map_err(|_| AuthError::DbTimeout)?;
-    Ok(())
+    save_engine_if_unchanged(&state.database, &engine, active).await?;
+    Ok(status)
 }
 
 fn engine_detail(state: &SharedState, engine: ai_engines::Model) -> AIEngineDetail {
@@ -248,41 +252,350 @@ pub async fn test_engine_connection(
             error_class: result
                 .err()
                 .map(|error| provider_error_class(&error).to_string()),
+            model_results: None,
+            api_key_status: None,
         });
     }
     let provider = match build_provider(state, &engine).await {
         Ok(provider) => provider,
         Err(error) => {
-            update_validation(state, engine, false).await?;
+            let api_key_status =
+                update_validation(state, engine, ApiKeyStatus::NotValidated).await?;
             return Ok(AIEngineConnectionTest {
                 valid: false,
                 mode: "configuration".to_string(),
                 models_available: None,
                 error_class: Some(load_error_class(&error).to_string()),
+                model_results: None,
+                api_key_status: Some(api_key_status),
             });
         }
     };
+    if engine.plugin_config.is_some() {
+        let probe = probe_custom_models(&engine, provider.as_ref()).await;
+        let api_key_status = match probe.key_status.clone() {
+            Some(status) => update_validation(state, engine, status).await?,
+            None => engine.api_key_status,
+        };
+        return Ok(AIEngineConnectionTest {
+            api_key_status: Some(api_key_status),
+            valid: probe.status != ModelDiscoveryStatus::Failed,
+            mode: if probe.status == ModelDiscoveryStatus::ConfiguredOnly {
+                "configuration"
+            } else {
+                "model_list"
+            }
+            .to_string(),
+            models_available: probe.live_count,
+            error_class: probe.error_class.clone(),
+            model_results: Some(probe.into_models()),
+        });
+    }
     // A provider with no model-listing operation cannot be probed, so a compiled
     // manifest is the strongest signal available for it.
-    let (valid, mode, models_available, error_class) = match provider.models() {
+    let (valid, mode, models_available, error_class, key_status) = match provider.models() {
         Some(models) => match models.list_models().await {
-            Ok(models) => (true, "model_list", Some(models.len()), None),
+            Ok(models) => (
+                true,
+                "model_list",
+                Some(models.len()),
+                None,
+                ApiKeyStatus::Valid,
+            ),
             Err(error) => (
                 false,
                 "model_list",
                 None,
-                Some(provider_error_class(&error)),
+                Some(test_error_class(&error)),
+                key_status_after_listing(Some(&error)),
             ),
         },
-        None => (true, "configuration", None, None),
+        None => (true, "configuration", None, None, ApiKeyStatus::Valid),
     };
-    update_validation(state, engine, valid).await?;
+    let api_key_status = update_validation(state, engine, key_status).await?;
     Ok(AIEngineConnectionTest {
         valid,
         mode: mode.to_string(),
         models_available,
         error_class: error_class.map(str::to_string),
+        model_results: None,
+        api_key_status: Some(api_key_status),
     })
+}
+
+pub async fn discover_custom_engine_models(
+    state: &SharedState,
+    engine: &ai_engines::Model,
+) -> AIEngineModels {
+    match build_provider(state, engine).await {
+        Ok(provider) => probe_custom_models(engine, provider.as_ref())
+            .await
+            .into_models(),
+        Err(error) => AIEngineModels {
+            models: Vec::new(),
+            discovery: Some(ModelDiscovery {
+                status: ModelDiscoveryStatus::Failed,
+                error_class: Some(load_error_class(&error).to_string()),
+            }),
+        },
+    }
+}
+
+// Enabling, or changing the selection of an enabled engine, needs a model to offer; enabling
+// also needs a key the provider has not rejected.
+pub fn require_enable_preconditions(
+    current: &ai_engines::Model,
+    proposed: &ai_engines::Model,
+    selection_changed: bool,
+) -> Result<(), AuthError> {
+    let becoming_enabled = proposed.is_enabled && !current.is_enabled;
+    if proposed.is_enabled && (becoming_enabled || selection_changed) {
+        require_custom_model_selection(
+            proposed.plugin_config.as_ref(),
+            &proposed.whitelist_models,
+        )?;
+    }
+    if becoming_enabled {
+        require_usable_custom_key(proposed.plugin_config.as_ref(), &proposed.api_key_status)?;
+    }
+    Ok(())
+}
+
+fn require_custom_model_selection(
+    plugin_config: Option<&serde_json::Value>,
+    whitelist: &[String],
+) -> Result<(), AuthError> {
+    if let Some(config) = plugin_config
+        && !whitelist.iter().any(|id| !id.trim().is_empty())
+    {
+        const INVALID: AuthError = AuthError::InvalidRequest {
+            field: "plugin_config",
+        };
+        let config = parse_plugin_config(config).map_err(|_| INVALID)?;
+        let manifest = parse_manifest(&config).map_err(|_| INVALID)?;
+        if manifest.capabilities.chat.is_some() || manifest.capabilities.image_generation {
+            return Err(AuthError::InvalidRequest {
+                field: "whitelisted_models",
+            });
+        }
+    }
+    Ok(())
+}
+
+// Only the provider's own refusal of the key marks it invalid; an outage or a broken listing
+// endpoint says nothing about the key.
+pub fn key_status_after_listing(error: Option<&ProviderError>) -> ApiKeyStatus {
+    match error {
+        None
+        | Some(ProviderError::QuotaExhausted | ProviderError::PaymentRequired)
+        | Some(ProviderError::HttpStatus { status: 429, .. }) => ApiKeyStatus::Valid,
+        Some(ProviderError::NonReplayable(inner)) => key_status_after_listing(Some(inner)),
+        Some(ProviderError::MissingCredential(_)) => ApiKeyStatus::NotConfigured,
+        Some(ProviderError::HttpStatus {
+            status: 401 | 403, ..
+        }) => ApiKeyStatus::Invalid,
+        Some(_) => ApiKeyStatus::NotValidated,
+    }
+}
+
+pub fn validation_outcome(status: &ApiKeyStatus, engine_key: &str) -> (bool, String) {
+    match status {
+        ApiKeyStatus::Valid => (true, "API key validated successfully".to_string()),
+        ApiKeyStatus::Invalid => (false, format!("API key is incorrect for {engine_key}.")),
+        ApiKeyStatus::NotConfigured => (
+            false,
+            format!("API key is not configured for {engine_key}."),
+        ),
+        ApiKeyStatus::NotValidated => (
+            false,
+            format!("API key could not be validated for {engine_key} right now."),
+        ),
+    }
+}
+
+fn test_error_class(error: &ProviderError) -> &'static str {
+    match key_status_after_listing(Some(error)) {
+        ApiKeyStatus::Invalid => "unauthorized",
+        _ => provider_error_class(error),
+    }
+}
+
+pub async fn validate_custom_engine(
+    state: &SharedState,
+    engine: ai_engines::Model,
+) -> Result<AIEngineValidation, AuthError> {
+    let provider = match build_provider(state, &engine).await {
+        Ok(provider) => provider,
+        Err(ProviderLoadError::CredentialDecryption) => return Err(AuthError::DbTimeout),
+        Err(_) => {
+            return Ok(AIEngineValidation {
+                valid: false,
+                message: format!(
+                    "The plugin configuration for {} could not be loaded.",
+                    engine.engine_key
+                ),
+                models_available: 0,
+            });
+        }
+    };
+    let probe = probe_custom_models(&engine, provider.as_ref()).await;
+    let Some(status) = probe.key_status.clone() else {
+        return Ok(AIEngineValidation {
+            valid: true,
+            message: "This plugin has no model-list operation, so the API key cannot be checked; its configured models are available.".to_string(),
+            models_available: probe.models.len() as i64,
+        });
+    };
+    let (valid, message) = validation_outcome(&status, &engine.engine_key);
+    let models_available = probe.live_count.unwrap_or_default() as i64;
+    update_validation(state, engine, status).await?;
+    Ok(AIEngineValidation {
+        valid,
+        message,
+        models_available,
+    })
+}
+
+fn require_usable_custom_key(
+    plugin_config: Option<&serde_json::Value>,
+    status: &ApiKeyStatus,
+) -> Result<(), AuthError> {
+    if plugin_config.is_some() && *status == ApiKeyStatus::Invalid {
+        return Err(AuthError::InvalidRequest { field: "api_key" });
+    }
+    Ok(())
+}
+
+// An enabled engine keeps serving on its working connection until the replacement passes the
+// same check as Test. A plugin with no model-list operation has nothing to check.
+pub async fn check_replacement_connection(
+    current: &ai_engines::Model,
+    proposed: &ai_engines::Model,
+    provider: &dyn llm_plugin::ProviderPlugin,
+) -> Result<Option<ApiKeyStatus>, AuthError> {
+    if proposed.plugin_config.is_none()
+        || !current.is_enabled
+        || !proposed.is_enabled
+        || !connection_changed(current, proposed)
+    {
+        return Ok(None);
+    }
+    let probe = probe_custom_models(proposed, provider).await;
+    replacement_outcome(&probe.status, probe.key_status)
+}
+
+// The declared models are the admin's selection, not how the provider is reached, so adding
+// one must not need a reachable provider.
+fn connection_changed(current: &ai_engines::Model, proposed: &ai_engines::Model) -> bool {
+    let reach = |config: Option<&serde_json::Value>| {
+        config.cloned().map(|mut config| {
+            if let Some(manifest) = config
+                .get_mut("manifest")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                manifest.remove("models");
+            }
+            config
+        })
+    };
+    current.api_key != proposed.api_key
+        || current.base_url_override != proposed.base_url_override
+        || reach(current.plugin_config.as_ref()) != reach(proposed.plugin_config.as_ref())
+}
+
+fn replacement_outcome(
+    status: &ModelDiscoveryStatus,
+    key_status: Option<ApiKeyStatus>,
+) -> Result<Option<ApiKeyStatus>, AuthError> {
+    match (status, key_status) {
+        (ModelDiscoveryStatus::Failed, Some(ApiKeyStatus::Invalid)) => {
+            Err(AuthError::InvalidRequest {
+                field: "connection.api_key",
+            })
+        }
+        (ModelDiscoveryStatus::Failed, _) => Err(AuthError::InvalidRequest {
+            field: "connection",
+        }),
+        (_, key_status) => Ok(key_status),
+    }
+}
+
+struct ModelProbe {
+    models: Vec<crate::dto::admin_ai::AiModel>,
+    status: ModelDiscoveryStatus,
+    error_class: Option<String>,
+    live_count: Option<usize>,
+    // None when nothing was sent to the provider, so the key stays as it was.
+    key_status: Option<ApiKeyStatus>,
+}
+
+impl ModelProbe {
+    fn into_models(self) -> AIEngineModels {
+        AIEngineModels {
+            models: self.models,
+            discovery: Some(ModelDiscovery {
+                status: self.status,
+                error_class: self.error_class,
+            }),
+        }
+    }
+}
+
+async fn probe_custom_models(
+    engine: &ai_engines::Model,
+    provider: &dyn llm_plugin::ProviderPlugin,
+) -> ModelProbe {
+    let source = provider.models();
+    let declared = source
+        .map(|models| models.static_models())
+        .unwrap_or_default();
+    let (models, status, error_class, live_count, key_status) = match source {
+        Some(source) if source.has_live_listing() => match source.list_models().await {
+            Ok(live) => {
+                let count = live.len();
+                (
+                    merge_declared_models(live, declared),
+                    ModelDiscoveryStatus::Live,
+                    None,
+                    Some(count),
+                    Some(ApiKeyStatus::Valid),
+                )
+            }
+            Err(error) => (
+                declared,
+                ModelDiscoveryStatus::Failed,
+                Some(test_error_class(&error).to_string()),
+                None,
+                Some(key_status_after_listing(Some(&error))),
+            ),
+        },
+        _ => (
+            declared,
+            ModelDiscoveryStatus::ConfiguredOnly,
+            None,
+            None,
+            None,
+        ),
+    };
+    let models = models
+        .into_iter()
+        .map(|model| to_model_info(&engine.engine_key, model))
+        .filter(is_chat_selectable_model)
+        .map(|model| {
+            let allowed = engine
+                .whitelist_models
+                .iter()
+                .any(|id| id == &model.key || id == &model.name);
+            ai_model_from_info(model, allowed)
+        })
+        .collect();
+    ModelProbe {
+        models,
+        status,
+        error_class,
+        live_count,
+        key_status,
+    }
 }
 
 async fn grengin_model_access() -> Result<&'static str, llm_plugin::ProviderError> {
@@ -615,7 +928,13 @@ pub async fn create_engine(
             let default = request
                 .default_model
                 .or_else(|| models.first().cloned())
-                .unwrap_or_else(|| "<empty>".to_string());
+                .unwrap_or_else(|| {
+                    if catalog_install {
+                        "<empty>".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
             (models, default, request.default_image_gen_model)
         };
     let encrypted_api_key = api_key
@@ -635,6 +954,9 @@ pub async fn create_engine(
             })?,
         )
     };
+    if is_enabled {
+        require_custom_model_selection(plugin_config.as_ref(), &whitelist_models)?;
+    }
     let txn = state
         .database
         .begin()
@@ -720,6 +1042,299 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn model_edits_are_not_connection_changes() {
+        let config = |base_url: &str, models: serde_json::Value| {
+            serde_json::json!({
+                "manifest": { "id": "local-mock", "baseUrl": base_url, "models": models },
+                "configuration": {}
+            })
+        };
+        let current = engine(Some(config("https://a.example/v1/", serde_json::json!([]))));
+        let more_models = engine(Some(config(
+            "https://a.example/v1/",
+            serde_json::json!([{ "id": "manual-model" }]),
+        )));
+        assert!(!connection_changed(&current, &more_models));
+
+        let moved = engine(Some(config("https://b.example/v1/", serde_json::json!([]))));
+        assert!(connection_changed(&current, &moved));
+        let new_key = ai_engines::Model {
+            api_key: Some("encrypted".to_string()),
+            ..current.clone()
+        };
+        assert!(connection_changed(&current, &new_key));
+        let new_override = ai_engines::Model {
+            base_url_override: Some("https://c.example/v1/".to_string()),
+            ..current.clone()
+        };
+        assert!(connection_changed(&current, &new_override));
+    }
+
+    #[test]
+    fn a_failing_replacement_never_replaces_a_working_connection() {
+        let field = |result: Result<Option<ApiKeyStatus>, AuthError>| match result {
+            Err(AuthError::InvalidRequest { field }) => field,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert_eq!(
+            field(replacement_outcome(
+                &ModelDiscoveryStatus::Failed,
+                Some(ApiKeyStatus::Invalid)
+            )),
+            "connection.api_key"
+        );
+        assert_eq!(
+            field(replacement_outcome(
+                &ModelDiscoveryStatus::Failed,
+                Some(ApiKeyStatus::NotValidated)
+            )),
+            "connection"
+        );
+        assert_eq!(
+            replacement_outcome(&ModelDiscoveryStatus::Live, Some(ApiKeyStatus::Valid)).ok(),
+            Some(Some(ApiKeyStatus::Valid))
+        );
+        assert_eq!(
+            replacement_outcome(&ModelDiscoveryStatus::ConfiguredOnly, None).ok(),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn only_the_providers_refusal_marks_a_key_invalid() {
+        let http = |status| ProviderError::HttpStatus {
+            status,
+            message: "synthetic".into(),
+        };
+        for (error, status, class) in [
+            (http(401), ApiKeyStatus::Invalid, "unauthorized"),
+            (http(403), ApiKeyStatus::Invalid, "unauthorized"),
+            (
+                ProviderError::NonReplayable(Box::new(http(401))),
+                ApiKeyStatus::Invalid,
+                "unauthorized",
+            ),
+            (http(503), ApiKeyStatus::NotValidated, "http_status"),
+            (http(404), ApiKeyStatus::NotValidated, "http_status"),
+            (http(429), ApiKeyStatus::Valid, "http_status"),
+            (
+                ProviderError::PaymentRequired,
+                ApiKeyStatus::Valid,
+                "payment_required",
+            ),
+            (
+                ProviderError::QuotaExhausted,
+                ApiKeyStatus::Valid,
+                "quota_exhausted",
+            ),
+            (
+                ProviderError::MissingCredential("api_key".into()),
+                ApiKeyStatus::NotConfigured,
+                "missing_credential",
+            ),
+        ] {
+            assert_eq!(key_status_after_listing(Some(&error)), status, "{error:?}");
+            assert_eq!(test_error_class(&error), class, "{error:?}");
+        }
+        assert_eq!(key_status_after_listing(None), ApiKeyStatus::Valid);
+    }
+
+    #[test]
+    fn enabling_needs_a_model_and_a_key_the_provider_has_not_rejected() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../llm-plugin/examples/openai-compatible.provider.json"
+        ))
+        .unwrap();
+        let cfg = super::super::provider_runtime::catalog_config(manifest);
+        let disabled = ai_engines::Model {
+            is_enabled: false,
+            whitelist_models: vec!["gpt-x".into()],
+            api_key_status: ApiKeyStatus::Valid,
+            ..engine(Some(serde_json::to_value(&cfg).unwrap()))
+        };
+        let field = |result: Result<(), AuthError>| match result {
+            Err(AuthError::InvalidRequest { field }) => field,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        let enabled = ai_engines::Model {
+            is_enabled: true,
+            ..disabled.clone()
+        };
+        assert!(require_enable_preconditions(&disabled, &enabled, false).is_ok());
+
+        let no_models = ai_engines::Model {
+            whitelist_models: Vec::new(),
+            ..enabled.clone()
+        };
+        assert_eq!(
+            field(require_enable_preconditions(&disabled, &no_models, false)),
+            "whitelisted_models"
+        );
+        assert_eq!(
+            field(require_enable_preconditions(&enabled, &no_models, true)),
+            "whitelisted_models"
+        );
+
+        let rejected = ai_engines::Model {
+            api_key_status: ApiKeyStatus::Invalid,
+            ..enabled.clone()
+        };
+        assert_eq!(
+            field(require_enable_preconditions(&disabled, &rejected, false)),
+            "api_key"
+        );
+        // An engine that is already enabled stays editable after its key is rejected.
+        assert!(require_enable_preconditions(&rejected, &rejected, false).is_ok());
+    }
+
+    #[test]
+    fn a_rejected_key_blocks_enabling_only_custom_engines() {
+        let config = serde_json::json!({});
+        assert!(matches!(
+            require_usable_custom_key(Some(&config), &ApiKeyStatus::Invalid),
+            Err(AuthError::InvalidRequest { field: "api_key" })
+        ));
+        for status in [ApiKeyStatus::Valid, ApiKeyStatus::NotValidated] {
+            assert!(require_usable_custom_key(Some(&config), &status).is_ok());
+        }
+        assert!(require_usable_custom_key(None, &ApiKeyStatus::Invalid).is_ok());
+    }
+
+    #[tokio::test]
+    async fn custom_model_discovery_preserves_declared_models_and_reports_live_failures() {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let request_count = calls.clone();
+        let router = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let request_count = request_count.clone();
+                async move {
+                    if request_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Json(serde_json::json!({"data":[{"id":"manual"},{"id":"live-only"}]}))
+                            .into_response()
+                    } else {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "synthetic provider failure",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../llm-plugin/examples/openai-compatible.provider.json"
+        ))
+        .unwrap();
+        manifest["models"] = serde_json::json!([
+            {"id":"manual","name":"Manual label","modelType":"text_generator","capabilities":{"chat":{"streaming":true}}},
+            {"id":"unlisted","name":"Unlisted model","modelType":"text_generator","capabilities":{"chat":{"streaming":true}}}
+        ]);
+        let mut cfg = super::super::provider_runtime::catalog_config(manifest);
+        cfg.base_url_override = Some(format!("http://{address}/v1/"));
+        cfg.allow_insecure_http = true;
+        cfg.allow_private_network = true;
+        let mut row = engine(Some(serde_json::to_value(&cfg).unwrap()));
+        row.engine_key = "openai-compatible".into();
+        row.whitelist_models = vec!["manual".into()];
+        let provider =
+            compile_engine(cfg.clone(), &row.engine_key, Some("synthetic".into()), None).unwrap();
+        let first = probe_custom_models(&row, provider.as_ref()).await;
+        assert_eq!(first.live_count, Some(2));
+        assert_eq!(first.key_status, Some(ApiKeyStatus::Valid));
+        let first = first.into_models();
+        assert_eq!(first.discovery.unwrap().status, ModelDiscoveryStatus::Live);
+        assert_eq!(
+            first
+                .models
+                .iter()
+                .map(|m| m.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["manual", "live-only", "unlisted"]
+        );
+        assert_eq!(first.models[0].display_name, "Manual label");
+        assert!(first.models[0].is_whitelisted);
+        let failed = probe_custom_models(&row, provider.as_ref()).await;
+        assert_eq!(failed.live_count, None);
+        assert_eq!(
+            failed.key_status,
+            Some(ApiKeyStatus::NotValidated),
+            "an outage says nothing about the key"
+        );
+        let failed = failed.into_models();
+        let failure = failed.discovery.unwrap();
+        assert_eq!(failure.status, ModelDiscoveryStatus::Failed);
+        assert_eq!(failure.error_class.as_deref(), Some("http_status"));
+        assert_eq!(failed.models.len(), 2);
+
+        let cache = crate::services::live_models_cache::LiveModelsCache::new();
+        let choices = crate::services::provider_models::selectable_plugin_models(
+            &cache,
+            &row.engine_key,
+            provider.as_ref(),
+            &["live-only".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["manual", "unlisted"]
+        );
+
+        let choices = crate::services::provider_models::selectable_plugin_models(
+            &cache,
+            &row.engine_key,
+            provider.as_ref(),
+            &row.whitelist_models,
+        )
+        .await
+        .unwrap();
+        assert_eq!(choices.len(), 2);
+        assert!(matches!(
+            require_custom_model_selection(row.plugin_config.as_ref(), &[]),
+            Err(AuthError::InvalidRequest {
+                field: "whitelisted_models"
+            })
+        ));
+        assert!(
+            require_custom_model_selection(row.plugin_config.as_ref(), &row.whitelist_models)
+                .is_ok()
+        );
+
+        cfg.manifest["operations"]
+            .as_object_mut()
+            .unwrap()
+            .remove("listModels");
+        let static_only =
+            compile_engine(cfg, &row.engine_key, Some("synthetic".into()), None).unwrap();
+        let configured = probe_custom_models(&row, static_only.as_ref()).await;
+        assert_eq!(configured.live_count, None);
+        assert_eq!(configured.key_status, None);
+        let configured = configured.into_models();
+        assert_eq!(
+            configured.discovery.unwrap().status,
+            ModelDiscoveryStatus::ConfiguredOnly
+        );
+        assert_eq!(configured.models.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        server.abort();
     }
 
     #[test]

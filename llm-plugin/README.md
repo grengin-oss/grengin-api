@@ -285,9 +285,11 @@ reviewed metadata such as capabilities and pricing:
 `inputTokenRate`, `outputTokenRate`, `cachedInputTokenRate`,
 `imageInputTokenRate`, `dimensions`, `maxInputTokens`, and `maxOutputTokens`.
 
-When `listModels` is also configured, the remote endpoint determines which
-models are available to the account and matching inline models enrich those
-results with reviewed names, capabilities, limits, and pricing. Rich provider
+When `listModels` is also configured, matching inline models enrich the live
+results with reviewed names, capabilities, limits, and pricing. On a custom
+engine, Grengin also offers configured models not returned by the live endpoint.
+They still need to be allowed explicitly, and adding an ID does not verify that
+the provider will accept it or infer its pricing. Rich provider
 responses can be normalized with a bounded `modelMapping` evaluated once per
 response item:
 
@@ -393,8 +395,11 @@ curl --fail-with-body -X PUT \
 ```
 
 Replace `example-provider` with the manifest `id`. If the manifest has no
-static `models`, set an explicit whitelist and default model in the install
-request or through the admin UI.
+static models, use live discovery or declare a manual model before selecting it.
+The admin Models endpoint and the Test response distinguish live results,
+configured-only results, and a live discovery failure with configured models
+still available. A configured-only test does not contact the provider. Before
+enabling a chat or image plugin, save the whitelist and default model.
 
 ## Test Contributions
 

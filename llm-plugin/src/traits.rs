@@ -14,6 +14,9 @@ pub trait ProviderPlugin: Send + Sync {
     fn embeddings(&self) -> Option<&dyn EmbeddingProvider>;
     fn images(&self) -> Option<&dyn ImageProvider>;
     fn models(&self) -> Option<&dyn ModelProvider>;
+    fn includes_declared_models(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -44,6 +47,9 @@ pub trait ImageProvider: Send + Sync {
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     async fn list_models(&self) -> Result<Vec<ProviderModel>, ProviderError>;
+    fn has_live_listing(&self) -> bool {
+        true
+    }
     // Returns models compiled into the manifest — no network call, always consistent.
     fn static_models(&self) -> Vec<ProviderModel> {
         vec![]

@@ -8,13 +8,7 @@ use crate::{
         error::{AuthError, Error},
         permissions::{PERMISSION_AI_PLATFORM_MANAGE, PERMISSION_AI_PLATFORM_VIEW},
     },
-    dto::{
-        admin_ai::{
-            AIEngineDetail, AIEngineModels, AIEngineUpdate, AIEngineValidation, AiModel,
-            AiModelCapabilities,
-        },
-        models::{ModelInfo, ModelType},
-    },
+    dto::admin_ai::{AIEngineDetail, AIEngineModels, AIEngineUpdate, AIEngineValidation},
     models::ai_engines::{self, ApiKeyStatus},
     services::ai_engine_helpers::{
         find_engine, load_models_response, load_models_response_refreshed,
@@ -23,13 +17,15 @@ use crate::{
     services::{
         ai_engine_defaults::{enabled_after_key, starter_models},
         ai_plugin::{
-            apply_base_url_override, apply_grengin_update, ensure_key_follows_destination,
-            is_catalog_grengin, validate_grengin_connection,
+            apply_base_url_override, apply_grengin_update, check_replacement_connection,
+            discover_custom_engine_models, ensure_key_follows_destination, is_catalog_grengin,
+            key_status_after_listing, require_enable_preconditions, validate_custom_engine,
+            validate_grengin_connection, validation_outcome,
         },
         authorization::{AuthorizationService, PermissionScopeMode},
         grengin_consent::set_enabled as set_grengin_enabled,
         provider_manifests,
-        provider_models::{is_chat_selectable_model, to_model_info},
+        provider_models::{ai_model_from_info, is_chat_selectable_model, to_model_info},
         provider_runtime::{
             ProviderLoadError, build_provider, compile_engine, parse_manifest, parse_plugin_config,
             provider_plugin_version, unregister_provider,
@@ -42,7 +38,6 @@ use axum::{
     extract::{Path, State},
 };
 use chrono::Utc;
-use llm_plugin::ProviderError;
 use reqwest::StatusCode;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter,
@@ -73,7 +68,7 @@ pub async fn get_ai_engines(
             None,
         )
         .await?;
-    let ai_models = load_models_response_refreshed(&app_state).await?;
+    let ai_models = load_models_response_refreshed(&app_state).await.ok();
     let selector = ai_engines::Entity::find();
     let mut ai_engines = selector
         .order_by_desc(ai_engines::Column::CreatedAt)
@@ -99,9 +94,13 @@ pub async fn get_ai_engines(
                 .plugin_config
                 .as_ref()
                 .and_then(|value| serde_json::from_value(value.clone()).ok());
+            let (icon, icon_dark) = ai_models
+                .as_ref()
+                .map(|models| models.get_icons(&model.engine_key))
+                .unwrap_or_default();
             AIEngineDetail {
-                icon: ai_models.get_icons(&model.engine_key).0,
-                icon_dark: ai_models.get_icons(&model.engine_key).1,
+                icon,
+                icon_dark,
                 plugin_version: provider_plugin_version(&model),
                 engine_key: model.engine_key,
                 display_name: model.display_name,
@@ -153,7 +152,6 @@ pub async fn get_ai_engines_by_key(
             None,
         )
         .await?;
-    let ai_models = load_models_response(&app_state).await?;
     let model = ai_engines::Entity::find()
         .filter(ai_engines::Column::EngineKey.eq(ai_engine_key))
         .order_by_desc(ai_engines::Column::CreatedAt)
@@ -168,9 +166,18 @@ pub async fn get_ai_engines_by_key(
         .plugin_config
         .as_ref()
         .and_then(|value| serde_json::from_value(value.clone()).ok());
+    let (icon, icon_dark) = if model.plugin_config.is_some() {
+        (None, None)
+    } else {
+        load_models_response(&app_state)
+            .await
+            .ok()
+            .map(|models| models.get_icons(&model.engine_key))
+            .unwrap_or_default()
+    };
     let response = AIEngineDetail {
-        icon: ai_models.get_icons(&model.engine_key).0,
-        icon_dark: ai_models.get_icons(&model.engine_key).1,
+        icon,
+        icon_dark,
         plugin_version: provider_plugin_version(&model),
         engine_key: model.engine_key,
         display_name: model.display_name,
@@ -231,8 +238,17 @@ pub async fn get_ai_engine_models_by_key(
             AuthError::DbTimeout
         })?
         .ok_or(AuthError::ResourceNotFound)?;
-    let mut response = AIEngineModels { models: Vec::new() };
-    if ai_engine.plugin_config.is_some() || ai_engine_key == "grengin" {
+    if ai_engine.plugin_config.is_some() {
+        return Ok((
+            StatusCode::OK,
+            Json(discover_custom_engine_models(&app_state, &ai_engine).await),
+        ));
+    }
+    let mut response = AIEngineModels {
+        models: Vec::new(),
+        discovery: None,
+    };
+    if ai_engine_key == "grengin" {
         let provider = build_provider(&app_state, &ai_engine)
             .await
             .map_err(|_| AuthError::ServiceTemporarilyUnavailable)?;
@@ -276,41 +292,6 @@ pub async fn get_ai_engine_models_by_key(
     Ok((StatusCode::OK, Json(response)))
 }
 
-fn ai_model_from_info(model: ModelInfo, is_whitelisted: bool) -> AiModel {
-    let embeddings = model.model_type == ModelType::TextEmbedder;
-    let image_generation = model.model_type == ModelType::ImageGenerator;
-    AiModel {
-        model_id: model.key,
-        display_name: model.name,
-        model_type: model.model_type,
-        is_whitelisted,
-        capabilities: AiModelCapabilities {
-            vision: model.supports_vision,
-            function_calling: model.supports_tools,
-            streaming: model.supports_streaming,
-            reasoning: model.supports_reasoning,
-            audio: model.supports_audio,
-            pdf_native: model.supports_pdf_native,
-            web_search: model.supports_web_search,
-            multiple_images: model.supports_multiple_images,
-            embeddings,
-            image_generation,
-        },
-        input_token_rate: model.input_token_rate,
-        output_token_rate: model.output_token_rate,
-        image_input_token_rate: model.image_input_token_rate,
-        image_cached_input_token_rate: model.image_cached_input_token_rate,
-        image_output_token_rate: model.image_output_token_rate,
-        cached_input_token_rate: model.cached_input_token_rate,
-        cache_creation_token_rate: model.cache_creation_token_rate,
-        max_input_tokens: model.max_input_tokens,
-        max_output_tokens: model.max_output_tokens,
-        max_images: model.max_images,
-        dimensions: model.dimensions,
-        price_per_image: model.price_per_image,
-    }
-}
-
 #[utoipa::path(
     put,
     path = "/admin/ai-engines/{engine_key}",
@@ -345,12 +326,14 @@ pub async fn update_ai_engines_by_key(
     let ai_engine = find_engine(&app_state.database, &ai_engine_key).await?;
     let mut active_model = ai_engine.clone().into_active_model();
     let catalog_grengin = is_catalog_grengin(&ai_engine);
-    let (icon, icon_dark) = if catalog_grengin {
+    let (icon, icon_dark) = if catalog_grengin || ai_engine.plugin_config.is_some() {
         (None, None)
     } else {
         load_models_response(&app_state)
-            .await?
-            .get_icons(&ai_engine_key)
+            .await
+            .ok()
+            .map(|models| models.get_icons(&ai_engine_key))
+            .unwrap_or_default()
     };
     let grengin_toggle = if catalog_grengin {
         apply_grengin_update(&app_state, &ai_engine, &mut req, &mut active_model).await?
@@ -358,6 +341,7 @@ pub async fn update_ai_engines_by_key(
         None
     };
     let key_supplied = req.api_key.is_some();
+    let selection_changed = req.whitelisted_models.is_some() || req.plugin_config.is_some();
     let first_key = ai_engine.api_key.is_none()
         && req
             .api_key
@@ -461,6 +445,7 @@ pub async fn update_ai_engines_by_key(
         AuthError::DbTimeout
     })?;
     ensure_key_follows_destination(&ai_engine, &model, key_supplied)?;
+    require_enable_preconditions(&ai_engine, &model, selection_changed)?;
     let decrypted_api_key = match &model.api_key {
         Some(api_key) => Some(
             decrypt_key(&app_state.settings.auth.app_key, api_key).map_err(|e| {
@@ -504,6 +489,13 @@ pub async fn update_ai_engines_by_key(
     } else {
         None
     };
+    if let Some(provider) = compiled_provider.as_ref()
+        && let Some(status) =
+            check_replacement_connection(&ai_engine, &model, provider.as_ref()).await?
+    {
+        active_model.api_key_status = Set(status);
+        active_model.api_key_validated_at = Set(Some(Utc::now()));
+    }
     let model = save_engine_if_unchanged(&app_state.database, &ai_engine, active_model).await?;
     app_state
         .live_models_cache
@@ -713,11 +705,18 @@ pub async fn validate_ai_engines_by_key(
     if is_catalog_grengin(&ai_engine) {
         return Ok((StatusCode::OK, Json(validate_grengin_connection().await)));
     }
+    if ai_engine.plugin_config.is_some() {
+        return Ok((
+            StatusCode::OK,
+            Json(validate_custom_engine(&app_state, ai_engine).await?),
+        ));
+    }
     let validation = match build_provider(&app_state, &ai_engine).await {
         Ok(provider) => match provider.models() {
-            Some(models) => {
-                classify_model_validation(models.list_models().await.map(|models| models.len()))
-            }
+            Some(models) => match models.list_models().await {
+                Ok(models) => (ApiKeyStatus::Valid, models.len() as i64),
+                Err(error) => (key_status_after_listing(Some(&error)), 0),
+            },
             None => (ApiKeyStatus::NotValidated, 0),
         },
         Err(ProviderLoadError::CredentialDecryption) => return Err(AuthError::DbTimeout),
@@ -728,75 +727,12 @@ pub async fn validate_ai_engines_by_key(
     active_model.api_key_status = Set(api_key_status.clone());
     active_model.updated_at = Set(Utc::now());
     active_model.api_key_validated_at = Set(Some(Utc::now()));
-    active_model
-        .clone()
-        .update(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("db error update one {e}");
-            AuthError::DbTimeout
-        })?;
-    let (valid, message) = match api_key_status {
-        ApiKeyStatus::Valid => (true, "API key validated successfully".to_string()),
-        ApiKeyStatus::Invalid => (false, format!("API key is incorrect for {ai_engine_key}.")),
-        ApiKeyStatus::NotConfigured => (
-            false,
-            format!("API key is not configured for {ai_engine_key}."),
-        ),
-        ApiKeyStatus::NotValidated => (
-            false,
-            format!("API key could not be validated for {ai_engine_key} right now."),
-        ),
-    };
+    save_engine_if_unchanged(&app_state.database, &ai_engine, active_model).await?;
+    let (valid, message) = validation_outcome(&api_key_status, &ai_engine_key);
     let response = AIEngineValidation {
         valid,
         message,
         models_available,
     };
     Ok((StatusCode::OK, Json(response)))
-}
-
-fn classify_model_validation(result: Result<usize, ProviderError>) -> (ApiKeyStatus, i64) {
-    match result {
-        Ok(models) => (ApiKeyStatus::Valid, models as i64),
-        Err(ProviderError::QuotaExhausted | ProviderError::PaymentRequired)
-        | Err(ProviderError::HttpStatus { status: 429, .. }) => (ApiKeyStatus::Valid, 0),
-        Err(ProviderError::MissingCredential(_)) => (ApiKeyStatus::NotConfigured, 0),
-        Err(ProviderError::HttpStatus {
-            status: 401 | 403, ..
-        }) => (ApiKeyStatus::Invalid, 0),
-        Err(_) => (ApiKeyStatus::NotValidated, 0),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use llm_plugin::ProviderError;
-
-    use crate::models::ai_engines::ApiKeyStatus;
-
-    use super::classify_model_validation;
-
-    #[test]
-    fn exhausted_credit_still_proves_the_api_key_is_accepted() {
-        assert_eq!(
-            classify_model_validation(Err(ProviderError::PaymentRequired)),
-            (ApiKeyStatus::Valid, 0)
-        );
-        assert_eq!(
-            classify_model_validation(Err(ProviderError::QuotaExhausted)),
-            (ApiKeyStatus::Valid, 0)
-        );
-    }
-
-    #[test]
-    fn authentication_failures_mark_the_api_key_invalid() {
-        assert_eq!(
-            classify_model_validation(Err(ProviderError::HttpStatus {
-                status: 401,
-                message: "Unauthorized".to_string(),
-            })),
-            (ApiKeyStatus::Invalid, 0)
-        );
-    }
 }

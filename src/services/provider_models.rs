@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use llm_plugin::{ProviderError, ProviderModel, ProviderModelType, ProviderPlugin};
+use std::collections::HashSet;
 
 use crate::{
-    dto::models::{ModelInfo, ModelType, ProviderInfo},
+    dto::{
+        admin_ai::{AiModel, AiModelCapabilities},
+        models::{ModelInfo, ModelType, ProviderInfo},
+    },
     services::{
         live_models_cache::LiveModelsCache,
         model_picker::{catalog_recommended, catalog_specialty, catalog_summary},
@@ -13,6 +17,54 @@ use crate::{
     },
     state::SharedState,
 };
+
+pub fn merge_declared_models(
+    mut live: Vec<ProviderModel>,
+    declared: Vec<ProviderModel>,
+) -> Vec<ProviderModel> {
+    let mut seen: HashSet<_> = live.iter().map(|model| model.id.clone()).collect();
+    live.extend(
+        declared
+            .into_iter()
+            .filter(|model| seen.insert(model.id.clone())),
+    );
+    live
+}
+
+pub async fn selectable_plugin_models(
+    cache: &LiveModelsCache,
+    key: &str,
+    plugin: &dyn ProviderPlugin,
+    whitelist: &[String],
+) -> Result<Vec<ProviderModel>, ProviderError> {
+    if !plugin.includes_declared_models() {
+        return cache.get_or_fetch(key, plugin).await;
+    }
+    let declared = plugin
+        .models()
+        .map(|models| models.static_models())
+        .unwrap_or_default();
+    if !whitelist.is_empty()
+        && whitelist.iter().all(|id| {
+            declared
+                .iter()
+                .any(|model| model.id.as_str() == id || model.name == *id)
+        })
+    {
+        return Ok(declared);
+    }
+    match cache.get_or_fetch(key, plugin).await {
+        Ok(live) => Ok(merge_declared_models(live, declared)),
+        Err(error) if !declared.is_empty() => {
+            eprintln!(
+                "custom provider model listing failed for {key}: {}",
+                provider_error_class(&error)
+            );
+            Ok(declared)
+        }
+        Err(error) => Err(error),
+    }
+}
 
 pub async fn find_provider_model(
     provider: &dyn ProviderPlugin,
@@ -105,6 +157,41 @@ pub fn sort_models_newest_first(providers: &mut [ProviderInfo]) {
 
 pub fn is_chat_selectable_model(model: &ModelInfo) -> bool {
     model.model_type != ModelType::TextEmbedder
+}
+
+pub fn ai_model_from_info(model: ModelInfo, is_whitelisted: bool) -> AiModel {
+    let embeddings = model.model_type == ModelType::TextEmbedder;
+    let image_generation = model.model_type == ModelType::ImageGenerator;
+    AiModel {
+        model_id: model.key,
+        display_name: model.name,
+        model_type: model.model_type,
+        is_whitelisted,
+        capabilities: AiModelCapabilities {
+            vision: model.supports_vision,
+            function_calling: model.supports_tools,
+            streaming: model.supports_streaming,
+            reasoning: model.supports_reasoning,
+            audio: model.supports_audio,
+            pdf_native: model.supports_pdf_native,
+            web_search: model.supports_web_search,
+            multiple_images: model.supports_multiple_images,
+            embeddings,
+            image_generation,
+        },
+        input_token_rate: model.input_token_rate,
+        output_token_rate: model.output_token_rate,
+        image_input_token_rate: model.image_input_token_rate,
+        image_cached_input_token_rate: model.image_cached_input_token_rate,
+        image_output_token_rate: model.image_output_token_rate,
+        cached_input_token_rate: model.cached_input_token_rate,
+        cache_creation_token_rate: model.cache_creation_token_rate,
+        max_input_tokens: model.max_input_tokens,
+        max_output_tokens: model.max_output_tokens,
+        max_images: model.max_images,
+        dimensions: model.dimensions,
+        price_per_image: model.price_per_image,
+    }
 }
 
 pub fn native_web_search_support(model: &ProviderModel) -> Option<bool> {

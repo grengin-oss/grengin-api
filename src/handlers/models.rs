@@ -20,7 +20,8 @@ use crate::{
         model_picker::{PickerMetadata, localize},
         models_cache::{load_models_cache, provider_icons},
         provider_models::{
-            add_provider_models, is_chat_selectable_model, sort_models_newest_first,
+            add_provider_models, is_chat_selectable_model, selectable_plugin_models,
+            sort_models_newest_first,
         },
         web_search::advertise_search as advertise_web_search,
     },
@@ -142,10 +143,13 @@ pub async fn get_list_models(
         if whitelist.is_empty() {
             continue;
         }
-        let plugin_models = match app_state
-            .live_models_cache
-            .get_or_fetch(&provider_key, plugin.as_ref())
-            .await
+        let plugin_models = match selectable_plugin_models(
+            &app_state.live_models_cache,
+            &provider_key,
+            plugin.as_ref(),
+            &whitelist,
+        )
+        .await
         {
             Ok(models) => models,
             Err(error) => {
@@ -225,6 +229,12 @@ pub async fn get_list_models(
     sort_models_newest_first(&mut filtered_providers);
     localize(&mut filtered_providers, query.locale.as_deref());
     advertise_web_search(&mut filtered_providers);
+    // A missing remote catalog must not hide working local providers from the picker.
+    let status = if filtered_providers.is_empty() {
+        status
+    } else {
+        StatusCode::OK
+    };
     (
         status,
         Json(ModelsResponse {
