@@ -22,6 +22,8 @@ CLAUDE.md
 !/tests/share-chat/
 !/tests/share-chat/*.sh
 !/tests/share-chat/*.mjs
+!/tests/web-search/
+!/tests/web-search/*.mjs
 !/tests/staging/
 !/tests/staging/*.sh
 !/tests/ai-engines/

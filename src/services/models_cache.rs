@@ -426,7 +426,7 @@ fn https_catalog_url(url: &str) -> Option<String> {
     }
 }
 
-fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
+pub(crate) fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
     let key = get_str(value, "key")?;
     let name = get_str(value, "name")?;
     let engine = get_str(value, "engine")?;
