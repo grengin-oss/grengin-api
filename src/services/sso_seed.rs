@@ -19,6 +19,7 @@ use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
     QueryOrder, TransactionTrait,
 };
+use std::collections::HashSet;
 use uuid::Uuid;
 
 pub const EMPTY_VALUE: &str = "<empty>";
@@ -64,18 +65,23 @@ pub async fn list_effective_auth_providers(
     Ok(providers)
 }
 
+// A provider whose runtime failed to load (bad discovery, invalid config) is enabled in the
+// database but can't sign anyone in, so it doesn't count as another way to log in.
 pub fn ensure_provider_disable_keeps_login(
     providers: &[sso_providers::Model],
     provider_id: Uuid,
+    loaded_providers: &HashSet<String>,
 ) -> Result<(), AuthError> {
     let target_is_enabled = providers
         .iter()
         .find(|provider| provider.id == provider_id)
         .is_some_and(|provider| provider.is_enabled);
-    let another_provider_is_enabled = providers
-        .iter()
-        .any(|provider| provider.id != provider_id && provider.is_enabled);
-    if provider_disable_would_lock_out(target_is_enabled, another_provider_is_enabled) {
+    let another_provider_signs_in = providers.iter().any(|provider| {
+        provider.id != provider_id
+            && provider.is_enabled
+            && loaded_providers.contains(&provider.provider.trim().to_ascii_lowercase())
+    });
+    if provider_disable_would_lock_out(target_is_enabled, another_provider_signs_in) {
         Err(AuthError::SsoProviderLockoutPrevented)
     } else {
         Ok(())
@@ -84,9 +90,9 @@ pub fn ensure_provider_disable_keeps_login(
 
 fn provider_disable_would_lock_out(
     target_is_enabled: bool,
-    another_provider_is_enabled: bool,
+    another_provider_signs_in: bool,
 ) -> bool {
-    target_is_enabled && !another_provider_is_enabled
+    target_is_enabled && !another_provider_signs_in
 }
 
 struct SsoProviderSeed {
@@ -347,7 +353,8 @@ impl SsoProviderSeed {
 }
 
 // Env SSO values are loaded into the database once; afterwards the rows are the only source of
-// SSO settings. Clearing a row's bootstrappedAt applies the env values to it again on restart.
+// SSO settings. To reset a provider to env, delete its row and restart: a missing row is inserted
+// from env. An existing row with an empty bootstrappedAt is treated as an upgrade, not a reset.
 pub async fn bootstrap_sso_providers_from_env(
     database: &DatabaseConnection,
     app_key: &[u8; 32],
@@ -414,7 +421,7 @@ mod tests {
     };
     use chrono::Utc;
     use sea_orm::ActiveValue::Set;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
 
     const APP_KEY: [u8; 32] = [7; 32];
@@ -428,10 +435,15 @@ mod tests {
 
     #[test]
     fn database_models_enforce_one_enabled_provider() {
+        let loaded = loaded(&["google", "azure"]);
         let google = provider_model("google", true);
         let azure = provider_model("azure", false);
         assert!(matches!(
-            ensure_provider_disable_keeps_login(&[google.clone(), azure.clone()], google.id),
+            ensure_provider_disable_keeps_login(
+                &[google.clone(), azure.clone()],
+                google.id,
+                &loaded
+            ),
             Err(AuthError::SsoProviderLockoutPrevented)
         ));
 
@@ -440,10 +452,59 @@ mod tests {
             ..azure
         };
         assert!(
-            ensure_provider_disable_keeps_login(&[google.clone(), enabled_azure], google.id)
-                .is_ok()
+            ensure_provider_disable_keeps_login(
+                &[google.clone(), enabled_azure],
+                google.id,
+                &loaded
+            )
+            .is_ok()
         );
-        assert!(ensure_provider_disable_keeps_login(&[google], Uuid::new_v4()).is_ok());
+        assert!(ensure_provider_disable_keeps_login(&[google], Uuid::new_v4(), &loaded).is_ok());
+    }
+
+    #[test]
+    fn provider_that_failed_to_load_does_not_count_as_another_login() {
+        let google = provider_model("google", true);
+        let broken_azure = provider_model("azure", true);
+        assert!(matches!(
+            ensure_provider_disable_keeps_login(
+                &[google.clone(), broken_azure],
+                google.id,
+                &loaded(&["google"])
+            ),
+            Err(AuthError::SsoProviderLockoutPrevented)
+        ));
+    }
+
+    #[test]
+    fn deleting_a_row_resets_it_to_env() {
+        let proxy = seed(
+            "google",
+            &env_of(&[
+                ("SSO_PROXY_ENABLED", "true"),
+                ("GRENGIN_PROXY_JIT_PROVISIONING", "false"),
+                ("GRENGIN_PROXY_ALLOWED_DOMAINS", "acme.com"),
+            ]),
+        );
+        let edited = sso_providers::Model {
+            client_id: GRENGIN_PROXY_CLIENT.to_string(),
+            allowed_domains: vec!["other.io".to_string()],
+            use_grengin_proxy: true,
+            updated_at: Utc::now() + chrono::Duration::minutes(5),
+            ..provider_model("google", true)
+        };
+        assert_eq!(
+            proxy.action_for(Some(&edited), true),
+            BootstrapAction::MarkBootstrapped,
+            "clearing bootstrappedAt alone is an upgrade, not a reset"
+        );
+
+        assert_eq!(proxy.action_for(None, false), BootstrapAction::Insert);
+        let row = proxy.new_row(&APP_KEY, Utc::now()).unwrap();
+        assert_eq!(row.allowed_domains, Set(vec!["acme.com".to_string()]));
+        assert_eq!(row.jit_provisioning, Set(false));
+        assert_eq!(row.is_enabled, Set(true));
+        assert!(matches!(row.bootstrapped_at, Set(Some(_))));
     }
 
     #[test]
@@ -610,6 +671,13 @@ mod tests {
             empty.action_for(Some(&placeholder), false),
             BootstrapAction::MarkBootstrapped
         );
+    }
+
+    fn loaded(providers: &[&str]) -> HashSet<String> {
+        providers
+            .iter()
+            .map(|provider| provider.to_string())
+            .collect()
     }
 
     fn direct_google_env() -> HashMap<&'static str, &'static str> {

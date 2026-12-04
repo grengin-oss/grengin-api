@@ -472,7 +472,11 @@ pub async fn delete_sso_provider_by_id(
         .cloned()
         .ok_or(AuthError::ResourceNotFound)?;
     let provider = model.provider.clone();
-    ensure_provider_disable_keeps_login(&providers, provider_id)?;
+    ensure_provider_disable_keeps_login(
+        &providers,
+        provider_id,
+        &app_state.loaded_enabled_oidc_providers().await,
+    )?;
     let mut active_model = model.into_active_model();
     active_model.client_id = Set("<empty>".to_string());
     active_model.client_secret = Set("<empty>".to_string());
@@ -544,7 +548,11 @@ pub async fn update_sso_provider_by_id(
         .ok_or(AuthError::DbNotFound)?;
     let original_provider = model.provider.clone();
     if req.is_enabled == Some(false) && model.is_enabled {
-        ensure_provider_disable_keeps_login(&providers, provider_id)?;
+        ensure_provider_disable_keeps_login(
+            &providers,
+            provider_id,
+            &app_state.loaded_enabled_oidc_providers().await,
+        )?;
     }
     let draft = build_draft_config(
         &app_state,

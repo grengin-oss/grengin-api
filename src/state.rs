@@ -379,6 +379,16 @@ impl AppState {
         })
     }
 
+    pub async fn loaded_enabled_oidc_providers(&self) -> HashSet<String> {
+        self.oidc_providers
+            .read()
+            .await
+            .iter()
+            .filter(|(_, runtime)| runtime.is_enabled)
+            .map(|(provider, _)| provider.clone())
+            .collect()
+    }
+
     pub async fn check_sso_provider_is_enabled(&self, provider: &AuthProvider) -> Option<bool> {
         self.oidc_provider(provider)
             .await
