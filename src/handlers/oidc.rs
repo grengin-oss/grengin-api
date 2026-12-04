@@ -429,6 +429,7 @@ mod tests {
             })),
             created_at: now,
             updated_at: now,
+            bootstrapped_at: None,
         });
 
         let payload = serde_json::to_value(summary).expect("provider summary serializes");

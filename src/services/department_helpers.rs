@@ -1112,8 +1112,6 @@ mod tests {
                 auto_migrate: false,
                 bootstrap_super_admin_email: None,
             },
-            google: RwLock::new(None),
-            azure: RwLock::new(None),
             server: ServerSettings {
                 host: "127.0.0.1".to_string(),
                 port: 0,

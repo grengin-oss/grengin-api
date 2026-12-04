@@ -11,6 +11,7 @@ mod m20261118_000003_disable_retired_sqlx_mcp_servers;
 mod m20261119_000001_create_grengin_service_bindings;
 mod m20261119_000002_grengin_engine_consent;
 mod m20261203_000001_add_mcp_tool_details;
+mod m20261204_000001_add_bootstrapped_at_to_sso_providers;
 
 mod m20250102_000001_add_redirect_url_to_sso_providers;
 mod m20250107_000001_create_usage_logs;
@@ -198,6 +199,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261119_000001_create_grengin_service_bindings::Migration),
             Box::new(m20261119_000002_grengin_engine_consent::Migration),
             Box::new(m20261203_000001_add_mcp_tool_details::Migration),
+            Box::new(m20261204_000001_add_bootstrapped_at_to_sso_providers::Migration),
         ]
     }
 }

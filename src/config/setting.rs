@@ -6,11 +6,10 @@ use crate::{
         encryption::{decrypt_key, key_from_b64},
         jwt::{KEYS, Keys},
     },
-    models::{ai_engines, embedding_configs, sso_providers},
+    models::{ai_engines, embedding_configs},
     services::client_ip::TrustedProxies,
 };
 use openidconnect::{EndpointMaybeSet, EndpointNotSet, EndpointSet, core::CoreClient};
-use reqwest::Url;
 use sea_orm::{DatabaseConnection, EntityTrait, QueryOrder};
 use std::{collections::HashMap, path::PathBuf};
 use thiserror::Error;
@@ -27,8 +26,6 @@ pub type OidcClient = CoreClient<
 
 pub struct Settings {
     pub auth: AuthSettings,
-    pub google: RwLock<Option<GoogleSettings>>,
-    pub azure: RwLock<Option<AzureSettings>>,
     pub server: ServerSettings,
     pub ai_engines_cache: RwLock<HashMap<String, AiEngineStateCache>>,
     pub embedding: RwLock<Option<EmbeddingSettings>>,
@@ -50,29 +47,6 @@ pub struct AuthSettings {
     pub database_url: String,
     pub auto_migrate: bool,
     pub bootstrap_super_admin_email: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct GoogleSettings {
-    pub client_id: String,
-    pub client_secret: String,
-    pub redirect_url: String,
-    pub is_enabled: bool,
-    pub allowed_domains: Vec<String>,
-    pub use_grengin_proxy: bool,
-    pub jit_provisioning: bool,
-}
-
-#[derive(Clone)]
-pub struct AzureSettings {
-    pub client_id: String,
-    pub client_secret: String,
-    pub tenant_id: String,
-    pub redirect_url: String,
-    pub is_enabled: bool,
-    pub allowed_domains: Vec<String>,
-    pub use_grengin_proxy: bool,
-    pub jit_provisioning: bool,
 }
 
 #[derive(Clone)]
@@ -120,33 +94,6 @@ fn read_non_empty_env(names: &[&str]) -> Option<String> {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     })
-}
-
-fn env_flag_any(names: &[&str]) -> bool {
-    names.iter().any(|name| {
-        std::env::var(name)
-            .ok()
-            .map(|raw| {
-                matches!(
-                    raw.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "y" | "on"
-                )
-            })
-            .unwrap_or(false)
-    })
-}
-
-fn csv_env(name: &str) -> Vec<String> {
-    std::env::var(name)
-        .ok()
-        .map(|raw| {
-            raw.split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 impl Settings {
@@ -268,93 +215,9 @@ impl Settings {
         self.embedding.read().await.clone()
     }
 
-    pub async fn load_sso_providers_from_db(
-        &mut self,
-        database: &DatabaseConnection,
-    ) -> Result<(), ConfigError> {
-        let sso_providers = sso_providers::Entity::find()
-            .order_by_desc(sso_providers::Column::CreatedAt)
-            .all(database)
-            .await
-            .map_err(|e| ConfigError::DbError(e.to_string()))?;
-        for sso_provider in sso_providers {
-            let Ok(client_secret) = decrypt_key(&self.auth.app_key, &sso_provider.client_secret)
-            else {
-                continue;
-            }; // fall back for default <empty> string
-            let Ok(_) = Url::parse(&sso_provider.redirect_url) else {
-                continue;
-            };
-            let Ok(_) = Url::parse(&sso_provider.issuer_url) else {
-                continue;
-            };
-            if !sso_provider.is_enabled {
-                continue;
-            }
-            self.load_sso_provider_in_state(
-                sso_provider.provider,
-                client_secret,
-                sso_provider.client_id,
-                sso_provider.redirect_url,
-                sso_provider.tenant_id,
-                true,
-                sso_provider.allowed_domains,
-                sso_provider.use_grengin_proxy,
-                sso_provider.jit_provisioning,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    pub async fn load_sso_provider_in_state<S: Into<String>>(
-        &self,
-        provider: S,
-        client_secret: S,
-        client_id: S,
-        redirect_url: S,
-        tenant_id: Option<S>,
-        is_enabled: bool,
-        allowed_domains: Vec<S>,
-        use_grengin_proxy: bool,
-        jit_provisioning: bool,
-    ) -> Result<(), ConfigError> {
-        match provider.into().as_str() {
-            "azure" => {
-                println!("azure sso provider added from sso_provider table");
-                *self.azure.write().await = Some(AzureSettings {
-                    client_id: client_id.into(),
-                    client_secret: client_secret.into(),
-                    tenant_id: tenant_id.map(|t| t.into()).unwrap_or("common".into()),
-                    redirect_url: redirect_url.into(),
-                    is_enabled,
-                    allowed_domains: allowed_domains.into_iter().map(|d| d.into()).collect(),
-                    use_grengin_proxy,
-                    jit_provisioning,
-                });
-            }
-            "google" => {
-                println!("google sso provider added from sso_provider table");
-                *self.google.write().await = Some(GoogleSettings {
-                    client_id: client_id.into(),
-                    client_secret: client_secret.into(),
-                    redirect_url: redirect_url.into(),
-                    is_enabled,
-                    allowed_domains: allowed_domains.into_iter().map(|d| d.into()).collect(),
-                    use_grengin_proxy,
-                    jit_provisioning,
-                });
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     pub fn from_env() -> Result<Self, ConfigError> {
         Ok(Self {
             auth: AuthSettings::from_env()?,
-            google: RwLock::new(GoogleSettings::from_env().ok()),
-            azure: RwLock::new(AzureSettings::from_env().ok()),
             server: ServerSettings::from_env()?,
             ai_engines_cache: RwLock::new(HashMap::new()),
             embedding: RwLock::new(EmbeddingSettings::from_env()),
@@ -465,125 +328,6 @@ fn parse_bool_setting(
         Some("true" | "1" | "yes" | "on") => Ok(true),
         Some("false" | "0" | "no" | "off") => Ok(false),
         Some(_) => Err(ConfigError::ParseError(name)),
-    }
-}
-
-impl GoogleSettings {
-    pub fn from_env() -> Result<Self, ConfigError> {
-        let google_client_id_local = read_non_empty_env(&["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT"]);
-        let google_client_secret_local = read_non_empty_env(&["GOOGLE_CLIENT_SECRET"]);
-        let has_local_google_credentials =
-            google_client_id_local.is_some() && google_client_secret_local.is_some();
-        let use_proxy = env_flag_any(&["SSO_PROXY_AUTO_ENABLE", "SSO_PROXY_ENABLED"])
-            || !has_local_google_credentials;
-
-        let (client_id, client_secret, redirect_url, allowed_domains, use_grengin_proxy) =
-            if use_proxy {
-                let app_redirect_url = std::env::var("REDIRECT_URL")
-                    .map_err(|_| ConfigError::Missing("REDIRECT_URL"))?;
-                let client_id = read_non_empty_env(&[
-                    "GRENGIN_PROXY_GOOGLE_CLIENT_ID",
-                    "GOOGLE_CLIENT_ID",
-                    "GOOGLE_CLIENT",
-                ])
-                .unwrap_or_else(|| "managed-by-grengin-proxy".to_string());
-                let client_secret = read_non_empty_env(&[
-                    "GRENGIN_PROXY_GOOGLE_CLIENT_SECRET",
-                    "GOOGLE_CLIENT_SECRET",
-                ])
-                .unwrap_or_else(|| "managed-by-grengin-proxy".to_string());
-                (
-                    client_id,
-                    client_secret,
-                    format!("{}/auth/google/callback", app_redirect_url),
-                    csv_env("GRENGIN_PROXY_ALLOWED_DOMAINS"),
-                    true,
-                )
-            } else {
-                let client_id =
-                    google_client_id_local.ok_or(ConfigError::Missing("GOOGLE_CLIENT_ID"))?;
-                let client_secret = google_client_secret_local
-                    .ok_or(ConfigError::Missing("GOOGLE_CLIENT_SECRET"))?;
-                let app_redirect_url = std::env::var("REDIRECT_URL")
-                    .map_err(|_| ConfigError::Missing("REDIRECT_URL"))?;
-                (
-                    client_id,
-                    client_secret,
-                    format!("{}/auth/google/callback", app_redirect_url),
-                    Vec::new(),
-                    false,
-                )
-            };
-
-        Ok(Self {
-            client_id,
-            client_secret,
-            redirect_url,
-            is_enabled: true,
-            allowed_domains,
-            use_grengin_proxy,
-            jit_provisioning: true,
-        })
-    }
-}
-
-impl AzureSettings {
-    pub fn from_env() -> Result<Self, ConfigError> {
-        let azure_client_id_local = read_non_empty_env(&["AZURE_CLIENT_ID"]);
-        let azure_client_secret_local = read_non_empty_env(&["AZURE_CLIENT_SECRET"]);
-        let has_local_azure_credentials =
-            azure_client_id_local.is_some() && azure_client_secret_local.is_some();
-        let use_proxy = env_flag_any(&["SSO_PROXY_AUTO_ENABLE", "SSO_PROXY_ENABLED"])
-            || !has_local_azure_credentials;
-
-        let (client_id, client_secret, tenant_id, redirect_url, allowed_domains, use_grengin_proxy) =
-            if use_proxy {
-                let app_redirect_url = std::env::var("REDIRECT_URL")
-                    .map_err(|_| ConfigError::Missing("REDIRECT_URL"))?;
-                let client_id = read_non_empty_env(&["GRENGIN_PROXY_AZURE_CLIENT_ID"])
-                    .unwrap_or_else(|| "managed-by-grengin-proxy".to_string());
-                let client_secret = read_non_empty_env(&["GRENGIN_PROXY_AZURE_CLIENT_SECRET"])
-                    .unwrap_or_else(|| "managed-by-grengin-proxy".to_string());
-                let tenant_id =
-                    read_non_empty_env(&["GRENGIN_PROXY_AZURE_TENANT_ID", "AZURE_TENANT_ID"])
-                        .unwrap_or_else(|| "common".to_string());
-                (
-                    client_id,
-                    client_secret,
-                    tenant_id,
-                    format!("{}/auth/azure/callback", app_redirect_url),
-                    csv_env("GRENGIN_PROXY_ALLOWED_DOMAINS"),
-                    true,
-                )
-            } else {
-                let client_id =
-                    azure_client_id_local.ok_or(ConfigError::Missing("AZURE_CLIENT_ID"))?;
-                let client_secret =
-                    azure_client_secret_local.ok_or(ConfigError::Missing("AZURE_CLIENT_SECRET"))?;
-                let tenant_id = std::env::var("AZURE_TENANT_ID")
-                    .map_err(|_| ConfigError::Missing("AZURE_TENANT_ID"))?;
-                let app_redirect_url = std::env::var("REDIRECT_URL")
-                    .map_err(|_| ConfigError::Missing("REDIRECT_URL"))?;
-                (
-                    client_id,
-                    client_secret,
-                    tenant_id,
-                    format!("{}/auth/azure/callback", app_redirect_url),
-                    Vec::new(),
-                    false,
-                )
-            };
-
-        Ok(Self {
-            client_id,
-            client_secret,
-            redirect_url,
-            tenant_id,
-            is_enabled: true,
-            allowed_domains,
-            use_grengin_proxy,
-            jit_provisioning: true,
-        })
     }
 }
 
@@ -761,62 +505,13 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::{
-        AttachmentSettings, AzureSettings, EmbeddingSettings, GoogleSettings,
-        MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENTS_PER_REQUEST, RagSettings,
-        file_storage_root_from_env, parse_bool_setting, validate_file_storage_root,
+        AttachmentSettings, EmbeddingSettings, MAX_ATTACHMENT_FILE_BYTES,
+        MAX_ATTACHMENTS_PER_REQUEST, RagSettings, file_storage_root_from_env, parse_bool_setting,
+        validate_file_storage_root,
     };
     use std::sync::{LazyLock, Mutex};
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-    struct EnvRestore(Vec<(&'static str, Option<String>)>);
-
-    impl EnvRestore {
-        fn cleared(names: &[&'static str]) -> Self {
-            let saved = names
-                .iter()
-                .map(|name| (*name, std::env::var(name).ok()))
-                .collect();
-            // SAFETY: tests serialize env mutations with ENV_LOCK.
-            unsafe {
-                for name in names {
-                    std::env::remove_var(name);
-                }
-            }
-            Self(saved)
-        }
-    }
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            // SAFETY: tests serialize env mutations with ENV_LOCK.
-            unsafe {
-                for (name, value) in &self.0 {
-                    match value {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-        }
-    }
-
-    const SSO_ENV_NAMES: &[&str] = &[
-        "GOOGLE_CLIENT_ID",
-        "GOOGLE_CLIENT",
-        "GOOGLE_CLIENT_SECRET",
-        "AZURE_CLIENT_ID",
-        "AZURE_CLIENT_SECRET",
-        "AZURE_TENANT_ID",
-        "REDIRECT_URL",
-        "SSO_PROXY_AUTO_ENABLE",
-        "SSO_PROXY_ENABLED",
-        "GRENGIN_PROXY_GOOGLE_CLIENT_ID",
-        "GRENGIN_PROXY_GOOGLE_CLIENT_SECRET",
-        "GRENGIN_PROXY_AZURE_CLIENT_ID",
-        "GRENGIN_PROXY_AZURE_CLIENT_SECRET",
-        "GRENGIN_PROXY_AZURE_TENANT_ID",
-    ];
 
     #[test]
     fn file_storage_root_requires_a_scoped_absolute_path() {
@@ -913,48 +608,6 @@ mod tests {
             std::env::remove_var("RAG_SUMMARY_MODEL_OPENAI");
             std::env::remove_var("RAG_SUMMARY_MODEL_ANTHROPIC");
         }
-    }
-
-    #[test]
-    fn direct_google_environment_credentials_are_enabled_without_the_proxy() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let _restore = EnvRestore::cleared(SSO_ENV_NAMES);
-        // SAFETY: tests serialize env mutations with ENV_LOCK.
-        unsafe {
-            std::env::set_var("GOOGLE_CLIENT_ID", "google-client");
-            std::env::set_var("GOOGLE_CLIENT_SECRET", "google-secret");
-            std::env::set_var("REDIRECT_URL", "http://localhost:5173");
-        }
-
-        let settings = GoogleSettings::from_env().expect("Google environment settings");
-        assert!(settings.is_enabled);
-        assert!(!settings.use_grengin_proxy);
-        assert_eq!(
-            settings.redirect_url,
-            "http://localhost:5173/auth/google/callback"
-        );
-    }
-
-    #[test]
-    fn direct_azure_environment_credentials_are_enabled_without_the_proxy() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let _restore = EnvRestore::cleared(SSO_ENV_NAMES);
-        // SAFETY: tests serialize env mutations with ENV_LOCK.
-        unsafe {
-            std::env::set_var("AZURE_CLIENT_ID", "azure-client");
-            std::env::set_var("AZURE_CLIENT_SECRET", "azure-secret");
-            std::env::set_var("AZURE_TENANT_ID", "common");
-            std::env::set_var("REDIRECT_URL", "http://localhost:5173");
-        }
-
-        let settings = AzureSettings::from_env().expect("Azure environment settings");
-        assert!(settings.is_enabled);
-        assert!(!settings.use_grengin_proxy);
-        assert_eq!(settings.tenant_id, "common");
-        assert_eq!(
-            settings.redirect_url,
-            "http://localhost:5173/auth/azure/callback"
-        );
     }
 
     #[test]

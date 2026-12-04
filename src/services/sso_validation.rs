@@ -682,6 +682,7 @@ mod tests {
             configuration: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            bootstrapped_at: None,
         };
         let same = OidcProviderConfiguration::default();
         assert!(!secret_destination_changed(
