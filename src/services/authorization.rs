@@ -165,6 +165,45 @@ impl<'a, C: ConnectionTrait> AuthorizationService<'a, C> {
         ))
     }
 
+    pub async fn org_wide_permission_holders(
+        &self,
+        permission: &str,
+    ) -> Result<Vec<Uuid>, AuthError> {
+        let Some((domain, action)) = split_permission_key(permission) else {
+            return Ok(Vec::new());
+        };
+        let Some(permission_model) = permissions::Entity::find()
+            .filter(permissions::Column::Domain.eq(domain))
+            .filter(permissions::Column::Action.eq(action))
+            .one(self.db)
+            .await
+            .map_err(|e| {
+                eprintln!("permission lookup error: {e}");
+                AuthError::DbTimeout
+            })?
+        else {
+            return Ok(Vec::new());
+        };
+        user_role_assignments::Entity::find()
+            .select_only()
+            .column(user_role_assignments::Column::UserId)
+            .distinct()
+            .join(
+                JoinType::InnerJoin,
+                user_role_assignments::Relation::Roles.def(),
+            )
+            .join(JoinType::InnerJoin, roles::Relation::RolePermissions.def())
+            .filter(role_permissions::Column::PermissionId.eq(permission_model.id))
+            .filter(user_role_assignments::Column::ScopeDepartmentId.is_null())
+            .into_tuple::<Uuid>()
+            .all(self.db)
+            .await
+            .map_err(|e| {
+                eprintln!("permission holders error: {e}");
+                AuthError::DbTimeout
+            })
+    }
+
     pub async fn user_has_role_name(
         &self,
         user_id: Uuid,

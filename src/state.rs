@@ -12,7 +12,7 @@ use crate::{
             validate_issuer_url_for_provider, validate_redirect_url_for_provider,
         },
     },
-    config::setting::{AzureSettings, ConfigError, GoogleSettings, OidcClient, Settings},
+    config::setting::{ConfigError, OidcClient, Settings},
     dto::oauth::AuthProvider,
     models::{mcp_servers, messages::StopReason, sso_providers},
     services::discovery_catalog::DiscoveryCatalog,
@@ -23,6 +23,7 @@ use crate::{
     services::owner_bootstrap::ensure_bootstrap_super_admin,
     services::reply_feed::ReplyFeed,
     services::sso_egress::SsoHttpClient,
+    services::sso_seed::bootstrap_sso_providers_from_env,
 };
 use anyhow::Error;
 use chrono::{DateTime, Utc};
@@ -209,8 +210,6 @@ pub struct AppState {
     pub provider_registry: ProviderRegistry,
     pub live_models_cache: LiveModelsCache,
     pub discovery_catalog: DiscoveryCatalog,
-    deployment_google: Option<GoogleSettings>,
-    deployment_azure: Option<AzureSettings>,
 }
 
 #[derive(Clone)]
@@ -302,18 +301,6 @@ impl StreamCancel {
 
 impl AppState {
     pub async fn from_settings(mut settings: Settings) -> Result<SharedState, ConfigError> {
-        let deployment_google = settings
-            .google
-            .read()
-            .await
-            .clone()
-            .filter(|settings| settings.is_enabled && !settings.use_grengin_proxy);
-        let deployment_azure = settings
-            .azure
-            .read()
-            .await
-            .clone()
-            .filter(|settings| settings.is_enabled && !settings.use_grengin_proxy);
         let req_client =
             short_call_client().map_err(|e| ConfigError::ReqwestClientBuildError(e.to_string()))?;
         let sso_client = SsoHttpClient::new()
@@ -327,16 +314,15 @@ impl AppState {
         )
         .await
         .map_err(ConfigError::Custom)?;
+        bootstrap_sso_providers_from_env(&database, &settings.auth.app_key)
+            .await
+            .map_err(ConfigError::Custom)?;
         let discovery_catalog = DiscoveryCatalog::from_env(req_client.clone())
             .map_err(|error| ConfigError::Custom(error.to_string()))?;
         let _ = settings
             .load_ai_engines_from_db(&database)
             .await
             .map_err(|e| eprintln!("Loading ai engines from db error: {e}"));
-        let _ = settings
-            .load_sso_providers_from_db(&database)
-            .await
-            .map_err(|e| eprintln!("Loading sso providers from db error: {e}"));
         let _ = settings
             .load_embedding_config_from_db(&database)
             .await
@@ -359,8 +345,6 @@ impl AppState {
             provider_registry: ProviderRegistry::new(),
             live_models_cache: LiveModelsCache::new(),
             discovery_catalog,
-            deployment_google,
-            deployment_azure,
         };
         state.reload_oidc_providers().await?;
         let _ = state.load_mcp_servers_from_db().await;
@@ -392,9 +376,17 @@ impl AppState {
             stream_cancellations: StreamCancellations::default(),
             provider_registry: ProviderRegistry::new(),
             live_models_cache: LiveModelsCache::new(),
-            deployment_google: None,
-            deployment_azure: None,
         })
+    }
+
+    pub async fn loaded_enabled_oidc_providers(&self) -> HashSet<String> {
+        self.oidc_providers
+            .read()
+            .await
+            .iter()
+            .filter(|(_, runtime)| runtime.is_enabled)
+            .map(|(provider, _)| provider.clone())
+            .collect()
     }
 
     pub async fn check_sso_provider_is_enabled(&self, provider: &AuthProvider) -> Option<bool> {
@@ -503,9 +495,10 @@ impl AppState {
             .filter(sso_providers::Column::Provider.eq(&provider))
             .one(&self.database)
             .await?;
-        let runtime = self
-            .build_effective_oidc_provider_runtime(&provider, model.as_ref())
-            .await;
+        let runtime = match model.as_ref() {
+            Some(model) => self.build_oidc_provider_runtime(model).await.map(Some),
+            None => Ok(None),
+        };
         let mut runtimes = self.oidc_providers.write().await;
         match runtime {
             Ok(Some(runtime)) => {
@@ -536,18 +529,12 @@ impl AppState {
             .await
             .map_err(|error| ConfigError::DbError(error.to_string()))?;
         let mut runtimes = HashMap::new();
-        let mut database_providers = HashSet::new();
         for model in models {
             let provider = model.provider.trim().to_ascii_lowercase();
-            database_providers.insert(provider.clone());
-            match self
-                .build_effective_oidc_provider_runtime(&provider, Some(&model))
-                .await
-            {
-                Ok(Some(runtime)) => {
+            match self.build_oidc_provider_runtime(&model).await {
+                Ok(runtime) => {
                     runtimes.insert(provider, runtime);
                 }
-                Ok(None) => {}
                 Err(error) => {
                     eprintln!(
                         "Skipping invalid OIDC provider '{}': {error:?}",
@@ -556,127 +543,8 @@ impl AppState {
                 }
             }
         }
-        for provider in ["google", "azure"] {
-            if database_providers.contains(provider) {
-                continue;
-            }
-            match self
-                .build_effective_oidc_provider_runtime(provider, None)
-                .await
-            {
-                Ok(Some(runtime)) => {
-                    runtimes.insert(provider.to_string(), runtime);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    eprintln!("Skipping invalid deployment OIDC provider '{provider}': {error:?}");
-                }
-            }
-        }
         *self.oidc_providers.write().await = runtimes;
         Ok(())
-    }
-
-    async fn build_effective_oidc_provider_runtime(
-        &self,
-        provider: &str,
-        model: Option<&sso_providers::Model>,
-    ) -> Result<Option<OidcProviderRuntime>, Error> {
-        if let Some(model) = model.filter(|model| model.is_enabled) {
-            return self.build_oidc_provider_runtime(model).await.map(Some);
-        }
-
-        if provider == "google"
-            && let Some(settings) = self.deployment_google.clone()
-        {
-            return self
-                .build_google_environment_runtime(settings, model)
-                .await
-                .map(Some);
-        }
-        if provider == "azure"
-            && let Some(settings) = self.deployment_azure.clone()
-        {
-            return self
-                .build_azure_environment_runtime(settings, model)
-                .await
-                .map(Some);
-        }
-        match model {
-            Some(model) => self.build_oidc_provider_runtime(model).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    async fn build_google_environment_runtime(
-        &self,
-        settings: GoogleSettings,
-        policy: Option<&sso_providers::Model>,
-    ) -> Result<OidcProviderRuntime, Error> {
-        let configuration = OidcProviderConfiguration::from_value_for_provider(
-            policy.and_then(|model| model.configuration.as_ref()),
-            "google",
-        )?;
-        let client = build_google_client(
-            &self.sso_client,
-            settings.client_id,
-            settings.client_secret,
-            settings.redirect_url.clone(),
-        )
-        .await?;
-        Ok(OidcProviderRuntime {
-            client: Some(AuthProtocolClient::Oidc(client)),
-            azure_multitenant_validation: None,
-            redirect_url: settings.redirect_url,
-            allowed_domains: policy
-                .map(|model| model.allowed_domains.clone())
-                .unwrap_or(settings.allowed_domains),
-            is_enabled: true,
-            use_grengin_proxy: false,
-            jit_provisioning: policy
-                .map(|model| model.jit_provisioning)
-                .unwrap_or(settings.jit_provisioning),
-            configuration,
-            azure_public_client: None,
-        })
-    }
-
-    async fn build_azure_environment_runtime(
-        &self,
-        settings: AzureSettings,
-        policy: Option<&sso_providers::Model>,
-    ) -> Result<OidcProviderRuntime, Error> {
-        let configuration = OidcProviderConfiguration::from_value_for_provider(
-            policy.and_then(|model| model.configuration.as_ref()),
-            "azure",
-        )?;
-        let public_client = AzurePublicClientConfig {
-            client_id: settings.client_id.clone(),
-            tenant_id: settings.tenant_id.clone(),
-        };
-        let azure = build_azure_client(
-            &self.sso_client,
-            settings.client_id,
-            settings.client_secret,
-            settings.redirect_url.clone(),
-            settings.tenant_id,
-        )
-        .await?;
-        Ok(OidcProviderRuntime {
-            client: Some(AuthProtocolClient::Oidc(azure.client)),
-            azure_multitenant_validation: azure.multitenant_validation,
-            redirect_url: settings.redirect_url,
-            allowed_domains: policy
-                .map(|model| model.allowed_domains.clone())
-                .unwrap_or(settings.allowed_domains),
-            is_enabled: true,
-            use_grengin_proxy: false,
-            jit_provisioning: policy
-                .map(|model| model.jit_provisioning)
-                .unwrap_or(settings.jit_provisioning),
-            configuration,
-            azure_public_client: Some(public_client),
-        })
     }
 
     async fn build_oidc_provider_runtime(

@@ -5,20 +5,29 @@ use crate::{
     auth::{
         encryption::{decrypt_key, encrypt_key},
         error::AuthError,
-        provider_config::OidcProviderConfiguration,
+        permissions::PERMISSION_SSO_PROVIDERS_MANAGE,
+        provider_config::{EmailLinkingMode, OidcProviderConfiguration},
         sso_provider::sso_providers_list,
     },
     dto::{admin_sso_providers::SsoProviderTemplate, oauth::AuthProviderSummary},
-    models::sso_providers,
+    models::{
+        sso_providers,
+        users::{self, UserStatus},
+    },
+    services::{authorization::AuthorizationService, sso_validation::normalize_allowed_domains},
     state::SharedState,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, QueryOrder};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    IntoActiveModel, QueryFilter, QueryOrder, TransactionTrait,
+};
 use std::collections::HashSet;
 use uuid::Uuid;
 
 pub const EMPTY_VALUE: &str = "<empty>";
+const GRENGIN_PROXY_CLIENT: &str = "managed-by-grengin-proxy";
 
 pub fn auth_provider_summary(model: sso_providers::Model) -> AuthProviderSummary {
     let configuration = OidcProviderConfiguration::from_value_for_provider(
@@ -46,10 +55,8 @@ pub async fn list_effective_auth_providers(
             eprintln!("configured auth provider lookup failed: {error:?}");
             AuthError::ServiceTemporarilyUnavailable
         })?;
-    let mut configured = HashSet::with_capacity(models.len());
-    let mut providers = Vec::with_capacity(models.len() + 2);
+    let mut providers = Vec::with_capacity(models.len());
     for model in models {
-        configured.insert(model.provider.trim().to_ascii_lowercase());
         let mut summary = auth_provider_summary(model);
         summary.is_enabled = app_state
             .oidc_provider(&summary.provider)
@@ -58,52 +65,76 @@ pub async fn list_effective_auth_providers(
         providers.push(summary);
     }
 
-    for template in sso_providers_list() {
-        let provider = template.provider.trim().to_ascii_lowercase();
-        if configured.contains(&provider) || !matches!(provider.as_str(), "google" | "azure") {
-            continue;
-        }
-        let Some(runtime) = app_state.oidc_provider(&provider).await else {
-            continue;
-        };
-        providers.push(AuthProviderSummary {
-            login_path: format!("/auth/{provider}"),
-            provider,
-            name: template.name,
-            is_enabled: runtime.is_enabled,
-            auto_redirect: runtime.configuration.auto_redirect,
-        });
-    }
     providers.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(providers)
 }
 
-pub fn ensure_provider_disable_keeps_login(
+// Refuses to disable or delete a provider unless an active org-wide SSO admin already has an
+// identity on another provider that is enabled and loaded. A provider that failed to load can't
+// sign anyone in, and JIT or email linking don't guarantee an admin gets back in.
+pub async fn ensure_provider_disable_keeps_admin_login<C: ConnectionTrait>(
+    db: &C,
     providers: &[sso_providers::Model],
     provider_id: Uuid,
+    loaded_providers: &HashSet<String>,
 ) -> Result<(), AuthError> {
     let target_is_enabled = providers
         .iter()
         .find(|provider| provider.id == provider_id)
         .is_some_and(|provider| provider.is_enabled);
-    let another_provider_is_enabled = providers
+    if !target_is_enabled {
+        return Ok(());
+    }
+    let alternates = alternate_sign_in_providers(providers, provider_id, loaded_providers);
+    if alternates.is_empty() {
+        return Err(AuthError::SsoProviderLockoutPrevented);
+    }
+    let holders = AuthorizationService::new(db)
+        .org_wide_permission_holders(PERMISSION_SSO_PROVIDERS_MANAGE)
+        .await?;
+    let admins = users::Entity::find()
+        .filter(users::Column::Id.is_in(holders))
+        .filter(users::Column::Status.eq(UserStatus::Active))
+        .all(db)
+        .await
+        .map_err(|error| {
+            eprintln!("SSO admin lookup failed: {error}");
+            AuthError::DbTimeout
+        })?;
+    if admins
         .iter()
-        .any(|provider| provider.id != provider_id && provider.is_enabled);
-    if provider_disable_would_lock_out(target_is_enabled, another_provider_is_enabled) {
-        Err(AuthError::SsoProviderLockoutPrevented)
-    } else {
+        .any(|admin| signs_in_with_any(admin, &alternates))
+    {
         Ok(())
+    } else {
+        Err(AuthError::SsoProviderLockoutPrevented)
     }
 }
 
-fn provider_disable_would_lock_out(
-    target_is_enabled: bool,
-    another_provider_is_enabled: bool,
-) -> bool {
-    target_is_enabled && !another_provider_is_enabled
+fn alternate_sign_in_providers(
+    providers: &[sso_providers::Model],
+    provider_id: Uuid,
+    loaded_providers: &HashSet<String>,
+) -> HashSet<String> {
+    providers
+        .iter()
+        .filter(|provider| provider.id != provider_id && provider.is_enabled)
+        .map(|provider| provider.provider.trim().to_ascii_lowercase())
+        .filter(|provider| loaded_providers.contains(provider))
+        .collect()
 }
 
-pub struct SsoProviderSeed {
+fn signs_in_with_any(user: &users::Model, providers: &HashSet<String>) -> bool {
+    let linked = user
+        .identity_map()
+        .keys()
+        .any(|provider| providers.contains(&provider.to_ascii_lowercase()));
+    linked
+        || (user.google_id.is_some() && providers.contains("google"))
+        || (user.azure_id.is_some() && providers.contains("azure"))
+}
+
+struct SsoProviderSeed {
     pub provider: String,
     pub name: String,
     pub tenant_id: Option<String>,
@@ -118,117 +149,127 @@ pub struct SsoProviderSeed {
     pub jit_provisioning: bool,
 }
 
-pub fn read_non_empty_env(names: &[&str]) -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootstrapAction {
+    Insert,
+    ApplySeed,
+    AdoptCredentials,
+    MarkBootstrapped,
+    Skip,
+}
+
+type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+const SSO_BOOTSTRAP_LOCK_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended('grengin-api:sso-bootstrap', 0))";
+
+fn non_empty_env(env: EnvLookup, names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| {
-        std::env::var(name)
-            .ok()
+        env(name)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     })
 }
 
-pub fn env_seed_for_template(template: SsoProviderTemplate) -> SsoProviderSeed {
-    let proxy_auto_enabled = std::env::var("SSO_PROXY_AUTO_ENABLE")
-        .or_else(|_| std::env::var("SSO_PROXY_ENABLED"))
-        .ok()
-        .map(|value| {
+fn env_flag(env: EnvLookup, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        env(name).is_some_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "y" | "on"
             )
         })
-        .unwrap_or(false);
-    let proxy_jit = std::env::var("GRENGIN_PROXY_JIT_PROVISIONING")
-        .map(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "false" | "0" | "no" | "off"
-            )
-        })
-        .unwrap_or(false);
-    let proxy_allowed_domains: Vec<String> = std::env::var("GRENGIN_PROXY_ALLOWED_DOMAINS")
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    })
+}
+
+fn seed_for_template(template: SsoProviderTemplate, env: EnvLookup) -> SsoProviderSeed {
+    let proxy_enabled = env_flag(env, &["SSO_PROXY_AUTO_ENABLE", "SSO_PROXY_ENABLED"]);
+    let proxy_jit = env("GRENGIN_PROXY_JIT_PROVISIONING").is_some_and(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        )
+    });
+    let proxy_allowed_domains = normalize_allowed_domains(
+        &env("GRENGIN_PROXY_ALLOWED_DOMAINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+    );
     let app_redirect_url =
-        std::env::var("REDIRECT_URL").unwrap_or("http://localhost:8080".to_string());
+        env("REDIRECT_URL").unwrap_or_else(|| "http://localhost:8080".to_string());
+    let redirect_url = format!("{app_redirect_url}/auth/{}/callback", template.provider);
+    let proxy_seed =
+        |template: SsoProviderTemplate, tenant_id: Option<String>, issuer_url| SsoProviderSeed {
+            provider: template.provider,
+            name: template.name,
+            tenant_id,
+            client_id: GRENGIN_PROXY_CLIENT.to_string(),
+            client_secret: GRENGIN_PROXY_CLIENT.to_string(),
+            issuer_url,
+            redirect_url: redirect_url.clone(),
+            allowed_domains: proxy_allowed_domains.clone(),
+            has_credentials: true,
+            is_enabled: true,
+            use_grengin_proxy: true,
+            jit_provisioning: proxy_jit,
+        };
+    let direct_seed = |template: SsoProviderTemplate,
+                       tenant_id: Option<String>,
+                       issuer_url,
+                       client_id: Option<String>,
+                       client_secret: Option<String>,
+                       is_complete: bool| {
+        let has_credentials = client_id.is_some() && client_secret.is_some();
+        SsoProviderSeed {
+            provider: template.provider,
+            name: template.name,
+            tenant_id,
+            client_id: client_id.unwrap_or_else(|| EMPTY_VALUE.to_string()),
+            client_secret: client_secret.unwrap_or_else(|| EMPTY_VALUE.to_string()),
+            issuer_url,
+            redirect_url: redirect_url.clone(),
+            allowed_domains: Vec::new(),
+            has_credentials,
+            is_enabled: has_credentials && is_complete,
+            use_grengin_proxy: false,
+            jit_provisioning: true,
+        }
+    };
     match template.provider.as_str() {
-        "google" => {
-            if proxy_auto_enabled {
-                return SsoProviderSeed {
-                    provider: template.provider,
-                    name: template.name,
-                    tenant_id: None,
-                    client_id: "managed-by-grengin-proxy".to_string(),
-                    client_secret: "managed-by-grengin-proxy".to_string(),
-                    issuer_url: "https://accounts.google.com".to_string(),
-                    redirect_url: format!("{}/auth/google/callback", app_redirect_url),
-                    allowed_domains: proxy_allowed_domains.clone(),
-                    has_credentials: true,
-                    is_enabled: true,
-                    use_grengin_proxy: true,
-                    jit_provisioning: proxy_jit,
-                };
-            }
-            let client_id = read_non_empty_env(&["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT"]);
-            let client_secret = read_non_empty_env(&["GOOGLE_CLIENT_SECRET"]);
-            let has_credentials = client_id.is_some() && client_secret.is_some();
-            SsoProviderSeed {
-                provider: template.provider,
-                name: template.name,
-                tenant_id: None,
-                client_id: client_id.unwrap_or_else(|| EMPTY_VALUE.to_string()),
-                client_secret: client_secret.unwrap_or_else(|| EMPTY_VALUE.to_string()),
-                issuer_url: "https://accounts.google.com".to_string(),
-                redirect_url: format!("{}/auth/google/callback", app_redirect_url),
-                allowed_domains: Vec::new(),
-                has_credentials,
-                is_enabled: false,
-                use_grengin_proxy: false,
-                jit_provisioning: true,
-            }
+        "google" if proxy_enabled => {
+            proxy_seed(template, None, "https://accounts.google.com".to_string())
+        }
+        "google" => direct_seed(
+            template,
+            None,
+            "https://accounts.google.com".to_string(),
+            non_empty_env(env, &["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT"]),
+            non_empty_env(env, &["GOOGLE_CLIENT_SECRET"]),
+            true,
+        ),
+        "azure" if proxy_enabled => {
+            let tenant_id =
+                non_empty_env(env, &["GRENGIN_PROXY_AZURE_TENANT_ID", "AZURE_TENANT_ID"])
+                    .unwrap_or_else(|| "common".to_string());
+            let issuer_url = format!("https://login.microsoftonline.com/{tenant_id}/v2.0");
+            proxy_seed(template, Some(tenant_id), issuer_url)
         }
         "azure" => {
-            if proxy_auto_enabled {
-                let tenant_id = read_non_empty_env(&["GRENGIN_PROXY_AZURE_TENANT_ID"])
-                    .or_else(|| read_non_empty_env(&["AZURE_TENANT_ID"]))
-                    .unwrap_or_else(|| "common".to_string());
-                return SsoProviderSeed {
-                    provider: template.provider,
-                    name: template.name,
-                    tenant_id: Some(tenant_id.clone()),
-                    client_id: "managed-by-grengin-proxy".to_string(),
-                    client_secret: "managed-by-grengin-proxy".to_string(),
-                    issuer_url: format!("https://login.microsoftonline.com/{tenant_id}/v2.0"),
-                    redirect_url: format!("{}/auth/azure/callback", app_redirect_url),
-                    allowed_domains: proxy_allowed_domains.clone(),
-                    has_credentials: true,
-                    is_enabled: true,
-                    use_grengin_proxy: true,
-                    jit_provisioning: proxy_jit,
-                };
-            }
-            let client_id = read_non_empty_env(&["AZURE_CLIENT_ID"]);
-            let client_secret = read_non_empty_env(&["AZURE_CLIENT_SECRET"]);
-            let tenant_id =
-                read_non_empty_env(&["AZURE_TENANT_ID"]).unwrap_or_else(|| "common".to_string());
-            let has_credentials = client_id.is_some() && client_secret.is_some();
-            SsoProviderSeed {
-                provider: template.provider,
-                name: template.name,
-                tenant_id: Some(tenant_id.clone()),
-                client_id: client_id.unwrap_or_else(|| EMPTY_VALUE.to_string()),
-                client_secret: client_secret.unwrap_or_else(|| EMPTY_VALUE.to_string()),
-                issuer_url: format!("https://login.microsoftonline.com/{tenant_id}/v2.0"),
-                redirect_url: format!("{}/auth/azure/callback", app_redirect_url),
-                allowed_domains: Vec::new(),
-                has_credentials,
-                is_enabled: false,
-                use_grengin_proxy: false,
-                jit_provisioning: true,
-            }
+            let configured_tenant = non_empty_env(env, &["AZURE_TENANT_ID"]);
+            let tenant_id = configured_tenant
+                .clone()
+                .unwrap_or_else(|| "common".to_string());
+            let issuer_url = format!("https://login.microsoftonline.com/{tenant_id}/v2.0");
+            direct_seed(
+                template,
+                Some(tenant_id),
+                issuer_url,
+                non_empty_env(env, &["AZURE_CLIENT_ID"]),
+                non_empty_env(env, &["AZURE_CLIENT_SECRET"]),
+                configured_tenant.is_some(),
+            )
         }
         _ => SsoProviderSeed {
             provider: template.provider,
@@ -247,13 +288,11 @@ pub fn env_seed_for_template(template: SsoProviderTemplate) -> SsoProviderSeed {
     }
 }
 
-pub fn encrypted_secret_is_configured(app_state: &SharedState, encrypted_secret: &str) -> bool {
-    decrypt_key(&app_state.settings.auth.app_key, encrypted_secret)
-        .map(|secret| !secret.trim().is_empty())
-        .unwrap_or(false)
+fn secret_is_configured(app_key: &[u8; 32], encrypted_secret: &str) -> bool {
+    decrypt_key(app_key, encrypted_secret).is_ok_and(|secret| !secret.trim().is_empty())
 }
 
-pub fn model_needs_env_backfill(app_state: &SharedState, model: &sso_providers::Model) -> bool {
+fn placeholder_awaits_env_seed(model: &sso_providers::Model, secret_configured: bool) -> bool {
     let client_id_missing = model.client_id.trim().is_empty() || model.client_id == EMPTY_VALUE;
     let untouched_placeholder = model
         .updated_at
@@ -261,146 +300,160 @@ pub fn model_needs_env_backfill(app_state: &SharedState, model: &sso_providers::
         .num_seconds()
         .abs()
         <= 1;
-    client_id_missing
-        && !model.is_enabled
-        && untouched_placeholder
-        && !encrypted_secret_is_configured(app_state, &model.client_secret)
+    client_id_missing && !model.is_enabled && untouched_placeholder && !secret_configured
 }
 
-pub fn encrypted_seed_secret(
-    app_state: &SharedState,
-    seed: &SsoProviderSeed,
-) -> Result<String, AuthError> {
-    if !seed.has_credentials {
-        return Ok(EMPTY_VALUE.to_string());
+impl SsoProviderSeed {
+    fn action_for(
+        &self,
+        row: Option<&sso_providers::Model>,
+        secret_configured: bool,
+    ) -> BootstrapAction {
+        let Some(row) = row else {
+            return BootstrapAction::Insert;
+        };
+        if row.bootstrapped_at.is_some() {
+            return BootstrapAction::Skip;
+        }
+        // Before env became bootstrap-only, a disabled row signed users in with the deployment's
+        // env credentials; moving those credentials into the row keeps that login working.
+        if !row.is_enabled && self.is_enabled && !self.use_grengin_proxy {
+            return BootstrapAction::AdoptCredentials;
+        }
+        if self.has_credentials && placeholder_awaits_env_seed(row, secret_configured) {
+            return BootstrapAction::ApplySeed;
+        }
+        BootstrapAction::MarkBootstrapped
     }
-    encrypt_key(
-        &app_state.settings.auth.app_key,
-        seed.client_secret.as_bytes(),
-    )
-    .map_err(|e| {
-        eprintln!("Sso key encryption error {:?}", e);
-        AuthError::DbTimeout
-    })
-}
 
-pub async fn load_seed_in_state(app_state: &SharedState, seed: &SsoProviderSeed) {
-    if !seed.is_enabled {
-        return;
+    fn encrypted_secret(&self, app_key: &[u8; 32]) -> Result<String, String> {
+        if !self.has_credentials {
+            return Ok(EMPTY_VALUE.to_string());
+        }
+        encrypt_key(app_key, self.client_secret.as_bytes())
+            .map_err(|error| format!("encrypt {} SSO client secret: {error:?}", self.provider))
     }
-    let _ = app_state
-        .settings
-        .load_sso_provider_in_state(
-            seed.provider.clone(),
-            seed.client_secret.clone(),
-            seed.client_id.clone(),
-            seed.redirect_url.clone(),
-            seed.tenant_id.clone(),
-            seed.is_enabled,
-            seed.allowed_domains.clone(),
-            seed.use_grengin_proxy,
-            seed.jit_provisioning,
-        )
-        .await;
-    let _ = app_state.refresh_oidc_client(&seed.provider).await;
-}
 
-pub async fn ensure_sso_providers_from_env(
-    app_state: &SharedState,
-    mut models: Vec<sso_providers::Model>,
-) -> Result<Vec<sso_providers::Model>, AuthError> {
-    let mut changed = false;
-    let mut to_insert: Vec<(sso_providers::ActiveModel, SsoProviderSeed)> = Vec::new();
+    // The proxy doesn't vouch for every email it relays (Azure sends no email_verified), so a proxy
+    // row never links accounts by email. This matches the rows Hatchery writes.
+    fn configuration(&self) -> Option<serde_json::Value> {
+        self.use_grengin_proxy
+            .then(|| serde_json::json!({ "emailLinking": EmailLinkingMode::Disabled }))
+    }
 
-    for template in sso_providers_list() {
-        let seed = env_seed_for_template(template);
-        if let Some(index) = models
-            .iter()
-            .position(|model| model.provider == seed.provider)
-        {
-            let needs_backfill =
-                seed.has_credentials && model_needs_env_backfill(app_state, &models[index]);
-            let policy_changed = seed.use_grengin_proxy
-                && (models[index].allowed_domains != seed.allowed_domains
-                    || models[index].jit_provisioning != seed.jit_provisioning);
-            if needs_backfill || policy_changed {
-                let mut active_model = models[index].clone().into_active_model();
-                if needs_backfill {
-                    active_model.name = Set(seed.name.clone());
-                    active_model.tenant_id = Set(seed.tenant_id.clone());
-                    active_model.client_id = Set(seed.client_id.clone());
-                    active_model.client_secret = Set(encrypted_seed_secret(app_state, &seed)?);
-                    active_model.issuer_url = Set(seed.issuer_url.clone());
-                    active_model.redirect_url = Set(seed.redirect_url.clone());
-                    active_model.is_enabled = Set(seed.is_enabled);
-                    active_model.use_grengin_proxy = Set(seed.use_grengin_proxy);
-                }
-                active_model.allowed_domains = Set(seed.allowed_domains.clone());
-                active_model.jit_provisioning = Set(seed.jit_provisioning);
-                active_model.updated_at = Set(Utc::now());
-                let updated_model =
-                    active_model
-                        .update(&app_state.database)
-                        .await
-                        .map_err(|e| {
-                            eprintln!("DB update sso provider from env error {:?}", e);
-                            AuthError::DbTimeout
-                        })?;
-                models[index] = updated_model;
-                load_seed_in_state(app_state, &seed).await;
-                changed = true;
+    fn new_row(
+        &self,
+        app_key: &[u8; 32],
+        now: DateTime<Utc>,
+    ) -> Result<sso_providers::ActiveModel, String> {
+        Ok(sso_providers::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            provider: Set(self.provider.clone()),
+            name: Set(self.name.clone()),
+            tenant_id: Set(self.tenant_id.clone()),
+            client_id: Set(self.client_id.clone()),
+            client_secret: Set(self.encrypted_secret(app_key)?),
+            issuer_url: Set(self.issuer_url.clone()),
+            redirect_url: Set(self.redirect_url.clone()),
+            allowed_domains: Set(self.allowed_domains.clone()),
+            is_enabled: Set(self.is_enabled),
+            is_default: Set(false),
+            use_grengin_proxy: Set(self.use_grengin_proxy),
+            jit_provisioning: Set(self.jit_provisioning),
+            configuration: Set(self.configuration()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            bootstrapped_at: Set(Some(now)),
+        })
+    }
+
+    fn bootstrap_row(
+        &self,
+        row: &sso_providers::Model,
+        action: BootstrapAction,
+        app_key: &[u8; 32],
+        now: DateTime<Utc>,
+    ) -> Result<sso_providers::ActiveModel, String> {
+        let mut active = row.clone().into_active_model();
+        if matches!(
+            action,
+            BootstrapAction::AdoptCredentials | BootstrapAction::ApplySeed
+        ) {
+            active.tenant_id = Set(self.tenant_id.clone());
+            active.client_id = Set(self.client_id.clone());
+            active.client_secret = Set(self.encrypted_secret(app_key)?);
+            active.issuer_url = Set(self.issuer_url.clone());
+            active.redirect_url = Set(self.redirect_url.clone());
+            active.use_grengin_proxy = Set(self.use_grengin_proxy);
+            active.is_enabled = Set(self.is_enabled);
+            active.updated_at = Set(now);
+        }
+        if action == BootstrapAction::ApplySeed {
+            active.name = Set(self.name.clone());
+            active.allowed_domains = Set(self.allowed_domains.clone());
+            active.jit_provisioning = Set(self.jit_provisioning);
+            if self.use_grengin_proxy {
+                active.configuration = Set(self.configuration());
             }
-            continue;
         }
-
-        to_insert.push((
-            sso_providers::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                provider: Set(seed.provider.clone()),
-                name: Set(seed.name.clone()),
-                tenant_id: Set(seed.tenant_id.clone()),
-                client_id: Set(seed.client_id.clone()),
-                client_secret: Set(encrypted_seed_secret(app_state, &seed)?),
-                issuer_url: Set(seed.issuer_url.clone()),
-                redirect_url: Set(seed.redirect_url.clone()),
-                allowed_domains: Set(seed.allowed_domains.clone()),
-                is_enabled: Set(seed.is_enabled),
-                is_default: Set(false),
-                use_grengin_proxy: Set(seed.use_grengin_proxy),
-                jit_provisioning: Set(seed.jit_provisioning),
-                configuration: Set(None),
-                created_at: Set(Utc::now()),
-                updated_at: Set(Utc::now()),
-            },
-            seed,
-        ));
+        active.bootstrapped_at = Set(Some(now));
+        Ok(active)
     }
+}
 
-    if !to_insert.is_empty() {
-        sso_providers::Entity::insert_many(to_insert.iter().map(|(model, _)| model.clone()))
-            .exec(&app_state.database)
-            .await
-            .map_err(|e| {
-                eprintln!("DB insert sso providers from env error {:?}", e);
-                AuthError::DbTimeout
-            })?;
-        for (_, seed) in &to_insert {
-            load_seed_in_state(app_state, seed).await;
+// Env SSO values are loaded into the database once; afterwards the rows are the only source of
+// SSO settings. To recover from a lockout, set the row's isEnabled back to true and restart, which
+// keeps its callback, domains, JIT and linking policy. Deleting a Google or Azure row is a full reset:
+// it is inserted again from env and admin edits are lost. An existing row with an empty
+// bootstrappedAt is treated as an upgrade, not a reset.
+pub async fn bootstrap_sso_providers_from_env(
+    database: &DatabaseConnection,
+    app_key: &[u8; 32],
+) -> Result<(), String> {
+    let transaction = database
+        .begin()
+        .await
+        .map_err(|error| format!("start SSO bootstrap transaction: {error}"))?;
+    // SeaORM has no typed API for PostgreSQL advisory locks.
+    transaction
+        .execute_unprepared(SSO_BOOTSTRAP_LOCK_SQL)
+        .await
+        .map_err(|error| format!("lock SSO bootstrap: {error}"))?;
+    let rows = sso_providers::Entity::find()
+        .all(&transaction)
+        .await
+        .map_err(|error| format!("load SSO providers for bootstrap: {error}"))?;
+    let env = |name: &str| std::env::var(name).ok();
+    let now = Utc::now();
+    for template in sso_providers_list() {
+        let seed = seed_for_template(template, &env);
+        let row = rows.iter().find(|row| row.provider == seed.provider);
+        let secret_configured =
+            row.is_some_and(|row| secret_is_configured(app_key, &row.client_secret));
+        let action = seed.action_for(row, secret_configured);
+        match (action, row) {
+            (BootstrapAction::Insert, _) => {
+                seed.new_row(app_key, now)?
+                    .insert(&transaction)
+                    .await
+                    .map_err(|error| format!("insert {} SSO provider: {error}", seed.provider))?;
+            }
+            (BootstrapAction::Skip, _) | (_, None) => continue,
+            (action, Some(row)) => {
+                seed.bootstrap_row(row, action, app_key, now)?
+                    .update(&transaction)
+                    .await
+                    .map_err(|error| {
+                        format!("bootstrap {} SSO provider: {error}", seed.provider)
+                    })?;
+            }
         }
-        changed = true;
+        println!("SSO bootstrap: {} {action:?}", seed.provider);
     }
-
-    if changed {
-        models = sso_providers::Entity::find()
-            .all(&app_state.database)
-            .await
-            .map_err(|e| {
-                eprintln!("Db get all error: {:?}", e);
-                AuthError::DbTimeout
-            })?;
-    }
-
-    Ok(models)
+    transaction
+        .commit()
+        .await
+        .map_err(|error| format!("commit SSO bootstrap: {error}"))
 }
 
 pub fn grengin_proxy_available_for_provider(provider: &str) -> bool {
@@ -409,36 +462,469 @@ pub fn grengin_proxy_available_for_provider(provider: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_provider_disable_keeps_login, provider_disable_would_lock_out};
-    use crate::{auth::error::AuthError, models::sso_providers};
+    use super::{
+        BootstrapAction, EMPTY_VALUE, GRENGIN_PROXY_CLIENT, alternate_sign_in_providers,
+        ensure_provider_disable_keeps_admin_login, seed_for_template, signs_in_with_any,
+    };
+    use crate::{
+        auth::{
+            encryption::decrypt_key,
+            error::AuthError,
+            provider_config::{EmailLinkingMode, OidcProviderConfiguration},
+            sso_provider::sso_providers_list,
+        },
+        models::{sso_providers, users},
+    };
     use chrono::Utc;
+    use sea_orm::ActiveValue::Set;
+    use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
 
+    const APP_KEY: [u8; 32] = [7; 32];
+
     #[test]
-    fn final_database_enabled_provider_cannot_be_disabled() {
-        assert!(provider_disable_would_lock_out(true, false));
-        assert!(!provider_disable_would_lock_out(true, true));
-        assert!(!provider_disable_would_lock_out(false, false));
+    fn only_other_enabled_and_loaded_providers_are_alternates() {
+        let google = provider_model("google", true);
+        let azure = provider_model("azure", true);
+        let okta = provider_model("okta", false);
+        let providers = [google.clone(), azure, okta];
+        assert_eq!(
+            alternate_sign_in_providers(
+                &providers,
+                google.id,
+                &loaded(&["google", "azure", "okta"])
+            ),
+            loaded(&["azure"])
+        );
+        assert!(
+            alternate_sign_in_providers(&providers, google.id, &loaded(&["google"])).is_empty(),
+            "a provider that failed to load is not an alternate"
+        );
     }
 
     #[test]
-    fn database_models_enforce_one_enabled_provider() {
-        let google = provider_model("google", true);
-        let azure = provider_model("azure", false);
+    fn an_admin_signs_in_only_with_a_linked_identity() {
+        let azure = loaded(&["azure"]);
+        let google_only = user_with(serde_json::json!({ "google": { "subject": "g-1" } }));
+        assert!(!signs_in_with_any(&google_only, &azure));
+
+        let both = user_with(serde_json::json!({
+            "google": { "subject": "g-1" },
+            "azure": { "subject": "a-1" }
+        }));
+        assert!(signs_in_with_any(&both, &azure));
+
+        let legacy = users::Model {
+            azure_id: Some("a-1".to_string()),
+            ..user_with(serde_json::Value::Null)
+        };
+        assert!(signs_in_with_any(&legacy, &azure));
+    }
+
+    #[test]
+    fn proxy_rows_from_env_never_link_by_email() {
+        let proxy = seed("google", &env_of(&[("SSO_PROXY_ENABLED", "true")]));
+        let row = proxy.new_row(&APP_KEY, Utc::now()).unwrap();
+        let Set(Some(configuration)) = row.configuration else {
+            panic!("proxy row has a configuration");
+        };
+        assert_eq!(
+            configuration,
+            serde_json::json!({ "emailLinking": "disabled" })
+        );
+        let parsed =
+            OidcProviderConfiguration::from_value_for_provider(Some(&configuration), "google")
+                .unwrap();
+        assert_eq!(parsed.email_linking, EmailLinkingMode::Disabled);
+
+        let placeholder = sso_providers::Model {
+            client_id: EMPTY_VALUE.to_string(),
+            ..provider_model("google", false)
+        };
+        let applied = proxy
+            .bootstrap_row(
+                &placeholder,
+                BootstrapAction::ApplySeed,
+                &APP_KEY,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(applied.configuration, Set(Some(configuration)));
+
+        let direct = seed("google", &direct_google_env());
+        assert_eq!(
+            direct.new_row(&APP_KEY, Utc::now()).unwrap().configuration,
+            Set(None)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn disabling_a_provider_needs_an_admin_who_can_sign_in_another_way() {
+        use crate::{auth::permissions::ROLE_SUPER_ADMIN, models::roles};
+        use sea_orm::{ColumnTrait, ConnectionTrait, Database, EntityTrait, QueryFilter};
+
+        let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
+        assert!(
+            url.contains("/grengin_security_test"),
+            "refusing a non-test database"
+        );
+        let db = Database::connect(&url).await.expect("test database");
+        let super_admin = roles::Entity::find()
+            .filter(roles::Column::Name.eq(ROLE_SUPER_ADMIN))
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("seeded Super Admin role");
+        let suffix = Uuid::new_v4().simple().to_string();
+        let first = format!("first{suffix}");
+        let second = format!("second{suffix}");
+        let [admin, member, admin_role] = std::array::from_fn(|_| Uuid::new_v4());
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt", identities)
+                 VALUES ('{admin}', 'active', 'admin-{admin}@example.invalid', true, false, now(), now(), now(),
+                         '{{"{first}": {{"subject": "admin"}}}}'),
+                        ('{member}', 'active', 'member-{member}@example.invalid', true, false, now(), now(), now(),
+                         '{{"{second}": {{"subject": "member"}}}}');
+               INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                 VALUES ('{admin_role}', '{admin}', '{role}', NULL, '{admin}', now(), now());"#,
+            role = super_admin.id
+        ))
+        .await
+        .expect("fixture rows");
+
+        let first_provider = provider_model(&first, true);
+        let second_provider = provider_model(&second, true);
+        let providers = [first_provider.clone(), second_provider.clone()];
+        let both_loaded = loaded(&[&first, &second]);
+
+        assert!(
+            matches!(
+                ensure_provider_disable_keeps_admin_login(
+                    &db,
+                    &providers,
+                    first_provider.id,
+                    &both_loaded
+                )
+                .await,
+                Err(AuthError::SsoProviderLockoutPrevented)
+            ),
+            "the only admin has no identity on the other provider; a member's doesn't count"
+        );
+        assert!(
+            ensure_provider_disable_keeps_admin_login(
+                &db,
+                &providers,
+                second_provider.id,
+                &both_loaded
+            )
+            .await
+            .is_ok()
+        );
+
+        db.execute_unprepared(&format!(
+            r#"UPDATE users SET identities = identities || '{{"{second}": {{"subject": "admin"}}}}' WHERE id = '{admin}'"#
+        ))
+        .await
+        .unwrap();
+        assert!(
+            ensure_provider_disable_keeps_admin_login(
+                &db,
+                &providers,
+                first_provider.id,
+                &both_loaded
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            matches!(
+                ensure_provider_disable_keeps_admin_login(
+                    &db,
+                    &providers,
+                    first_provider.id,
+                    &loaded(&[&first])
+                )
+                .await,
+                Err(AuthError::SsoProviderLockoutPrevented)
+            ),
+            "the other provider failed to load"
+        );
+
+        db.execute_unprepared(&format!(
+            r#"UPDATE users SET status = 'suspended' WHERE id = '{admin}'"#
+        ))
+        .await
+        .unwrap();
         assert!(matches!(
-            ensure_provider_disable_keeps_login(&[google.clone(), azure.clone()], google.id),
+            ensure_provider_disable_keeps_admin_login(
+                &db,
+                &providers,
+                first_provider.id,
+                &both_loaded
+            )
+            .await,
             Err(AuthError::SsoProviderLockoutPrevented)
         ));
 
-        let enabled_azure = sso_providers::Model {
-            is_enabled: true,
-            ..azure
-        };
-        assert!(
-            ensure_provider_disable_keeps_login(&[google.clone(), enabled_azure], google.id)
-                .is_ok()
+        db.execute_unprepared(&format!(
+            r#"DELETE FROM user_role_assignments WHERE id = '{admin_role}';
+               DELETE FROM users WHERE id IN ('{admin}', '{member}');"#
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn deleting_a_row_resets_it_to_env() {
+        let proxy = seed(
+            "google",
+            &env_of(&[
+                ("SSO_PROXY_ENABLED", "true"),
+                ("GRENGIN_PROXY_JIT_PROVISIONING", "false"),
+                ("GRENGIN_PROXY_ALLOWED_DOMAINS", "acme.com"),
+            ]),
         );
-        assert!(ensure_provider_disable_keeps_login(&[google], Uuid::new_v4()).is_ok());
+        let edited = sso_providers::Model {
+            client_id: GRENGIN_PROXY_CLIENT.to_string(),
+            allowed_domains: vec!["other.io".to_string()],
+            use_grengin_proxy: true,
+            updated_at: Utc::now() + chrono::Duration::minutes(5),
+            ..provider_model("google", true)
+        };
+        assert_eq!(
+            proxy.action_for(Some(&edited), true),
+            BootstrapAction::MarkBootstrapped,
+            "clearing bootstrappedAt alone is an upgrade, not a reset"
+        );
+
+        assert_eq!(proxy.action_for(None, false), BootstrapAction::Insert);
+        let row = proxy.new_row(&APP_KEY, Utc::now()).unwrap();
+        assert_eq!(row.allowed_domains, Set(vec!["acme.com".to_string()]));
+        assert_eq!(row.jit_provisioning, Set(false));
+        assert_eq!(row.is_enabled, Set(true));
+        assert!(matches!(row.bootstrapped_at, Set(Some(_))));
+    }
+
+    #[test]
+    fn direct_env_credentials_seed_enabled_rows() {
+        let env = env_of(&[
+            ("GOOGLE_CLIENT_ID", "google-client"),
+            ("GOOGLE_CLIENT_SECRET", "google-secret"),
+            ("AZURE_CLIENT_ID", "azure-client"),
+            ("AZURE_CLIENT_SECRET", "azure-secret"),
+            ("REDIRECT_URL", "https://chat.example.com"),
+        ]);
+        let google = seed("google", &env);
+        assert!(google.has_credentials && google.is_enabled && !google.use_grengin_proxy);
+        assert_eq!(
+            google.redirect_url,
+            "https://chat.example.com/auth/google/callback"
+        );
+
+        let azure = seed("azure", &env);
+        assert!(azure.has_credentials);
+        assert!(!azure.is_enabled, "Azure needs AZURE_TENANT_ID to sign in");
+
+        let mut with_tenant = env.clone();
+        with_tenant.insert("AZURE_TENANT_ID", "tenant-1");
+        let azure = seed("azure", &with_tenant);
+        assert!(azure.is_enabled);
+        assert_eq!(
+            azure.issuer_url,
+            "https://login.microsoftonline.com/tenant-1/v2.0"
+        );
+
+        let empty = seed("google", &HashMap::new());
+        assert!(!empty.has_credentials && !empty.is_enabled);
+        assert_eq!(empty.client_id, EMPTY_VALUE);
+    }
+
+    #[test]
+    fn proxy_env_seeds_normalized_policy() {
+        let env = env_of(&[
+            ("SSO_PROXY_ENABLED", "true"),
+            ("GRENGIN_PROXY_JIT_PROVISIONING", "false"),
+            ("GRENGIN_PROXY_ALLOWED_DOMAINS", " @Acme.com, beta.io ,,"),
+        ]);
+        let google = seed("google", &env);
+        assert!(google.use_grengin_proxy && google.is_enabled && !google.jit_provisioning);
+        assert_eq!(google.client_id, GRENGIN_PROXY_CLIENT);
+        assert_eq!(google.allowed_domains, vec!["acme.com", "beta.io"]);
+    }
+
+    #[test]
+    fn bootstrap_runs_once_per_row() {
+        let direct = seed("google", &direct_google_env());
+        assert_eq!(direct.action_for(None, false), BootstrapAction::Insert);
+
+        let bootstrapped = sso_providers::Model {
+            bootstrapped_at: Some(Utc::now()),
+            is_enabled: false,
+            ..provider_model("google", false)
+        };
+        assert_eq!(
+            direct.action_for(Some(&bootstrapped), false),
+            BootstrapAction::Skip
+        );
+    }
+
+    #[test]
+    fn upgrade_keeps_the_login_that_env_fallback_provided() {
+        let direct = seed("google", &direct_google_env());
+        let disabled_with_policy = sso_providers::Model {
+            allowed_domains: vec!["acme.com".to_string()],
+            jit_provisioning: false,
+            updated_at: Utc::now() + chrono::Duration::minutes(5),
+            ..provider_model("google", false)
+        };
+        assert_eq!(
+            direct.action_for(Some(&disabled_with_policy), true),
+            BootstrapAction::AdoptCredentials
+        );
+
+        let row = direct
+            .bootstrap_row(
+                &disabled_with_policy,
+                BootstrapAction::AdoptCredentials,
+                &APP_KEY,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(row.is_enabled, Set(true));
+        assert_eq!(row.client_id, Set("google-client".to_string()));
+        assert!(!row.allowed_domains.is_set(), "domains stay as saved");
+        assert!(!row.jit_provisioning.is_set(), "JIT stays as saved");
+        assert!(matches!(row.bootstrapped_at, Set(Some(_))));
+        let Set(secret) = row.client_secret else {
+            panic!("secret is set");
+        };
+        assert_eq!(decrypt_key(&APP_KEY, &secret).unwrap(), "google-secret");
+
+        let enabled = provider_model("google", true);
+        assert_eq!(
+            direct.action_for(Some(&enabled), true),
+            BootstrapAction::MarkBootstrapped
+        );
+    }
+
+    #[test]
+    fn saved_proxy_policy_is_never_overwritten() {
+        let proxy = seed(
+            "google",
+            &env_of(&[
+                ("SSO_PROXY_ENABLED", "true"),
+                ("GRENGIN_PROXY_JIT_PROVISIONING", "false"),
+            ]),
+        );
+        let configured = sso_providers::Model {
+            client_id: GRENGIN_PROXY_CLIENT.to_string(),
+            allowed_domains: vec!["acme.com".to_string()],
+            use_grengin_proxy: true,
+            jit_provisioning: true,
+            updated_at: Utc::now() + chrono::Duration::minutes(5),
+            ..provider_model("google", true)
+        };
+        assert_eq!(
+            proxy.action_for(Some(&configured), true),
+            BootstrapAction::MarkBootstrapped
+        );
+
+        let disabled_by_admin = sso_providers::Model {
+            is_enabled: false,
+            ..configured
+        };
+        assert_eq!(
+            proxy.action_for(Some(&disabled_by_admin), true),
+            BootstrapAction::MarkBootstrapped
+        );
+
+        let placeholder = sso_providers::Model {
+            client_id: EMPTY_VALUE.to_string(),
+            ..provider_model("google", false)
+        };
+        assert_eq!(
+            proxy.action_for(Some(&placeholder), false),
+            BootstrapAction::ApplySeed
+        );
+        let row = proxy
+            .bootstrap_row(
+                &placeholder,
+                BootstrapAction::ApplySeed,
+                &APP_KEY,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(row.use_grengin_proxy, Set(true));
+        assert_eq!(row.jit_provisioning, Set(false));
+    }
+
+    #[test]
+    fn rows_without_env_credentials_are_only_marked() {
+        let empty = seed("google", &HashMap::new());
+        let placeholder = sso_providers::Model {
+            client_id: EMPTY_VALUE.to_string(),
+            ..provider_model("google", false)
+        };
+        assert_eq!(
+            empty.action_for(Some(&placeholder), false),
+            BootstrapAction::MarkBootstrapped
+        );
+    }
+
+    fn user_with(identities: serde_json::Value) -> users::Model {
+        let now = Utc::now();
+        users::Model {
+            id: Uuid::new_v4(),
+            status: users::UserStatus::Active,
+            picture: None,
+            email: "admin@example.com".to_string(),
+            email_verified: true,
+            name: None,
+            password: None,
+            google_id: None,
+            azure_id: None,
+            mfa_enabled: false,
+            mfa_secret: None,
+            created_at: now,
+            updated_at: now,
+            last_login_at: now,
+            password_changed_at: None,
+            hd: None,
+            department_id: None,
+            is_independent: false,
+            effective_permissions: None,
+            metadata: None,
+            identities: (!identities.is_null()).then_some(identities),
+        }
+    }
+
+    fn loaded(providers: &[&str]) -> HashSet<String> {
+        providers
+            .iter()
+            .map(|provider| provider.to_string())
+            .collect()
+    }
+
+    fn direct_google_env() -> HashMap<&'static str, &'static str> {
+        env_of(&[
+            ("GOOGLE_CLIENT_ID", "google-client"),
+            ("GOOGLE_CLIENT_SECRET", "google-secret"),
+        ])
+    }
+
+    fn env_of(pairs: &[(&'static str, &'static str)]) -> HashMap<&'static str, &'static str> {
+        pairs.iter().copied().collect()
+    }
+
+    fn seed(provider: &str, env: &HashMap<&'static str, &'static str>) -> super::SsoProviderSeed {
+        let template = sso_providers_list()
+            .into_iter()
+            .find(|template| template.provider == provider)
+            .expect("provider template");
+        seed_for_template(template, &|name| {
+            env.get(name).map(|value| value.to_string())
+        })
     }
 
     fn provider_model(provider: &str, is_enabled: bool) -> sso_providers::Model {
@@ -460,6 +946,7 @@ mod tests {
             configuration: None,
             created_at: now,
             updated_at: now,
+            bootstrapped_at: None,
         }
     }
 }

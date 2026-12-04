@@ -4,7 +4,7 @@
 use crate::{
     auth::{
         claims::Claims,
-        encryption::{decrypt_key, encrypt_key},
+        encryption::encrypt_key,
         error::{AuthError, Error},
         permissions::{PERMISSION_SSO_PROVIDERS_MANAGE, PERMISSION_SSO_PROVIDERS_VIEW},
         provider_config::{
@@ -22,7 +22,7 @@ use crate::{
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
         sso_seed::{
-            EMPTY_VALUE, ensure_provider_disable_keeps_login, ensure_sso_providers_from_env,
+            EMPTY_VALUE, ensure_provider_disable_keeps_admin_login,
             grengin_proxy_available_for_provider,
         },
         sso_validation::{
@@ -159,7 +159,6 @@ pub async fn get_sso_providers(
             eprintln!("Db get all error: {:?}", e);
             AuthError::DbTimeout
         })?;
-    let models = ensure_sso_providers_from_env(&app_state, models).await?;
     let response = models
         .into_iter()
         .map(|model| provider_response(&app_state, model))
@@ -258,6 +257,7 @@ pub async fn create_sso_provider(
         )),
         created_at: Set(now),
         updated_at: Set(now),
+        bootstrapped_at: Set(Some(now)),
     }
     .insert(&app_state.database)
     .await
@@ -473,7 +473,13 @@ pub async fn delete_sso_provider_by_id(
         .cloned()
         .ok_or(AuthError::ResourceNotFound)?;
     let provider = model.provider.clone();
-    ensure_provider_disable_keeps_login(&providers, provider_id)?;
+    ensure_provider_disable_keeps_admin_login(
+        &transaction,
+        &providers,
+        provider_id,
+        &app_state.loaded_enabled_oidc_providers().await,
+    )
+    .await?;
     let mut active_model = model.into_active_model();
     active_model.client_id = Set("<empty>".to_string());
     active_model.client_secret = Set("<empty>".to_string());
@@ -545,7 +551,13 @@ pub async fn update_sso_provider_by_id(
         .ok_or(AuthError::DbNotFound)?;
     let original_provider = model.provider.clone();
     if req.is_enabled == Some(false) && model.is_enabled {
-        ensure_provider_disable_keeps_login(&providers, provider_id)?;
+        ensure_provider_disable_keeps_admin_login(
+            &transaction,
+            &providers,
+            provider_id,
+            &app_state.loaded_enabled_oidc_providers().await,
+        )
+        .await?;
     }
     let draft = build_draft_config(
         &app_state,
@@ -646,30 +658,6 @@ pub async fn update_sso_provider_by_id(
                 eprintln!("Previous OIDC provider cache refresh failed: {error:?}");
                 AuthError::ServiceTemporarilyUnavailable
             })?;
-    }
-    if let Ok(client_secret) = decrypt_key(
-        &app_state.settings.auth.app_key,
-        &updated_model.client_secret,
-    ) {
-        let allowed_domains = updated_model
-            .allowed_domains
-            .iter()
-            .map(|d| d.into())
-            .collect();
-        let _ = app_state
-            .settings
-            .load_sso_provider_in_state(
-                &updated_model.provider,
-                &client_secret,
-                &updated_model.client_id,
-                &updated_model.redirect_url,
-                updated_model.tenant_id.as_ref(),
-                updated_model.is_enabled,
-                allowed_domains,
-                updated_model.use_grengin_proxy,
-                updated_model.jit_provisioning,
-            )
-            .await;
     }
     app_state
         .refresh_oidc_client(&updated_model.provider)
@@ -828,8 +816,8 @@ pub async fn quick_setup_grengin_proxy(
     let mut active = model.into_active_model();
     active.client_id = Set(proxy_client_id);
     active.client_secret = Set(proxy_secret_encrypted);
-    active.redirect_url = Set(proxy_redirect_url.clone());
-    active.allowed_domains = Set(allowed_domains.clone());
+    active.redirect_url = Set(proxy_redirect_url);
+    active.allowed_domains = Set(allowed_domains);
     active.is_enabled = Set(true);
     active.use_grengin_proxy = Set(true);
     active.updated_at = Set(now);
@@ -842,20 +830,6 @@ pub async fn quick_setup_grengin_proxy(
         AuthError::DbTimeout
     })?;
 
-    let _ = app_state
-        .settings
-        .load_sso_provider_in_state(
-            saved.provider.clone(),
-            proxy_client_secret_plain,
-            saved.client_id.clone(),
-            proxy_redirect_url,
-            tenant_id,
-            true,
-            allowed_domains,
-            true,
-            saved.jit_provisioning,
-        )
-        .await;
     app_state
         .refresh_oidc_client(&saved.provider)
         .await
