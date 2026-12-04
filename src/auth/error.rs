@@ -829,9 +829,8 @@ impl AuthError {
                 let params = Self::base_params();
                 let description_key = "error.auth.sso.lockout_prevented.description".to_string();
                 let solution_key = "error.auth.sso.lockout_prevented.solution".to_string();
-                let description_tpl = "At least one SSO provider must remain enabled for {app}.";
-                let solution_tpl =
-                    "Enable another SSO provider before disabling or deleting this one.";
+                let description_tpl = "An administrator must still be able to sign in to {app} with another SSO provider.";
+                let solution_tpl = "Sign in as an administrator with another enabled SSO provider before disabling or deleting this one.";
 
                 (
                     StatusCode::CONFLICT,

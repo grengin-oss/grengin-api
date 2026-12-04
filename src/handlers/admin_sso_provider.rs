@@ -22,7 +22,8 @@ use crate::{
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
         sso_seed::{
-            EMPTY_VALUE, ensure_provider_disable_keeps_login, grengin_proxy_available_for_provider,
+            EMPTY_VALUE, ensure_provider_disable_keeps_admin_login,
+            grengin_proxy_available_for_provider,
         },
         sso_validation::{
             build_draft_config, config_hash, grengin_proxy_config_hash, has_sensitive_changes,
@@ -472,11 +473,13 @@ pub async fn delete_sso_provider_by_id(
         .cloned()
         .ok_or(AuthError::ResourceNotFound)?;
     let provider = model.provider.clone();
-    ensure_provider_disable_keeps_login(
+    ensure_provider_disable_keeps_admin_login(
+        &transaction,
         &providers,
         provider_id,
         &app_state.loaded_enabled_oidc_providers().await,
-    )?;
+    )
+    .await?;
     let mut active_model = model.into_active_model();
     active_model.client_id = Set("<empty>".to_string());
     active_model.client_secret = Set("<empty>".to_string());
@@ -548,11 +551,13 @@ pub async fn update_sso_provider_by_id(
         .ok_or(AuthError::DbNotFound)?;
     let original_provider = model.provider.clone();
     if req.is_enabled == Some(false) && model.is_enabled {
-        ensure_provider_disable_keeps_login(
+        ensure_provider_disable_keeps_admin_login(
+            &transaction,
             &providers,
             provider_id,
             &app_state.loaded_enabled_oidc_providers().await,
-        )?;
+        )
+        .await?;
     }
     let draft = build_draft_config(
         &app_state,
