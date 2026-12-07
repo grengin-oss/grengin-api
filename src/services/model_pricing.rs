@@ -4,7 +4,6 @@
 use crate::{
     dto::models::{ModelInfo, PricingTier},
     services::chat_usage::UsageTotals,
-    utils::cost_calc::calculate_llm_cost,
 };
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -65,16 +64,20 @@ impl ModelPricing {
 
     pub fn cost(&self, usage: &UsageTotals) -> Decimal {
         let rates = self.rates_for(usage.input);
-        calculate_llm_cost(
-            usage.input,
-            usage.cached_input,
-            usage.cache_creation,
-            usage.output,
-            rates.input,
-            rates.cached_input,
-            rates.cache_creation,
-            rates.output,
-        )
+        let tokens = |value: i32| u32::try_from(value).unwrap_or(0);
+        let cached = tokens(usage.cached_input);
+        let creation = tokens(usage.cache_creation);
+        wallet_cost([
+            (
+                tokens(usage.input)
+                    .saturating_sub(cached)
+                    .saturating_sub(creation),
+                rates.input,
+            ),
+            (cached, rates.cached_input.or(rates.input)),
+            (creation, rates.cache_creation.or(rates.input)),
+            (tokens(usage.output), rates.output),
+        ])
     }
 
     pub fn input_output_cost(&self, input: i32, output: i32) -> Decimal {
@@ -102,6 +105,21 @@ impl ModelPricing {
             cache_creation: tier.cache_creation_token_rate.or(tier.input_token_rate),
         }
     }
+}
+
+// The gateway wallet's arithmetic: whole microdollars per million tokens, each request rounded up.
+pub fn wallet_cost<const N: usize>(parts: [(u32, Option<f64>); N]) -> Decimal {
+    let numerator: u128 = parts
+        .into_iter()
+        .map(|(tokens, rate)| u128::from(tokens) * microdollars_per_million(rate))
+        .sum();
+    let microdollars = numerator.div_ceil(1_000_000);
+    i64::try_from(microdollars).map_or(Decimal::MAX, |value| Decimal::new(value, 6))
+}
+
+fn microdollars_per_million(rate: Option<f64>) -> u128 {
+    rate.filter(|rate| rate.is_finite() && *rate > 0.0)
+        .map_or(0, |rate| (rate * 1_000_000.0).round() as u128)
 }
 
 pub fn tiers_valid(tiers: &[PricingTier], output_priced: bool) -> bool {
@@ -207,6 +225,58 @@ mod tests {
             output,
             ..UsageTotals::default()
         }
+    }
+
+    #[test]
+    fn regular_cached_written_and_output_tokens_are_priced_separately() {
+        let pricing = |cached_input, cache_creation| ModelPricing {
+            base: Rates {
+                input: Some(2.0),
+                output: Some(8.0),
+                cached_input,
+                cache_creation,
+            },
+            tiers: Vec::new(),
+        };
+        let totals = usage(1_000, 300, 200, 100);
+        assert_eq!(
+            pricing(Some(0.2), Some(2.5)).cost(&totals),
+            Decimal::from_str("0.00236").unwrap()
+        );
+        assert_eq!(
+            pricing(None, None).cost(&totals),
+            Decimal::from_str("0.0028").unwrap(),
+            "missing cache rates fall back to the input rate"
+        );
+        assert_eq!(ModelPricing::default().cost(&totals), Decimal::ZERO);
+        let cache_only = ModelPricing {
+            base: Rates {
+                input: Some(0.0),
+                output: None,
+                cached_input: Some(1.0),
+                cache_creation: Some(5.0),
+            },
+            tiers: Vec::new(),
+        };
+        assert_eq!(
+            cache_only.cost(&usage(1_000, 300, 200, 0)),
+            Decimal::from_str("0.0013").unwrap()
+        );
+    }
+
+    #[test]
+    fn each_request_rounds_up_to_a_whole_microdollar_like_the_wallet() {
+        let pricing = ModelPricing::flat(Some(0.1), Some(0.5));
+        assert_eq!(
+            pricing.input_output_cost(1_234, 7),
+            Decimal::from_str("0.000127").unwrap(),
+            "123.4 + 3.5 microdollars"
+        );
+        assert_eq!(
+            pricing.input_output_cost(1, 0),
+            Decimal::from_str("0.000001").unwrap()
+        );
+        assert_eq!(pricing.input_output_cost(0, 0), Decimal::ZERO);
     }
 
     #[test]

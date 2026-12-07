@@ -79,7 +79,7 @@ use crate::{
         system_prompts,
     },
     services::{
-        image_gen_helpers::{ImageTokenRates, ImageTokens, generate_and_save},
+        image_gen_helpers::{ImageTokenRates, charge_failed_image, generate_and_save},
         model_pricing::ModelPricing,
         models_cache::get_model_info_cached,
     },
@@ -648,27 +648,19 @@ pub async fn handle_chat_stream(
     let catalog_model_supports_web_search = catalog_model
         .as_ref()
         .map(|model| model.supports_web_search);
-    let (
-        input_rate,
-        output_rate,
-        image_input_rate,
-        image_output_rate,
-        max_output_tokens,
-        is_image_gen,
-        supports_multiple_images,
-    ) = match catalog_model.as_ref().or(plugin_model_info.as_ref()) {
-        Some(model) => (
-            model.input_token_rate,
-            model.output_token_rate,
-            model.image_input_token_rate,
-            model.image_output_token_rate,
-            model.max_output_tokens,
-            model.model_type == ModelType::ImageGenerator,
-            model.supports_multiple_images,
-        ),
-        None => (None, None, None, None, None, plugin_is_image_only, false),
-    };
+    let (input_rate, output_rate, max_output_tokens, is_image_gen, supports_multiple_images) =
+        match catalog_model.as_ref().or(plugin_model_info.as_ref()) {
+            Some(model) => (
+                model.input_token_rate,
+                model.output_token_rate,
+                model.max_output_tokens,
+                model.model_type == ModelType::ImageGenerator,
+                model.supports_multiple_images,
+            ),
+            None => (None, None, None, plugin_is_image_only, false),
+        };
     let pricing = ModelPricing::of(catalog_model.as_ref().or(plugin_model_info.as_ref()));
+    let image_rates = ImageTokenRates::of(catalog_model.as_ref().or(plugin_model_info.as_ref()));
     ensure_model_whitelisted(
         &app_state,
         &provider,
@@ -1309,31 +1301,22 @@ pub async fn handle_chat_stream(
             let now = Utc::now();
             let count = if supports_multiple_images { req.image_count.unwrap_or(1).max(1) } else { 1 };
             match generate_and_save(&app_state, claims.user_id, provider_config.as_ref(), &provider, &model_name, &image_prompt, &input_image_file_ids, count).await {
-                Ok(generated) => {
-                    let files_meta: Vec<serde_json::Value> = generated.iter().map(|(file_id, content_type, _, _, _)| {
-                        let ext = if content_type == "image/png" { "png" } else { "webp" };
+                Ok((generated, image_tokens)) => {
+                    let files_meta: Vec<serde_json::Value> = generated.iter().map(|image| {
+                        let ext = if image.content_type == "image/png" { "png" } else { "webp" };
+                        let file_id = image.file_id;
                         serde_json::to_value(File {
-                            id: *file_id,
+                            id: file_id,
                             name: format!("{file_id}.{ext}"),
-                            content_type: content_type.clone(),
+                            content_type: image.content_type.clone(),
                             size: None,
                             openai_id: None,
                             base64: None,
                         }).unwrap_or_default()
                     }).collect();
-                    let (total_text_input, total_image_input, total_output) = generated.iter().fold((0i32, 0i32, 0i32), |acc, (_, _, ti, ii, o)| (acc.0 + ti, acc.1 + ii, acc.2 + o));
-                    image_gen_cost = ImageTokens {
-                        text_input: total_text_input,
-                        image_input: total_image_input,
-                        output: total_output,
-                    }
-                    .cost(ImageTokenRates {
-                        input: input_rate,
-                        output: output_rate,
-                        image_input: image_input_rate,
-                        image_output: image_output_rate,
-                    });
-                    let total_input_tokens = total_text_input + total_image_input;
+                    image_gen_cost = image_tokens.cost(image_rates);
+                    let total_input_tokens = image_tokens.total_input();
+                    let total_output = image_tokens.total_output();
                     let mut img_msg = messages::ActiveModel {
                         id: Set(img_message_id),
                         conversation_id: Set(conversation_id.clone()),
@@ -1346,7 +1329,7 @@ pub async fn handle_chat_stream(
                         model_name: Set(model_name.clone()),
                         request_tokens: Set(total_input_tokens),
                         response_tokens: Set(total_output),
-                        total_tokens: Set(total_input_tokens + total_output),
+                        total_tokens: Set(total_input_tokens.saturating_add(total_output)),
                         latency: Set(latency),
                         cost: Set(image_gen_cost),
                         request_id: Set(None),
@@ -1418,11 +1401,11 @@ pub async fn handle_chat_stream(
                             .event(ChatStreamEvents::ResponseStopped.to_string())
                             .data(response_stopped_event_data(img_message_id, StopReason::UserEdited));
                     } else {
-                        for (file_id, content_type, _, _, _) in &generated {
+                        for image in &generated {
                             if let Ok(data) = serde_json::to_string(&json!({
                                 "message_id": img_message_id,
-                                "file_id": file_id,
-                                "content_type": content_type,
+                                "file_id": image.file_id,
+                                "content_type": image.content_type,
                                 "cost": image_gen_cost.to_f32().unwrap_or(0.0),
                             })) {
                                 yield Event::default()
@@ -1449,7 +1432,12 @@ pub async fn handle_chat_stream(
                     };
                     yield Event::default().event(ChatStreamEvents::StreamFinished.to_string()).data(finished.to_string());
                 }
-                Err(e) => {
+                Err(failure) => {
+                    if let Some(tokens) = failure.billed {
+                        charge_failed_image(&app_state, claims.user_id, &provider, &model_name, tokens, image_rates).await;
+                        refresh_spender_budget(&app_state, claims.user_id).await;
+                    }
+                    let e = failure.error;
                     eprintln!("image gen error: {e:#}");
                     let err_str = e.to_string();
                     let stream_err = if err_str.contains(" 429 ") {
