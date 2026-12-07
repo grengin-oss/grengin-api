@@ -114,8 +114,10 @@ impl LockedSsoProviders {
         &self.transaction
     }
 
-    // The new runtimes are built before the commit and installed after it, so a provider that
-    // can't start (discovery down, bad configuration) is refused and the working client stays.
+    // The new runtimes are built before the commit, so a provider that can't start (discovery
+    // down, bad configuration) is refused and the working client stays. The runtime map stays
+    // write-locked from before the commit until the install: the next change can't commit and
+    // install first, and sign-ins never see a runtime older than the saved row.
     pub async fn commit(
         self,
         app_state: &AppState,
@@ -132,11 +134,17 @@ impl LockedSsoProviders {
         }
         ensure_sso_change_keeps_admin_login(&self.transaction, &self.providers, change, &working)
             .await?;
+        let mut installed = app_state.oidc_providers.write().await;
         self.transaction.commit().await.map_err(|error| {
             eprintln!("SSO provider transaction commit failed: {error}");
             AuthError::DbTimeout
         })?;
-        app_state.install_oidc_runtimes(runtimes).await;
+        for (provider, runtime) in runtimes {
+            match runtime {
+                Some(runtime) => installed.insert(provider, runtime),
+                None => installed.remove(&provider),
+            };
+        }
         Ok(())
     }
 
@@ -229,8 +237,12 @@ async fn ensure_sso_change_keeps_admin_login<C: ConnectionTrait>(
 enum SubjectIssuer {
     // Google's subject is the account ID for every client.
     Google,
-    // Microsoft's subject is per application: the proxy's own app (None) or this instance's client.
-    AzureApp(Option<String>),
+    // Microsoft's subject is per application: the proxy's own app (None) or this instance's
+    // client. Identities don't record their tenant, so another tenant is another path.
+    AzureApp {
+        client_id: Option<String>,
+        tenant: String,
+    },
     Issuer {
         url: String,
         oauth2_subject: Option<(String, String)>,
@@ -241,9 +253,17 @@ impl SubjectIssuer {
     fn of(provider: &sso_providers::Model) -> Self {
         match provider.provider.trim().to_ascii_lowercase().as_str() {
             "google" => Self::Google,
-            "azure" => Self::AzureApp(
-                (!provider.use_grengin_proxy).then(|| provider.client_id.trim().to_string()),
-            ),
+            "azure" => Self::AzureApp {
+                client_id: (!provider.use_grengin_proxy)
+                    .then(|| provider.client_id.trim().to_string()),
+                tenant: provider
+                    .tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|tenant| !tenant.is_empty())
+                    .unwrap_or("common")
+                    .to_ascii_lowercase(),
+            },
             _ => Self::Issuer {
                 url: provider.issuer_url.trim().trim_end_matches('/').to_string(),
                 oauth2_subject: provider
@@ -367,7 +387,10 @@ mod tests {
     fn an_admin_signs_in_only_where_their_identity_passes_the_domains() {
         let path = |domains: &[&str]| SignInPath {
             provider: "azure".to_string(),
-            issuer: SubjectIssuer::AzureApp(Some("azure-client".to_string())),
+            issuer: SubjectIssuer::AzureApp {
+                client_id: Some("azure-client".to_string()),
+                tenant: "common".to_string(),
+            },
             allowed_domains: domains.iter().map(|domain| domain.to_string()).collect(),
             linked_identities_match: true,
         };
@@ -448,15 +471,29 @@ mod tests {
             ..azure.clone()
         };
         assert_eq!(
-            carried(azure.clone(), azure_own_tenant),
+            carried(azure.clone(), azure_own_tenant.clone()),
+            [false],
+            "an admin from another tenant can't sign in through this one, and identities don't record theirs"
+        );
+        let same_tenant_other_case = sso_providers::Model {
+            tenant_id: Some(" 11111111-2222-3333-4444-555555555555 ".to_uppercase()),
+            ..azure.clone()
+        };
+        assert_eq!(carried(azure_own_tenant, same_tenant_other_case), [true]);
+        let azure_common = sso_providers::Model {
+            tenant_id: Some("Common".to_string()),
+            ..azure.clone()
+        };
+        assert_eq!(
+            carried(azure.clone(), azure_common),
             [true],
-            "the subject is per app, not per tenant"
+            "no tenant is common"
         );
         let proxy_tenant = sso_providers::Model {
             tenant_id: Some("organizations".to_string()),
             ..proxy.clone()
         };
-        assert_eq!(carried(proxy, proxy_tenant), [true]);
+        assert_eq!(carried(proxy, proxy_tenant), [false]);
 
         let google = provider_model("google", true);
         let google_proxy = sso_providers::Model {
