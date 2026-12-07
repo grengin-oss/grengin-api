@@ -22,7 +22,7 @@ use crate::{
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
         sso_seed::{
-            EMPTY_VALUE, ensure_provider_disable_keeps_admin_login,
+            EMPTY_VALUE, ProviderChange, ensure_sso_change_keeps_admin_login,
             grengin_proxy_available_for_provider,
         },
         sso_validation::{
@@ -473,10 +473,10 @@ pub async fn delete_sso_provider_by_id(
         .cloned()
         .ok_or(AuthError::ResourceNotFound)?;
     let provider = model.provider.clone();
-    ensure_provider_disable_keeps_admin_login(
+    ensure_sso_change_keeps_admin_login(
         &transaction,
         &providers,
-        provider_id,
+        ProviderChange::Remove(provider_id),
         &app_state.loaded_enabled_oidc_providers().await,
     )
     .await?;
@@ -550,15 +550,6 @@ pub async fn update_sso_provider_by_id(
         .cloned()
         .ok_or(AuthError::DbNotFound)?;
     let original_provider = model.provider.clone();
-    if req.is_enabled == Some(false) && model.is_enabled {
-        ensure_provider_disable_keeps_admin_login(
-            &transaction,
-            &providers,
-            provider_id,
-            &app_state.loaded_enabled_oidc_providers().await,
-        )
-        .await?;
-    }
     let draft = build_draft_config(
         &app_state,
         &model,
@@ -646,6 +637,13 @@ pub async fn update_sso_provider_by_id(
         eprintln!("Db update error {:?}", e);
         AuthError::DbTimeout
     })?;
+    ensure_sso_change_keeps_admin_login(
+        &transaction,
+        &providers,
+        ProviderChange::Replace(&updated_model),
+        &app_state.loaded_enabled_oidc_providers().await,
+    )
+    .await?;
     transaction.commit().await.map_err(|error| {
         eprintln!("SSO update transaction commit failed: {error}");
         AuthError::DbTimeout
@@ -776,13 +774,22 @@ pub async fn quick_setup_grengin_proxy(
         )
         .await?;
 
-    let model = sso_providers::Entity::find_by_id(provider_id)
-        .one(&app_state.database)
+    let transaction = app_state.database.begin().await.map_err(|error| {
+        eprintln!("SSO proxy setup transaction start failed: {error}");
+        AuthError::DbTimeout
+    })?;
+    let providers = sso_providers::Entity::find()
+        .lock_exclusive()
+        .all(&transaction)
         .await
-        .map_err(|e| {
-            eprintln!("db error fetching provider: {e:?}");
+        .map_err(|error| {
+            eprintln!("SSO provider lock failed: {error}");
             AuthError::DbTimeout
-        })?
+        })?;
+    let model = providers
+        .iter()
+        .find(|provider| provider.id == provider_id)
+        .cloned()
         .ok_or(AuthError::ResourceNotFound)?;
 
     let (proxy_redirect_url, tenant_id, allowed_domains) =
@@ -825,8 +832,19 @@ pub async fn quick_setup_grengin_proxy(
         active.tenant_id = Set(Some(tid.clone()));
     }
 
-    let saved = active.update(&app_state.database).await.map_err(|e| {
+    let saved = active.update(&transaction).await.map_err(|e| {
         eprintln!("db update error: {e:?}");
+        AuthError::DbTimeout
+    })?;
+    ensure_sso_change_keeps_admin_login(
+        &transaction,
+        &providers,
+        ProviderChange::Replace(&saved),
+        &app_state.loaded_enabled_oidc_providers().await,
+    )
+    .await?;
+    transaction.commit().await.map_err(|error| {
+        eprintln!("SSO proxy setup transaction commit failed: {error}");
         AuthError::DbTimeout
     })?;
 

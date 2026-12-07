@@ -20,6 +20,14 @@ pub async fn load_deployment_health(db: &DatabaseConnection) -> DeploymentHealth
     }
 }
 
+// Migration names sort by date, so an older applied head means this build's migrations haven't run.
+pub async fn migrations_behind(db: &DatabaseConnection) -> bool {
+    matches!(
+        migration::applied_migration_head(db).await,
+        Ok(head) if head.as_deref() < Some(migration::migration_head())
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::DeploymentHealth;

@@ -188,6 +188,10 @@ fn proxy_assertion_email_verified(claim: Option<bool>) -> bool {
     claim.unwrap_or(true)
 }
 
+fn proxy_assertion_email_link_verified(claim: Option<bool>) -> bool {
+    claim == Some(true)
+}
+
 fn ensure_proxy_assertion_expected(use_grengin_proxy: bool) -> Result<(), AuthError> {
     if use_grengin_proxy {
         Ok(())
@@ -202,7 +206,7 @@ fn is_placeholder_email(email: &str) -> bool {
         .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(PLACEHOLDER_EMAIL_DOMAIN))
 }
 
-fn ensure_email_domain_allowed(
+pub(crate) fn ensure_email_domain_allowed(
     email: Option<&str>,
     email_verified: bool,
     allowed_domains: &[String],
@@ -377,6 +381,10 @@ struct SsoLogin<'a> {
     email_linking: &'a EmailLinkingMode,
     jit_provisioning: bool,
     proxy_assertion: bool,
+    // The proxy omits email_verified when it can't vouch for an address (Azure, non-authoritative
+    // Google). That still passes the domain checks above, but claiming an account by email needs
+    // an explicit `true`.
+    email_link_verified: bool,
 }
 
 impl SsoLogin<'_> {
@@ -493,7 +501,7 @@ async fn claim_existing_user(
     if !email_link_allowed(
         login.email_linking,
         email,
-        login.email_verified,
+        login.email_link_verified,
         linked_identity
             .as_ref()
             .map(|identity| identity.subject.as_str()),
@@ -723,6 +731,7 @@ pub async fn oidc_oauth_callback(
             redirect_uri: sess.redirect_uri.clone(),
         }
     })?;
+    let mut proxy_email_verified_claim = None;
     let identity = if let Some(assertion) = cb.assertion.clone() {
         ensure_proxy_assertion_expected(runtime.use_grengin_proxy)?;
         let expected_audience =
@@ -737,6 +746,7 @@ pub async fn oidc_oauth_callback(
             &expected_audience,
         )
         .await?;
+        proxy_email_verified_claim = Some(claims.email_verified);
         VerifiedIdentity {
             subject: claims.provider_sub.ok_or(AuthError::InvalidToken)?,
             email: claims.email,
@@ -940,6 +950,8 @@ pub async fn oidc_oauth_callback(
         email_linking: &runtime.configuration.email_linking,
         jit_provisioning: app_state.sso_jit_provisioning_enabled(&provider).await,
         proxy_assertion: cb.assertion.is_some(),
+        email_link_verified: proxy_email_verified_claim
+            .map_or(email_verified, proxy_assertion_email_link_verified),
     };
     let user = resolve_sso_user(&app_state.database, &login).await?;
 
@@ -1298,6 +1310,13 @@ mod tests {
     }
 
     #[test]
+    fn only_an_explicitly_verified_proxy_email_claims_an_existing_account() {
+        assert!(proxy_assertion_email_link_verified(Some(true)));
+        assert!(!proxy_assertion_email_link_verified(None));
+        assert!(!proxy_assertion_email_link_verified(Some(false)));
+    }
+
+    #[test]
     fn proxy_assertion_is_rejected_for_providers_not_using_the_proxy() {
         assert!(ensure_proxy_assertion_expected(true).is_ok());
         assert!(matches!(
@@ -1571,6 +1590,7 @@ mod tests {
             email_linking,
             jit_provisioning: true,
             proxy_assertion: false,
+            email_link_verified: true,
         }
     }
 
@@ -1876,6 +1896,36 @@ mod tests {
             .expect("keycloak identity linked");
         assert_eq!(linked.subject, "owner-subject");
         assert_eq!(role_names(db, owner.id).await, vec![ROLE_SUPER_ADMIN]);
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_proxy_email_without_explicit_verification_cannot_claim_an_account() {
+        let fresh = FreshDatabase::create().await;
+        let db = &fresh.db;
+        crate::services::owner_bootstrap::ensure_bootstrap_super_admin(
+            db,
+            Some("owner@example.com"),
+        )
+        .await
+        .expect("bootstrap owner");
+
+        let linking = EmailLinkingMode::VerifiedEmail;
+        let mut login = keycloak_login("proxy-subject", "owner@example.com", &linking);
+        login.proxy_assertion = true;
+        login.email_link_verified = false;
+        assert!(matches!(
+            resolve_sso_user(db, &login).await,
+            Err(AuthError::InvalidToken)
+        ));
+
+        login.email_link_verified = true;
+        let owner = resolve_sso_user(db, &login)
+            .await
+            .expect("explicitly verified proxy email links the owner");
+        assert_eq!(owner.email, "owner@example.com");
+        assert_eq!(user_count(db).await, 1);
         fresh.remove().await;
     }
 }

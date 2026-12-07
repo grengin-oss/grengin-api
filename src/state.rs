@@ -23,7 +23,7 @@ use crate::{
     services::owner_bootstrap::ensure_bootstrap_super_admin,
     services::reply_feed::ReplyFeed,
     services::sso_egress::SsoHttpClient,
-    services::sso_seed::bootstrap_sso_providers_from_env,
+    services::{deployment_health::migrations_behind, sso_seed::bootstrap_sso_providers_from_env},
 };
 use anyhow::Error;
 use chrono::{DateTime, Utc};
@@ -314,9 +314,15 @@ impl AppState {
         )
         .await
         .map_err(ConfigError::Custom)?;
-        bootstrap_sso_providers_from_env(&database, &settings.auth.app_key)
-            .await
-            .map_err(ConfigError::Custom)?;
+        if migrations_behind(&database).await {
+            eprintln!(
+                "SSO bootstrap skipped: database migrations are behind this build; run grengin-migrate up and restart"
+            );
+        } else {
+            bootstrap_sso_providers_from_env(&database, &settings.auth.app_key)
+                .await
+                .map_err(ConfigError::Custom)?;
+        }
         let discovery_catalog = DiscoveryCatalog::from_env(req_client.clone())
             .map_err(|error| ConfigError::Custom(error.to_string()))?;
         let _ = settings

@@ -6,7 +6,7 @@ use crate::{
         encryption::{decrypt_key, encrypt_key},
         error::AuthError,
         permissions::PERMISSION_SSO_PROVIDERS_MANAGE,
-        provider_config::{EmailLinkingMode, OidcProviderConfiguration},
+        provider_config::OidcProviderConfiguration,
         sso_provider::sso_providers_list,
     },
     dto::{admin_sso_providers::SsoProviderTemplate, oauth::AuthProviderSummary},
@@ -14,7 +14,10 @@ use crate::{
         sso_providers,
         users::{self, UserStatus},
     },
-    services::{authorization::AuthorizationService, sso_validation::normalize_allowed_domains},
+    services::{
+        authorization::AuthorizationService, oidc_service::ensure_email_domain_allowed,
+        sso_validation::normalize_allowed_domains,
+    },
     state::SharedState,
 };
 use chrono::{DateTime, Utc};
@@ -72,22 +75,46 @@ pub async fn list_effective_auth_providers(
 // Refuses to disable or delete a provider unless an active org-wide SSO admin already has an
 // identity on another provider that is enabled and loaded. A provider that failed to load can't
 // sign anyone in, and JIT or email linking don't guarantee an admin gets back in.
-pub async fn ensure_provider_disable_keeps_admin_login<C: ConnectionTrait>(
+// Compares who could sign in before and after a provider change, so a change that leaves no
+// administrator able to sign in (disable, delete, narrower allowed_domains) is refused. A change
+// that can't remove a sign-in path skips the user lookup.
+pub enum ProviderChange<'a> {
+    Remove(Uuid),
+    Replace(&'a sso_providers::Model),
+}
+
+impl ProviderChange<'_> {
+    fn apply(&self, providers: &[sso_providers::Model]) -> Vec<sso_providers::Model> {
+        match self {
+            Self::Remove(id) => providers
+                .iter()
+                .filter(|provider| provider.id != *id)
+                .cloned()
+                .collect(),
+            Self::Replace(updated) => providers
+                .iter()
+                .map(|provider| {
+                    if provider.id == updated.id {
+                        (*updated).clone()
+                    } else {
+                        provider.clone()
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+pub async fn ensure_sso_change_keeps_admin_login<C: ConnectionTrait>(
     db: &C,
     providers: &[sso_providers::Model],
-    provider_id: Uuid,
+    change: ProviderChange<'_>,
     loaded_providers: &HashSet<String>,
 ) -> Result<(), AuthError> {
-    let target_is_enabled = providers
-        .iter()
-        .find(|provider| provider.id == provider_id)
-        .is_some_and(|provider| provider.is_enabled);
-    if !target_is_enabled {
+    let before_paths = sign_in_paths(providers, loaded_providers);
+    let after_paths = sign_in_paths(&change.apply(providers), loaded_providers);
+    if before_paths.iter().all(|path| after_paths.contains(path)) {
         return Ok(());
-    }
-    let alternates = alternate_sign_in_providers(providers, provider_id, loaded_providers);
-    if alternates.is_empty() {
-        return Err(AuthError::SsoProviderLockoutPrevented);
     }
     let holders = AuthorizationService::new(db)
         .org_wide_permission_holders(PERMISSION_SSO_PROVIDERS_MANAGE)
@@ -101,37 +128,59 @@ pub async fn ensure_provider_disable_keeps_admin_login<C: ConnectionTrait>(
             eprintln!("SSO admin lookup failed: {error}");
             AuthError::DbTimeout
         })?;
-    if admins
-        .iter()
-        .any(|admin| signs_in_with_any(admin, &alternates))
-    {
+    let can_sign_in = |paths: &[SignInPath]| {
+        admins
+            .iter()
+            .any(|admin| paths.iter().any(|path| path.admits(admin)))
+    };
+    if can_sign_in(&after_paths) || !can_sign_in(&before_paths) {
         Ok(())
     } else {
         Err(AuthError::SsoProviderLockoutPrevented)
     }
 }
 
-fn alternate_sign_in_providers(
-    providers: &[sso_providers::Model],
-    provider_id: Uuid,
-    loaded_providers: &HashSet<String>,
-) -> HashSet<String> {
-    providers
-        .iter()
-        .filter(|provider| provider.id != provider_id && provider.is_enabled)
-        .map(|provider| provider.provider.trim().to_ascii_lowercase())
-        .filter(|provider| loaded_providers.contains(provider))
-        .collect()
+#[derive(Debug, PartialEq, Eq)]
+struct SignInPath {
+    provider: String,
+    allowed_domains: Vec<String>,
 }
 
-fn signs_in_with_any(user: &users::Model, providers: &HashSet<String>) -> bool {
-    let linked = user
-        .identity_map()
-        .keys()
-        .any(|provider| providers.contains(&provider.to_ascii_lowercase()));
-    linked
-        || (user.google_id.is_some() && providers.contains("google"))
-        || (user.azure_id.is_some() && providers.contains("azure"))
+impl SignInPath {
+    // Matches the callback: the domain check runs on the provider's email before the identity
+    // lookup, so a linked identity counts only if its stored email passes allowed_domains.
+    fn admits(&self, user: &users::Model) -> bool {
+        match user.identity_for(&self.provider) {
+            Some(identity) => {
+                ensure_email_domain_allowed(identity.email.as_deref(), true, &self.allowed_domains)
+                    .is_ok()
+            }
+            None => self.allowed_domains.is_empty() && self.legacy_subject(user),
+        }
+    }
+
+    fn legacy_subject(&self, user: &users::Model) -> bool {
+        match self.provider.as_str() {
+            "google" => user.google_id.is_some(),
+            "azure" => user.azure_id.is_some(),
+            _ => false,
+        }
+    }
+}
+
+fn sign_in_paths(
+    providers: &[sso_providers::Model],
+    loaded_providers: &HashSet<String>,
+) -> Vec<SignInPath> {
+    providers
+        .iter()
+        .filter(|provider| provider.is_enabled)
+        .map(|provider| SignInPath {
+            provider: provider.provider.trim().to_ascii_lowercase(),
+            allowed_domains: normalize_allowed_domains(&provider.allowed_domains),
+        })
+        .filter(|path| loaded_providers.contains(&path.provider))
+        .collect()
 }
 
 struct SsoProviderSeed {
@@ -334,13 +383,6 @@ impl SsoProviderSeed {
             .map_err(|error| format!("encrypt {} SSO client secret: {error:?}", self.provider))
     }
 
-    // The proxy doesn't vouch for every email it relays (Azure sends no email_verified), so a proxy
-    // row never links accounts by email. This matches the rows Hatchery writes.
-    fn configuration(&self) -> Option<serde_json::Value> {
-        self.use_grengin_proxy
-            .then(|| serde_json::json!({ "emailLinking": EmailLinkingMode::Disabled }))
-    }
-
     fn new_row(
         &self,
         app_key: &[u8; 32],
@@ -360,7 +402,7 @@ impl SsoProviderSeed {
             is_default: Set(false),
             use_grengin_proxy: Set(self.use_grengin_proxy),
             jit_provisioning: Set(self.jit_provisioning),
-            configuration: Set(self.configuration()),
+            configuration: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
             bootstrapped_at: Set(Some(now)),
@@ -392,9 +434,6 @@ impl SsoProviderSeed {
             active.name = Set(self.name.clone());
             active.allowed_domains = Set(self.allowed_domains.clone());
             active.jit_provisioning = Set(self.jit_provisioning);
-            if self.use_grengin_proxy {
-                active.configuration = Set(self.configuration());
-            }
         }
         active.bootstrapped_at = Set(Some(now));
         Ok(active)
@@ -463,16 +502,11 @@ pub fn grengin_proxy_available_for_provider(provider: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BootstrapAction, EMPTY_VALUE, GRENGIN_PROXY_CLIENT, alternate_sign_in_providers,
-        ensure_provider_disable_keeps_admin_login, seed_for_template, signs_in_with_any,
+        BootstrapAction, EMPTY_VALUE, GRENGIN_PROXY_CLIENT, ProviderChange, SignInPath,
+        ensure_sso_change_keeps_admin_login, seed_for_template, sign_in_paths,
     };
     use crate::{
-        auth::{
-            encryption::decrypt_key,
-            error::AuthError,
-            provider_config::{EmailLinkingMode, OidcProviderConfiguration},
-            sso_provider::sso_providers_list,
-        },
+        auth::{encryption::decrypt_key, error::AuthError, sso_provider::sso_providers_list},
         models::{sso_providers, users},
     };
     use chrono::Utc;
@@ -483,84 +517,64 @@ mod tests {
     const APP_KEY: [u8; 32] = [7; 32];
 
     #[test]
-    fn only_other_enabled_and_loaded_providers_are_alternates() {
-        let google = provider_model("google", true);
-        let azure = provider_model("azure", true);
-        let okta = provider_model("okta", false);
-        let providers = [google.clone(), azure, okta];
+    fn only_enabled_and_loaded_providers_are_sign_in_paths() {
+        let google = sso_providers::Model {
+            allowed_domains: vec![" @Acme.com".to_string()],
+            ..provider_model("Google", true)
+        };
+        let providers = [
+            google,
+            provider_model("azure", true),
+            provider_model("okta", false),
+        ];
         assert_eq!(
-            alternate_sign_in_providers(
-                &providers,
-                google.id,
-                &loaded(&["google", "azure", "okta"])
-            ),
-            loaded(&["azure"])
-        );
-        assert!(
-            alternate_sign_in_providers(&providers, google.id, &loaded(&["google"])).is_empty(),
-            "a provider that failed to load is not an alternate"
+            sign_in_paths(&providers, &loaded(&["google", "okta"])),
+            vec![SignInPath {
+                provider: "google".to_string(),
+                allowed_domains: vec!["acme.com".to_string()],
+            }],
+            "azure failed to load and okta is disabled"
         );
     }
 
     #[test]
-    fn an_admin_signs_in_only_with_a_linked_identity() {
-        let azure = loaded(&["azure"]);
-        let google_only = user_with(serde_json::json!({ "google": { "subject": "g-1" } }));
-        assert!(!signs_in_with_any(&google_only, &azure));
+    fn an_admin_signs_in_only_where_their_identity_passes_the_domains() {
+        let path = |domains: &[&str]| SignInPath {
+            provider: "azure".to_string(),
+            allowed_domains: domains.iter().map(|domain| domain.to_string()).collect(),
+        };
+        let linked = |email: serde_json::Value| {
+            user_with(serde_json::json!({ "azure": { "subject": "a-1", "email": email } }))
+        };
+        let corp = linked(serde_json::json!("admin@corp.com"));
+        assert!(path(&[]).admits(&corp));
+        assert!(path(&["corp.com"]).admits(&corp));
+        assert!(!path(&["other.com"]).admits(&corp));
 
-        let both = user_with(serde_json::json!({
-            "google": { "subject": "g-1" },
-            "azure": { "subject": "a-1" }
-        }));
-        assert!(signs_in_with_any(&both, &azure));
+        let without_email = linked(serde_json::Value::Null);
+        assert!(path(&[]).admits(&without_email));
+        assert!(
+            !path(&["corp.com"]).admits(&without_email),
+            "the callback rejects a missing email when domains are set"
+        );
+
+        let google_only = user_with(serde_json::json!({ "google": { "subject": "g-1" } }));
+        assert!(!path(&[]).admits(&google_only));
 
         let legacy = users::Model {
             azure_id: Some("a-1".to_string()),
             ..user_with(serde_json::Value::Null)
         };
-        assert!(signs_in_with_any(&legacy, &azure));
-    }
-
-    #[test]
-    fn proxy_rows_from_env_never_link_by_email() {
-        let proxy = seed("google", &env_of(&[("SSO_PROXY_ENABLED", "true")]));
-        let row = proxy.new_row(&APP_KEY, Utc::now()).unwrap();
-        let Set(Some(configuration)) = row.configuration else {
-            panic!("proxy row has a configuration");
-        };
-        assert_eq!(
-            configuration,
-            serde_json::json!({ "emailLinking": "disabled" })
-        );
-        let parsed =
-            OidcProviderConfiguration::from_value_for_provider(Some(&configuration), "google")
-                .unwrap();
-        assert_eq!(parsed.email_linking, EmailLinkingMode::Disabled);
-
-        let placeholder = sso_providers::Model {
-            client_id: EMPTY_VALUE.to_string(),
-            ..provider_model("google", false)
-        };
-        let applied = proxy
-            .bootstrap_row(
-                &placeholder,
-                BootstrapAction::ApplySeed,
-                &APP_KEY,
-                Utc::now(),
-            )
-            .unwrap();
-        assert_eq!(applied.configuration, Set(Some(configuration)));
-
-        let direct = seed("google", &direct_google_env());
-        assert_eq!(
-            direct.new_row(&APP_KEY, Utc::now()).unwrap().configuration,
-            Set(None)
+        assert!(path(&[]).admits(&legacy));
+        assert!(
+            !path(&["corp.com"]).admits(&legacy),
+            "a legacy id has no email to check"
         );
     }
 
     #[tokio::test]
     #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
-    async fn disabling_a_provider_needs_an_admin_who_can_sign_in_another_way() {
+    async fn a_provider_change_needs_an_admin_who_can_still_sign_in() {
         use crate::{auth::permissions::ROLE_SUPER_ADMIN, models::roles};
         use sea_orm::{ColumnTrait, ConnectionTrait, Database, EntityTrait, QueryFilter};
 
@@ -583,9 +597,9 @@ mod tests {
         db.execute_unprepared(&format!(
             r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt", identities)
                  VALUES ('{admin}', 'active', 'admin-{admin}@example.invalid', true, false, now(), now(), now(),
-                         '{{"{first}": {{"subject": "admin"}}}}'),
+                         '{{"{first}": {{"subject": "admin", "email": "admin@corp.example"}}}}'),
                         ('{member}', 'active', 'member-{member}@example.invalid', true, false, now(), now(), now(),
-                         '{{"{second}": {{"subject": "member"}}}}');
+                         '{{"{second}": {{"subject": "member", "email": "member@corp.example"}}}}');
                INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
                  VALUES ('{admin_role}', '{admin}', '{role}', NULL, '{admin}', now(), now());"#,
             role = super_admin.id
@@ -597,25 +611,70 @@ mod tests {
         let second_provider = provider_model(&second, true);
         let providers = [first_provider.clone(), second_provider.clone()];
         let both_loaded = loaded(&[&first, &second]);
+        let disabled = |provider: &sso_providers::Model| sso_providers::Model {
+            is_enabled: false,
+            ..provider.clone()
+        };
+        let restricted = |provider: &sso_providers::Model, domain: &str| sso_providers::Model {
+            allowed_domains: vec![domain.to_string()],
+            ..provider.clone()
+        };
+        let refused = |result: Result<(), AuthError>| {
+            matches!(result, Err(AuthError::SsoProviderLockoutPrevented))
+        };
 
+        let first_off = disabled(&first_provider);
         assert!(
-            matches!(
-                ensure_provider_disable_keeps_admin_login(
+            refused(
+                ensure_sso_change_keeps_admin_login(
                     &db,
                     &providers,
-                    first_provider.id,
+                    ProviderChange::Replace(&first_off),
                     &both_loaded
                 )
-                .await,
-                Err(AuthError::SsoProviderLockoutPrevented)
+                .await
             ),
             "the only admin has no identity on the other provider; a member's doesn't count"
         );
-        assert!(
-            ensure_provider_disable_keeps_admin_login(
+        assert!(refused(
+            ensure_sso_change_keeps_admin_login(
                 &db,
                 &providers,
-                second_provider.id,
+                ProviderChange::Remove(first_provider.id),
+                &both_loaded
+            )
+            .await
+        ));
+        let first_elsewhere = restricted(&first_provider, "elsewhere.example");
+        assert!(
+            refused(
+                ensure_sso_change_keeps_admin_login(
+                    &db,
+                    &providers,
+                    ProviderChange::Replace(&first_elsewhere),
+                    &both_loaded
+                )
+                .await
+            ),
+            "the admin's email no longer passes the provider's domains"
+        );
+        let first_corp = restricted(&first_provider, "corp.example");
+        assert!(
+            ensure_sso_change_keeps_admin_login(
+                &db,
+                &providers,
+                ProviderChange::Replace(&first_corp),
+                &both_loaded
+            )
+            .await
+            .is_ok()
+        );
+        let second_off = disabled(&second_provider);
+        assert!(
+            ensure_sso_change_keeps_admin_login(
+                &db,
+                &providers,
+                ProviderChange::Replace(&second_off),
                 &both_loaded
             )
             .await
@@ -628,25 +687,24 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            ensure_provider_disable_keeps_admin_login(
+            ensure_sso_change_keeps_admin_login(
                 &db,
                 &providers,
-                first_provider.id,
+                ProviderChange::Replace(&first_off),
                 &both_loaded
             )
             .await
             .is_ok()
         );
         assert!(
-            matches!(
-                ensure_provider_disable_keeps_admin_login(
+            refused(
+                ensure_sso_change_keeps_admin_login(
                     &db,
                     &providers,
-                    first_provider.id,
+                    ProviderChange::Replace(&first_off),
                     &loaded(&[&first])
                 )
-                .await,
-                Err(AuthError::SsoProviderLockoutPrevented)
+                .await
             ),
             "the other provider failed to load"
         );
@@ -656,16 +714,17 @@ mod tests {
         ))
         .await
         .unwrap();
-        assert!(matches!(
-            ensure_provider_disable_keeps_admin_login(
+        assert!(
+            ensure_sso_change_keeps_admin_login(
                 &db,
                 &providers,
-                first_provider.id,
-                &both_loaded
+                ProviderChange::Remove(first_provider.id),
+                &loaded(&[&first])
             )
-            .await,
-            Err(AuthError::SsoProviderLockoutPrevented)
-        ));
+            .await
+            .is_ok(),
+            "no admin could sign in before the change, so there is nothing to protect"
+        );
 
         db.execute_unprepared(&format!(
             r#"DELETE FROM user_role_assignments WHERE id = '{admin_role}';
