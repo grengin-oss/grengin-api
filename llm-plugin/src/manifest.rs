@@ -455,6 +455,12 @@ pub struct UsageMapping {
     pub cached_input_tokens: Option<String>,
     #[serde(default)]
     pub cache_creation_tokens: Option<String>,
+    #[serde(default)]
+    pub cached_image_input_tokens: Option<String>,
+    #[serde(default)]
+    pub text_output_tokens: Option<String>,
+    #[serde(default)]
+    pub image_output_tokens: Option<String>,
     /// Whether the provider's input token counter already contains cache-read tokens.
     #[serde(default = "default_true")]
     pub input_tokens_include_cached: bool,
@@ -478,6 +484,9 @@ impl Default for UsageMapping {
             total_tokens: None,
             cached_input_tokens: None,
             cache_creation_tokens: None,
+            cached_image_input_tokens: None,
+            text_output_tokens: None,
+            image_output_tokens: None,
             input_tokens_include_cached: true,
             input_tokens_include_cache_creation: true,
         }
@@ -1100,6 +1109,9 @@ fn validate_usage_mapping(mapping: Option<&UsageMapping>) -> Result<(), Provider
         mapping.total_tokens.as_deref(),
         mapping.cached_input_tokens.as_deref(),
         mapping.cache_creation_tokens.as_deref(),
+        mapping.cached_image_input_tokens.as_deref(),
+        mapping.text_output_tokens.as_deref(),
+        mapping.image_output_tokens.as_deref(),
     ]
     .into_iter()
     .flatten()

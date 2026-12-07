@@ -1489,19 +1489,27 @@ mod tests {
                 .clone(),
         );
         assert_eq!(sunburst.image_cached_input_token_rate, Some(2.0));
-        let edit = crate::services::image_gen_helpers::ImageTokens {
-            text_input: 200,
+        use crate::services::image_gen_helpers::{ImageTokenRates, ImageTokens};
+        let rates = ImageTokenRates::of(Some(&sunburst));
+        let edit = ImageTokens {
+            input: 1_200,
             image_input: 1_000,
             output: 1_000,
+            image_output: 1_000,
+            ..ImageTokens::default()
+        };
+        let cached = ImageTokens {
+            cached_input: 500,
+            cached_image_input: 500,
+            ..edit
         };
         assert_eq!(
-            edit.cost(crate::services::image_gen_helpers::ImageTokenRates {
-                input: sunburst.input_token_rate,
-                output: sunburst.output_token_rate,
-                image_input: sunburst.image_input_token_rate,
-                image_output: sunburst.image_output_token_rate,
-            }),
+            edit.cost(rates),
             rust_decimal::Decimal::from_str_exact("0.039").unwrap()
+        );
+        assert_eq!(
+            cached.cost(rates),
+            rust_decimal::Decimal::from_str_exact("0.036").unwrap()
         );
     }
 }

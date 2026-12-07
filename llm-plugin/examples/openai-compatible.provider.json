@@ -305,7 +305,11 @@
           "inputTokens": "/usage/input_tokens",
           "textInputTokens": "/usage/input_tokens_details/text_tokens",
           "imageInputTokens": "/usage/input_tokens_details/image_tokens",
-          "outputTokens": "/usage/output_tokens"
+          "cachedInputTokens": "/usage/input_tokens_details/cached_tokens",
+          "cachedImageInputTokens": "/usage/input_tokens_details/cached_tokens_details/image_tokens",
+          "outputTokens": "/usage/output_tokens",
+          "textOutputTokens": "/usage/output_tokens_details/text_tokens",
+          "imageOutputTokens": "/usage/output_tokens_details/image_tokens"
         }
       }
     },
@@ -336,7 +340,11 @@
           "inputTokens": "/usage/input_tokens",
           "textInputTokens": "/usage/input_tokens_details/text_tokens",
           "imageInputTokens": "/usage/input_tokens_details/image_tokens",
-          "outputTokens": "/usage/output_tokens"
+          "cachedInputTokens": "/usage/input_tokens_details/cached_tokens",
+          "cachedImageInputTokens": "/usage/input_tokens_details/cached_tokens_details/image_tokens",
+          "outputTokens": "/usage/output_tokens",
+          "textOutputTokens": "/usage/output_tokens_details/text_tokens",
+          "imageOutputTokens": "/usage/output_tokens_details/image_tokens"
         }
       }
     },

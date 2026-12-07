@@ -381,6 +381,13 @@ impl MapperState {
                         total_tokens: optional_u32(rule, value, "totalTokens")?,
                         cached_input_tokens: optional_u32(rule, value, "cachedInputTokens")?,
                         cache_creation_tokens: optional_u32(rule, value, "cacheCreationTokens")?,
+                        cached_image_input_tokens: optional_u32(
+                            rule,
+                            value,
+                            "cachedImageInputTokens",
+                        )?,
+                        text_output_tokens: optional_u32(rule, value, "textOutputTokens")?,
+                        image_output_tokens: optional_u32(rule, value, "imageOutputTokens")?,
                     },
                     rule.input_tokens_include_cached,
                     rule.input_tokens_include_cache_creation,

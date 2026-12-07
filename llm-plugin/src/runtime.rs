@@ -2019,6 +2019,12 @@ fn map_usage(root: &Value, mapping: &UsageMapping) -> Result<TokenUsage, Provide
             total_tokens: mapped_u32(root, mapping.total_tokens.as_deref()),
             cached_input_tokens: mapped_u32(root, mapping.cached_input_tokens.as_deref()),
             cache_creation_tokens: mapped_u32(root, mapping.cache_creation_tokens.as_deref()),
+            cached_image_input_tokens: mapped_u32(
+                root,
+                mapping.cached_image_input_tokens.as_deref(),
+            ),
+            text_output_tokens: mapped_u32(root, mapping.text_output_tokens.as_deref()),
+            image_output_tokens: mapped_u32(root, mapping.image_output_tokens.as_deref()),
         },
         mapping.input_tokens_include_cached,
         mapping.input_tokens_include_cache_creation,
@@ -2034,6 +2040,46 @@ fn mapped_u32(root: &Value, pointer: Option<&str>) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+
+    #[test]
+    fn image_usage_maps_cached_image_and_output_details() {
+        let mapping: crate::manifest::UsageMapping = serde_json::from_value(json!({
+            "inputTokens": "/usage/input_tokens",
+            "imageInputTokens": "/usage/input_tokens_details/image_tokens",
+            "cachedInputTokens": "/usage/input_tokens_details/cached_tokens",
+            "cachedImageInputTokens": "/usage/input_tokens_details/cached_tokens_details/image_tokens",
+            "outputTokens": "/usage/output_tokens",
+            "textOutputTokens": "/usage/output_tokens_details/text_tokens",
+            "imageOutputTokens": "/usage/output_tokens_details/image_tokens"
+        }))
+        .unwrap();
+        let usage = super::map_usage(
+            &json!({"usage": {
+                "input_tokens": 1200,
+                "input_tokens_details": {"image_tokens": 1000, "cached_tokens": 700,
+                    "cached_tokens_details": {"image_tokens": 500}},
+                "output_tokens": 100,
+                "output_tokens_details": {"text_tokens": 10, "image_tokens": 90}
+            }}),
+            &mapping,
+        )
+        .unwrap();
+        assert_eq!(usage.input_tokens, Some(1200));
+        assert_eq!(usage.image_input_tokens, Some(1000));
+        assert_eq!(usage.cached_input_tokens, Some(700));
+        assert_eq!(usage.cached_image_input_tokens, Some(500));
+        assert_eq!(usage.output_tokens, Some(100));
+        assert_eq!(usage.text_output_tokens, Some(10));
+        assert_eq!(usage.image_output_tokens, Some(90));
+
+        let older = super::map_usage(
+            &json!({"usage": {"input_tokens": 12, "output_tokens": 100}}),
+            &mapping,
+        )
+        .unwrap();
+        assert_eq!(older.cached_image_input_tokens, None);
+        assert_eq!(older.image_output_tokens, None);
+    }
 
     #[test]
     fn image_responses_stop_at_the_requested_count_and_share_one_byte_budget() {

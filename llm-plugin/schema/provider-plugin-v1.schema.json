@@ -1406,6 +1406,13 @@
           ],
           "default": null
         },
+        "cachedImageInputTokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "cachedInputTokens": {
           "type": [
             "string",
@@ -1414,6 +1421,13 @@
           "default": null
         },
         "imageInputTokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "imageOutputTokens": {
           "type": [
             "string",
             "null"
@@ -1437,13 +1451,6 @@
           "type": "boolean",
           "default": true
         },
-        "reasoningOutputTokens": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
         "outputTokens": {
           "type": [
             "string",
@@ -1451,7 +1458,21 @@
           ],
           "default": null
         },
+        "reasoningOutputTokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "textInputTokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "textOutputTokens": {
           "type": [
             "string",
             "null"
