@@ -202,7 +202,7 @@ pub struct AppState {
     pub share_rate_limiter: crate::services::share_access::ShareRateLimiter,
     pub share_fork_slots: Arc<tokio::sync::Semaphore>,
     pub share_index_slots: Arc<tokio::sync::Semaphore>,
-    pub oidc_providers: RwLock<HashMap<String, OidcProviderRuntime>>,
+    pub(crate) oidc_providers: RwLock<OidcProviderCache>,
     // False when startup skipped the SSO load (schema behind); SSO changes then wait for a restart.
     pub oidc_providers_loaded: bool,
     pub req_client: ReqwestClient,
@@ -230,6 +230,48 @@ pub struct OidcProviderRuntime {
     pub jit_provisioning: bool,
     pub configuration: OidcProviderConfiguration,
     pub azure_public_client: Option<AzurePublicClientConfig>,
+}
+
+#[derive(Default)]
+pub(crate) struct OidcProviderCache {
+    runtimes: HashMap<String, OidcProviderRuntime>,
+    // Unlike a runtime's revision, this still records a change after the old name is removed.
+    generation: u64,
+}
+
+impl OidcProviderCache {
+    pub(crate) fn apply_change(&mut self, updates: Vec<(String, Option<OidcProviderRuntime>)>) {
+        self.generation = self.generation.wrapping_add(1);
+        for (provider, runtime) in updates {
+            match runtime {
+                Some(runtime) => self.runtimes.insert(provider, runtime),
+                None => self.runtimes.remove(&provider),
+            };
+        }
+    }
+
+    fn finish_refresh(
+        &mut self,
+        generation: u64,
+        provider: String,
+        runtime: Option<OidcProviderRuntime>,
+    ) {
+        // Scope the snapshot to the period before the database read and client rebuild.
+        if self.generation != generation {
+            return;
+        }
+        let current = self.runtimes.get(&provider);
+        match (current, runtime) {
+            (Some(current), Some(runtime)) if current.revision <= runtime.revision => {
+                self.runtimes.insert(provider, runtime);
+            }
+            // Creation also uses refresh_oidc_client. Fence changes in presence in either
+            // direction, without invalidating unrelated ordinary key refreshes.
+            (None, Some(runtime)) => self.apply_change(vec![(provider, Some(runtime))]),
+            (Some(_), None) => self.apply_change(vec![(provider, None)]),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -346,7 +388,7 @@ impl AppState {
         crate::services::grengin_grant::GrenginGrant::attach_database(database.clone());
         let state = Self {
             database,
-            oidc_providers: RwLock::new(HashMap::new()),
+            oidc_providers: RwLock::new(OidcProviderCache::default()),
             oidc_providers_loaded: !schema_behind,
             req_client,
             sso_client,
@@ -379,7 +421,7 @@ impl AppState {
         let (notification_hub, _) = broadcast::channel(16);
         Arc::new(Self {
             database,
-            oidc_providers: RwLock::new(HashMap::new()),
+            oidc_providers: RwLock::new(OidcProviderCache::default()),
             oidc_providers_loaded: true,
             discovery_catalog: DiscoveryCatalog::new(req_client.clone(), "http://127.0.0.1:9")
                 .expect("test discovery catalog"),
@@ -402,6 +444,7 @@ impl AppState {
         self.oidc_providers
             .read()
             .await
+            .runtimes
             .iter()
             .filter(|(_, runtime)| runtime.is_enabled)
             .map(|(provider, _)| provider.clone())
@@ -510,6 +553,7 @@ impl AppState {
 
     pub async fn refresh_oidc_client(&self, provider: &AuthProvider) -> Result<(), Error> {
         let provider = provider.trim().to_ascii_lowercase();
+        let generation = self.oidc_providers.read().await.generation;
         let model = sso_providers::Entity::find()
             .filter(sso_providers::Column::Provider.eq(&provider))
             .one(&self.database)
@@ -519,20 +563,10 @@ impl AppState {
             Some(model) => Some(self.build_oidc_provider_runtime(&model).await?),
             None => None,
         };
-        let mut installed = self.oidc_providers.write().await;
-        match runtime {
-            Some(runtime) => {
-                let newer_installed = installed
-                    .get(&provider)
-                    .is_some_and(|current| current.revision > runtime.revision);
-                if !newer_installed {
-                    installed.insert(provider, runtime);
-                }
-            }
-            None => {
-                installed.remove(&provider);
-            }
-        }
+        self.oidc_providers
+            .write()
+            .await
+            .finish_refresh(generation, provider, runtime);
         Ok(())
     }
 
@@ -540,6 +574,7 @@ impl AppState {
         self.oidc_providers
             .read()
             .await
+            .runtimes
             .get(&provider.trim().to_ascii_lowercase())
             .cloned()
     }
@@ -564,7 +599,7 @@ impl AppState {
                 }
             }
         }
-        *self.oidc_providers.write().await = runtimes;
+        self.oidc_providers.write().await.runtimes = runtimes;
         Ok(())
     }
 
@@ -798,11 +833,78 @@ fn interrupt_older_streams(
 #[cfg(test)]
 mod tests {
     use super::{
-        StreamCancel, StreamRegistry, generating_in, interrupt_older_streams, register_stream,
+        OidcProviderCache, OidcProviderRuntime, StreamCancel, StreamRegistry, generating_in,
+        interrupt_older_streams, register_stream,
     };
     use crate::models::messages::StopReason;
     use std::{collections::HashMap, sync::Arc};
     use uuid::Uuid;
+
+    fn oidc_runtime(revision: i64, is_enabled: bool) -> OidcProviderRuntime {
+        OidcProviderRuntime {
+            revision: chrono::DateTime::from_timestamp(revision, 0).unwrap(),
+            client: None,
+            azure_multitenant_validation: None,
+            redirect_url: String::new(),
+            allowed_domains: Vec::new(),
+            is_enabled,
+            use_grengin_proxy: false,
+            jit_provisioning: false,
+            configuration: Default::default(),
+            azure_public_client: None,
+        }
+    }
+
+    #[test]
+    fn oidc_cache_keeps_the_old_provider_name_removed() {
+        let mut cache = OidcProviderCache::default();
+        let old = oidc_runtime(1, true);
+        cache.apply_change(vec![("old".to_owned(), Some(old.clone()))]);
+        let before_rename = cache.generation;
+        cache.apply_change(vec![
+            ("old".to_owned(), None),
+            ("new".to_owned(), Some(oidc_runtime(2, true))),
+        ]);
+
+        cache.finish_refresh(before_rename, "old".to_owned(), Some(old));
+        assert!(!cache.runtimes.contains_key("old"));
+        assert!(cache.runtimes["new"].is_enabled);
+    }
+
+    #[test]
+    fn oidc_cache_ignores_absence_observed_before_creation() {
+        let mut cache = OidcProviderCache::default();
+        let before_creation = cache.generation;
+        cache.finish_refresh(
+            before_creation,
+            "provider".to_owned(),
+            Some(oidc_runtime(1, false)),
+        );
+
+        cache.finish_refresh(before_creation, "provider".to_owned(), None);
+        assert!(!cache.runtimes["provider"].is_enabled);
+    }
+
+    #[test]
+    fn oidc_cache_refreshes_current_keys_without_reverting_same_revision_policy() {
+        let mut cache = OidcProviderCache::default();
+        cache.apply_change(vec![("provider".to_owned(), Some(oidc_runtime(1, true)))]);
+        let before_disable = cache.generation;
+        cache.apply_change(vec![("provider".to_owned(), Some(oidc_runtime(1, false)))]);
+        cache.finish_refresh(
+            before_disable,
+            "provider".to_owned(),
+            Some(oidc_runtime(1, true)),
+        );
+        assert!(!cache.runtimes["provider"].is_enabled);
+
+        let generation = cache.generation;
+        let mut latest = oidc_runtime(1, false);
+        latest.allowed_domains.push("example.com".to_owned());
+        cache.finish_refresh(generation, "provider".to_owned(), Some(latest));
+        assert_eq!(cache.runtimes["provider"].allowed_domains, ["example.com"]);
+        assert_eq!(cache.generation, generation);
+    }
 
     #[test]
     fn unrelated_conversations_do_not_invalidate_a_generating_snapshot() {
