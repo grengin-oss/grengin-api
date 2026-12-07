@@ -512,24 +512,26 @@ impl AppState {
             .filter(sso_providers::Column::Provider.eq(&provider))
             .one(&self.database)
             .await?;
-        let runtime = match model.as_ref() {
-            Some(model) => self.build_oidc_provider_runtime(model).await.map(Some),
-            None => Ok(None),
+        // A failed rebuild (JWKS or discovery briefly down) keeps the working client.
+        let runtime = match model {
+            Some(model) => Some(self.build_oidc_provider_runtime(&model).await?),
+            None => None,
         };
-        let mut runtimes = self.oidc_providers.write().await;
-        match runtime {
-            Ok(Some(runtime)) => {
-                runtimes.insert(provider, runtime);
-            }
-            Ok(None) => {
-                runtimes.remove(&provider);
-            }
-            Err(error) => {
-                runtimes.remove(&provider);
-                return Err(error);
-            }
-        }
+        self.install_oidc_runtimes(vec![(provider, runtime)]).await;
         Ok(())
+    }
+
+    pub async fn install_oidc_runtimes(
+        &self,
+        runtimes: Vec<(String, Option<OidcProviderRuntime>)>,
+    ) {
+        let mut installed = self.oidc_providers.write().await;
+        for (provider, runtime) in runtimes {
+            match runtime {
+                Some(runtime) => installed.insert(provider, runtime),
+                None => installed.remove(&provider),
+            };
+        }
     }
 
     pub async fn oidc_provider(&self, provider: &str) -> Option<OidcProviderRuntime> {
@@ -564,7 +566,7 @@ impl AppState {
         Ok(())
     }
 
-    async fn build_oidc_provider_runtime(
+    pub async fn build_oidc_provider_runtime(
         &self,
         model: &sso_providers::Model,
     ) -> Result<OidcProviderRuntime, Error> {

@@ -1,22 +1,40 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::dto::deployment::DeploymentHealth;
+use crate::{
+    dto::deployment::{DeploymentHealth, NotReadyReason},
+    state::AppState,
+};
 use sea_orm::DatabaseConnection;
 
-pub async fn load_deployment_health(db: &DatabaseConnection) -> DeploymentHealth {
+pub async fn load_deployment_health(app_state: &AppState) -> DeploymentHealth {
+    let db = &app_state.database;
     let expected = migration::migration_head();
     let applied = migration::applied_migration_head(db).await;
-    let ready = matches!(&applied, Ok(Some(head)) if head == expected);
     if let Err(error) = &applied {
         eprintln!("migration health lookup failed: {error}");
     }
-
+    let not_ready = not_ready_reason(migrations_behind(db).await, app_state.oidc_providers_loaded);
     DeploymentHealth {
-        status: if ready { "Okay" } else { "Degraded" },
+        status: if not_ready.is_none() {
+            "Okay"
+        } else {
+            "Degraded"
+        },
         version: env!("CARGO_PKG_VERSION"),
         migration_head: applied.ok().flatten(),
         expected_migration_head: expected,
+        not_ready,
+    }
+}
+
+fn not_ready_reason(migrations_behind: bool, sso_loaded: bool) -> Option<NotReadyReason> {
+    if migrations_behind {
+        Some(NotReadyReason::MigrationsPending)
+    } else if !sso_loaded {
+        Some(NotReadyReason::RestartRequired)
+    } else {
+        None
     }
 }
 
@@ -32,25 +50,24 @@ pub async fn migrations_behind(db: &DatabaseConnection) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::DeploymentHealth;
+    use super::{NotReadyReason, not_ready_reason};
 
     #[test]
-    fn readiness_requires_the_applied_and_expected_heads_to_match() {
-        let expected = migration::migration_head();
-        let ready = DeploymentHealth {
-            status: "Okay",
-            version: env!("CARGO_PKG_VERSION"),
-            migration_head: Some(expected.to_string()),
-            expected_migration_head: expected,
-        };
-        let stale = DeploymentHealth {
-            status: "Degraded",
-            version: env!("CARGO_PKG_VERSION"),
-            migration_head: Some("m_old".to_string()),
-            expected_migration_head: expected,
-        };
-
-        assert!(ready.is_ready());
-        assert!(!stale.is_ready());
+    fn ready_only_with_every_migration_applied_and_sso_loaded_at_startup() {
+        assert_eq!(not_ready_reason(false, true), None);
+        assert_eq!(
+            not_ready_reason(true, true),
+            Some(NotReadyReason::MigrationsPending),
+            "any unapplied migration, not only the newest"
+        );
+        assert_eq!(
+            not_ready_reason(true, false),
+            Some(NotReadyReason::MigrationsPending)
+        );
+        assert_eq!(
+            not_ready_reason(false, false),
+            Some(NotReadyReason::RestartRequired),
+            "migrated in place after startup skipped SSO"
+        );
     }
 }
