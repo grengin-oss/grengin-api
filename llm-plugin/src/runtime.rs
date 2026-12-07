@@ -2019,6 +2019,18 @@ fn select_array<'a>(
 }
 
 fn map_usage(root: &Value, mapping: &UsageMapping) -> Result<TokenUsage, ProviderError> {
+    let output_tokens = crate::sse::with_added_tokens(
+        mapped_u32(root, mapping.output_tokens.as_deref()),
+        mapped_u32(root, mapping.reasoning_output_tokens.as_deref()),
+    )?;
+    let text_output_tokens = mapped_u32(root, mapping.text_output_tokens.as_deref());
+    let image_output_tokens = match mapping.image_output_tokens.as_deref() {
+        // Like the gateway: an OpenAI-style image response without the split generated only
+        // image tokens, but Gemini output with no IMAGE entry is text.
+        Some(pointer) => mapped_u32(root, Some(pointer))
+            .or_else(|| output_tokens?.checked_sub(text_output_tokens.unwrap_or(0))),
+        None => image_modality_tokens(root, &mapping.image_output_details),
+    };
     crate::sse::normalize_token_usage(
         TokenUsage {
             input_tokens: crate::sse::with_added_tokens(
@@ -2028,10 +2040,7 @@ fn map_usage(root: &Value, mapping: &UsageMapping) -> Result<TokenUsage, Provide
             text_input_tokens: mapped_u32(root, mapping.text_input_tokens.as_deref()),
             image_input_tokens: mapped_u32(root, mapping.image_input_tokens.as_deref())
                 .or_else(|| image_modality_tokens(root, &mapping.image_input_details)),
-            output_tokens: crate::sse::with_added_tokens(
-                mapped_u32(root, mapping.output_tokens.as_deref()),
-                mapped_u32(root, mapping.reasoning_output_tokens.as_deref()),
-            )?,
+            output_tokens,
             total_tokens: mapped_u32(root, mapping.total_tokens.as_deref()),
             cached_input_tokens: mapped_u32(root, mapping.cached_input_tokens.as_deref()),
             cache_creation_tokens: mapped_u32(root, mapping.cache_creation_tokens.as_deref()),
@@ -2040,9 +2049,8 @@ fn map_usage(root: &Value, mapping: &UsageMapping) -> Result<TokenUsage, Provide
                 mapping.cached_image_input_tokens.as_deref(),
             )
             .or_else(|| image_modality_tokens(root, &mapping.cached_image_input_details)),
-            text_output_tokens: mapped_u32(root, mapping.text_output_tokens.as_deref()),
-            image_output_tokens: mapped_u32(root, mapping.image_output_tokens.as_deref())
-                .or_else(|| image_modality_tokens(root, &mapping.image_output_details)),
+            text_output_tokens,
+            image_output_tokens,
         },
         mapping.input_tokens_include_cached,
         mapping.input_tokens_include_cache_creation,
@@ -2115,6 +2123,11 @@ mod tests {
         }));
         assert_eq!(grounded.image_input_tokens, Some(30));
         assert_eq!(grounded.image_output_tokens, None, "no IMAGE entry");
+        let text_only = usage(json!({"promptTokenCount": 10, "candidatesTokenCount": 40}));
+        assert_eq!(
+            text_only.image_output_tokens, None,
+            "no details: billed as text, not as image output"
+        );
 
         let malformed = usage(json!({
             "promptTokenCount": 10, "candidatesTokenCount": 10,
@@ -2189,7 +2202,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(older.cached_image_input_tokens, None);
-        assert_eq!(older.image_output_tokens, None);
+        assert_eq!(
+            older.image_output_tokens,
+            Some(100),
+            "without the split every output token is an image token"
+        );
+        let text_split = super::map_usage(
+            &json!({"usage": {"input_tokens": 12, "output_tokens": 100,
+                "output_tokens_details": {"text_tokens": 10}}}),
+            &mapping,
+        )
+        .unwrap();
+        assert_eq!(text_split.image_output_tokens, Some(90));
     }
 
     #[test]

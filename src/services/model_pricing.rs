@@ -107,14 +107,17 @@ impl ModelPricing {
     }
 }
 
+// No real request costs near $10M. A catalog typo stays recordable even summed over a long reply:
+// usage_logs.cost_usd is NUMERIC(20, 10), under $10B per row.
+const REQUEST_MAX_MICRODOLLARS: i64 = 10_000_000_000_000;
+
 // The gateway wallet's arithmetic: whole microdollars per million tokens, each request rounded up.
 pub fn wallet_cost<const N: usize>(parts: [(u32, Option<f64>); N]) -> Decimal {
-    let numerator: u128 = parts
-        .into_iter()
-        .map(|(tokens, rate)| u128::from(tokens) * microdollars_per_million(rate))
-        .sum();
-    let microdollars = numerator.div_ceil(1_000_000);
-    i64::try_from(microdollars).map_or(Decimal::MAX, |value| Decimal::new(value, 6))
+    let numerator = parts.into_iter().fold(0u128, |total, (tokens, rate)| {
+        total.saturating_add(u128::from(tokens).saturating_mul(microdollars_per_million(rate)))
+    });
+    let microdollars = i64::try_from(numerator.div_ceil(1_000_000)).unwrap_or(i64::MAX);
+    Decimal::new(microdollars.min(REQUEST_MAX_MICRODOLLARS), 6)
 }
 
 fn microdollars_per_million(rate: Option<f64>) -> u128 {
@@ -261,6 +264,24 @@ mod tests {
         assert_eq!(
             cache_only.cost(&usage(1_000, 300, 200, 0)),
             Decimal::from_str("0.0013").unwrap()
+        );
+    }
+
+    #[test]
+    fn absurd_rates_cap_each_request_without_overflowing() {
+        for rate in [1e30, f64::MAX, 1e9] {
+            assert_eq!(
+                wallet_cost([(u32::MAX, Some(rate)), (u32::MAX, Some(rate))]),
+                Decimal::from(10_000_000)
+            );
+        }
+        assert_eq!(
+            wallet_cost([(2_000_000, Some(5_000_000.0))]),
+            Decimal::from(10_000_000)
+        );
+        assert_eq!(
+            wallet_cost([(1_000_000, Some(9_999_999.0))]),
+            Decimal::from(9_999_999)
         );
     }
 
