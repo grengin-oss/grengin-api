@@ -461,6 +461,18 @@ pub struct UsageMapping {
     pub text_output_tokens: Option<String>,
     #[serde(default)]
     pub image_output_tokens: Option<String>,
+    /// Prompt tokens the provider adds for its own tools (Gemini `toolUsePromptTokenCount`),
+    /// billed as input but not counted in the input counter.
+    #[serde(default)]
+    pub tool_use_input_tokens: Option<String>,
+    /// Pointers to `[{"modality": "IMAGE", "tokenCount": n}]` arrays (Gemini `*TokensDetails`).
+    /// Their IMAGE entries are the image tokens when the matching pointer above is unmapped.
+    #[serde(default)]
+    pub image_input_details: Vec<String>,
+    #[serde(default)]
+    pub cached_image_input_details: Vec<String>,
+    #[serde(default)]
+    pub image_output_details: Vec<String>,
     /// Whether the provider's input token counter already contains cache-read tokens.
     #[serde(default = "default_true")]
     pub input_tokens_include_cached: bool,
@@ -487,6 +499,10 @@ impl Default for UsageMapping {
             cached_image_input_tokens: None,
             text_output_tokens: None,
             image_output_tokens: None,
+            tool_use_input_tokens: None,
+            image_input_details: Vec::new(),
+            cached_image_input_details: Vec::new(),
+            image_output_details: Vec::new(),
             input_tokens_include_cached: true,
             input_tokens_include_cache_creation: true,
         }
@@ -1112,10 +1128,18 @@ fn validate_usage_mapping(mapping: Option<&UsageMapping>) -> Result<(), Provider
         mapping.cached_image_input_tokens.as_deref(),
         mapping.text_output_tokens.as_deref(),
         mapping.image_output_tokens.as_deref(),
+        mapping.tool_use_input_tokens.as_deref(),
     ]
     .into_iter()
     .flatten()
-    {
+    .chain(
+        mapping
+            .image_input_details
+            .iter()
+            .chain(&mapping.cached_image_input_details)
+            .chain(&mapping.image_output_details)
+            .map(String::as_str),
+    ) {
         validate_pointer(pointer)?;
     }
     Ok(())

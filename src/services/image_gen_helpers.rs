@@ -10,8 +10,15 @@ use uuid::Uuid;
 
 use crate::{
     dto::models::ModelInfo,
-    models::files::{self, FileUploadStatus},
-    services::file_storage::{FileWrite, StorageCategory, read_model_bytes, store_file_bytes},
+    models::{
+        files::{self, FileUploadStatus},
+        messages,
+    },
+    services::{
+        file_storage::{FileWrite, StorageCategory, read_model_bytes, store_file_bytes},
+        model_pricing::wallet_cost,
+        reply_ledger::charge_unsaved_reply,
+    },
     state::SharedState,
 };
 
@@ -76,9 +83,7 @@ impl ImageTokens {
         }
     }
 
-    // Mirrors the Grengin wallet (grengin-website workers/src/services/pricing.ts calculateCost):
-    // the same buckets and rate fallbacks, integer microdollar rates, total rounded up to a
-    // microdollar, so department spend equals what the wallet charged.
+    // Mirrors the wallet's calculateCost (grengin-website pricing.ts): same buckets and fallbacks.
     pub fn cost(self, rates: ImageTokenRates) -> Decimal {
         let cached_image = self
             .cached_image_input
@@ -105,12 +110,7 @@ impl ImageTokens {
             ),
             (image_output, rates.image_output.or(rates.output)),
         ];
-        let numerator: u128 = parts
-            .into_iter()
-            .map(|(tokens, rate)| u128::from(tokens) * microdollars_per_million(rate))
-            .sum();
-        let microdollars = numerator.div_ceil(1_000_000);
-        i64::try_from(microdollars).map_or(Decimal::MAX, |value| Decimal::new(value, 6))
+        wallet_cost(parts)
     }
 
     pub fn total_input(self) -> i32 {
@@ -122,14 +122,25 @@ impl ImageTokens {
     }
 }
 
-fn microdollars_per_million(rate: Option<f64>) -> u128 {
-    rate.filter(|rate| rate.is_finite() && *rate > 0.0)
-        .map_or(0, |rate| (rate * 1_000_000.0).round() as u128)
-}
-
 pub struct SavedImage {
     pub file_id: Uuid,
     pub content_type: String,
+}
+
+// A failure after the provider billed the request still carries what it billed.
+#[derive(Debug)]
+pub struct ImageGenFailure {
+    pub error: anyhow::Error,
+    pub billed: Option<ImageTokens>,
+}
+
+impl From<anyhow::Error> for ImageGenFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            billed: None,
+        }
+    }
 }
 
 pub async fn generate_and_save(
@@ -141,7 +152,7 @@ pub async fn generate_and_save(
     prompt: &str,
     input_file_ids: &[Uuid],
     count: u8,
-) -> anyhow::Result<(Vec<SavedImage>, ImageTokens)> {
+) -> Result<(Vec<SavedImage>, ImageTokens), ImageGenFailure> {
     let input_images = load_input_images(app_state, user_id, input_file_ids).await?;
     let generator = provider
         .images()
@@ -157,11 +168,12 @@ pub async fn generate_and_save(
             options: serde_json::Value::Null,
         })
         .await
-        .map_err(|error| {
-            anyhow!(
+        .map_err(|error| ImageGenFailure {
+            error: anyhow!(
                 "provider image request failed ({})",
                 crate::services::provider_chat::provider_error_class(&error)
-            )
+            ),
+            billed: error.billed_usage().map(ImageTokens::from_usage),
         })?;
     let tokens = ImageTokens::from_usage(&response.usage.unwrap_or_default());
     let results = response.images;
@@ -195,7 +207,10 @@ pub async fn generate_and_save(
             },
         )
         .await
-        .map_err(|error| anyhow!("save generated image: {error:?}"))?;
+        .map_err(|error| ImageGenFailure {
+            error: anyhow!("save generated image: {error:?}"),
+            billed: Some(tokens),
+        })?;
 
         saved.push(SavedImage {
             file_id,
@@ -203,6 +218,33 @@ pub async fn generate_and_save(
         });
     }
     Ok((saved, tokens))
+}
+
+// Records the spend of an image request that produced no message, as the wallet charged it.
+pub async fn charge_failed_image(
+    app_state: &SharedState,
+    user_id: Uuid,
+    provider_key: &str,
+    model: &str,
+    tokens: ImageTokens,
+    rates: ImageTokenRates,
+) {
+    let cost = tokens.cost(rates);
+    if cost <= Decimal::ZERO {
+        return;
+    }
+    let (input, output) = (tokens.total_input(), tokens.total_output());
+    let reply = messages::ActiveModel {
+        id: sea_orm::ActiveValue::Set(Uuid::new_v4()),
+        model_provider: sea_orm::ActiveValue::Set(provider_key.to_string()),
+        model_name: sea_orm::ActiveValue::Set(model.to_string()),
+        request_tokens: sea_orm::ActiveValue::Set(input),
+        response_tokens: sea_orm::ActiveValue::Set(output),
+        total_tokens: sea_orm::ActiveValue::Set(input.saturating_add(output)),
+        cost: sea_orm::ActiveValue::Set(cost),
+        ..Default::default()
+    };
+    charge_unsaved_reply(&app_state.database, user_id, &reply).await;
 }
 
 async fn load_input_images(

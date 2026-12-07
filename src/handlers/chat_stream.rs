@@ -79,7 +79,7 @@ use crate::{
         system_prompts,
     },
     services::{
-        image_gen_helpers::{ImageTokenRates, generate_and_save},
+        image_gen_helpers::{ImageTokenRates, charge_failed_image, generate_and_save},
         model_pricing::ModelPricing,
         models_cache::get_model_info_cached,
     },
@@ -1432,7 +1432,12 @@ pub async fn handle_chat_stream(
                     };
                     yield Event::default().event(ChatStreamEvents::StreamFinished.to_string()).data(finished.to_string());
                 }
-                Err(e) => {
+                Err(failure) => {
+                    if let Some(tokens) = failure.billed {
+                        charge_failed_image(&app_state, claims.user_id, &provider, &model_name, tokens, image_rates).await;
+                        refresh_spender_budget(&app_state, claims.user_id).await;
+                    }
+                    let e = failure.error;
                     eprintln!("image gen error: {e:#}");
                     let err_str = e.to_string();
                     let stream_err = if err_str.contains(" 429 ") {

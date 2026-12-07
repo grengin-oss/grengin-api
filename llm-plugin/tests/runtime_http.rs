@@ -1529,6 +1529,68 @@ async fn ignores_non_image_parts_in_mixed_provider_responses() {
 }
 
 #[tokio::test]
+async fn a_billed_image_response_without_images_still_reports_its_usage() {
+    let operations = |usage: Value| {
+        json!({
+            "imageGeneration": {
+                "method": "POST",
+                "path": "models/${request.model}:generateContent",
+                "bodyEncoding": "json",
+                "body": {"prompt": {"$get": "request.prompt"}},
+                "response": {
+                    "bodyEncoding": "json",
+                    "imagesPointer": "/candidates/0/content/parts",
+                    "base64Pointer": "/inlineData/data",
+                    "mediaTypePointer": "/inlineData/mimeType",
+                    "usage": usage
+                }
+            }
+        })
+    };
+    let declined = json!({
+        "candidates": [{"content": {"parts": [{"text": "I can't draw that."}]}}],
+        "usageMetadata": {"promptTokenCount": 300, "candidatesTokenCount": 50, "thoughtsTokenCount": 400}
+    });
+    let (base_url, _) = serve(vec![MockResponse::json("200 OK", &declined)]).await;
+    let billed = provider(
+        base_url,
+        json!({"imageGeneration": true}),
+        operations(json!({
+            "inputTokens": "/usageMetadata/promptTokenCount",
+            "outputTokens": "/usageMetadata/candidatesTokenCount",
+            "reasoningOutputTokens": "/usageMetadata/thoughtsTokenCount"
+        })),
+    );
+    let error = billed
+        .images()
+        .unwrap()
+        .generate(image_request(1))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no images"), "{error}");
+    assert!(!error.is_retryable());
+    let usage = error
+        .billed_usage()
+        .expect("the provider billed the request");
+    assert_eq!(usage.input_tokens, Some(300));
+    assert_eq!(usage.output_tokens, Some(450));
+
+    let (base_url, _) = serve(vec![MockResponse::json("200 OK", &declined)]).await;
+    let unmapped = provider(
+        base_url,
+        json!({"imageGeneration": true}),
+        operations(json!({})),
+    );
+    let error = unmapped
+        .images()
+        .unwrap()
+        .generate(image_request(1))
+        .await
+        .unwrap_err();
+    assert!(error.billed_usage().is_none(), "no usage was reported");
+}
+
+#[tokio::test]
 async fn rejects_image_counts_the_provider_did_not_honour() {
     let response = json!({"data": [{"b64_json": "AQID"}]});
     let (base_url, _) = serve(vec![MockResponse::json("200 OK", &response)]).await;

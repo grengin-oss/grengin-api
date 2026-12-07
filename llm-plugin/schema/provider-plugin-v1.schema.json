@@ -1406,6 +1406,13 @@
           ],
           "default": null
         },
+        "cachedImageInputDetails": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
         "cachedImageInputTokens": {
           "type": [
             "string",
@@ -1420,12 +1427,27 @@
           ],
           "default": null
         },
+        "imageInputDetails": {
+          "description": "Pointers to `[{\"modality\": \"IMAGE\", \"tokenCount\": n}]` arrays (Gemini `*TokensDetails`).\nTheir IMAGE entries are the image tokens when the matching pointer above is unmapped.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
         "imageInputTokens": {
           "type": [
             "string",
             "null"
           ],
           "default": null
+        },
+        "imageOutputDetails": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
         },
         "imageOutputTokens": {
           "type": [
@@ -1473,6 +1495,14 @@
           "default": null
         },
         "textOutputTokens": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "toolUseInputTokens": {
+          "description": "Prompt tokens the provider adds for its own tools (Gemini `toolUsePromptTokenCount`),\nbilled as input but not counted in the input counter.",
           "type": [
             "string",
             "null"

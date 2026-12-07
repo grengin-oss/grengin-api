@@ -1055,11 +1055,31 @@ impl DeclarativeProvider {
         bytes: &[u8],
     ) -> Result<ImageResult, ProviderError> {
         let root: Value = serde_json::from_slice(bytes)?;
-        let items = select_array(
-            &root,
-            operation.response.images_pointer.as_deref(),
-            "images",
-        )?;
+        let usage = operation
+            .response
+            .usage
+            .as_ref()
+            .map(|usage| map_usage(&root, usage))
+            .transpose()?;
+        match self.decode_images(operation, expected_count, &root).await {
+            Ok(images) => Ok(ImageResult { images, usage }),
+            Err(error) => Err(match usage {
+                Some(usage) if usage != TokenUsage::default() => ProviderError::Billed {
+                    usage,
+                    error: Box::new(error),
+                },
+                _ => error,
+            }),
+        }
+    }
+
+    async fn decode_images(
+        &self,
+        operation: &ImageOperation,
+        expected_count: u8,
+        root: &Value,
+    ) -> Result<Vec<GeneratedImage>, ProviderError> {
+        let items = select_array(root, operation.response.images_pointer.as_deref(), "images")?;
         let mut budget =
             ImageBudget::new(expected_count, self.response_limit_for(&operation.request));
         let mut images = Vec::new();
@@ -1159,15 +1179,7 @@ impl DeclarativeProvider {
                 images.len()
             )));
         }
-        Ok(ImageResult {
-            images,
-            usage: operation
-                .response
-                .usage
-                .as_ref()
-                .map(|usage| map_usage(&root, usage))
-                .transpose()?,
-        })
+        Ok(images)
     }
 }
 
@@ -2009,10 +2021,14 @@ fn select_array<'a>(
 fn map_usage(root: &Value, mapping: &UsageMapping) -> Result<TokenUsage, ProviderError> {
     crate::sse::normalize_token_usage(
         TokenUsage {
-            input_tokens: mapped_u32(root, mapping.input_tokens.as_deref()),
+            input_tokens: crate::sse::with_added_tokens(
+                mapped_u32(root, mapping.input_tokens.as_deref()),
+                mapped_u32(root, mapping.tool_use_input_tokens.as_deref()),
+            )?,
             text_input_tokens: mapped_u32(root, mapping.text_input_tokens.as_deref()),
-            image_input_tokens: mapped_u32(root, mapping.image_input_tokens.as_deref()),
-            output_tokens: crate::sse::with_reasoning_output(
+            image_input_tokens: mapped_u32(root, mapping.image_input_tokens.as_deref())
+                .or_else(|| image_modality_tokens(root, &mapping.image_input_details)),
+            output_tokens: crate::sse::with_added_tokens(
                 mapped_u32(root, mapping.output_tokens.as_deref()),
                 mapped_u32(root, mapping.reasoning_output_tokens.as_deref()),
             )?,
@@ -2022,13 +2038,34 @@ fn map_usage(root: &Value, mapping: &UsageMapping) -> Result<TokenUsage, Provide
             cached_image_input_tokens: mapped_u32(
                 root,
                 mapping.cached_image_input_tokens.as_deref(),
-            ),
+            )
+            .or_else(|| image_modality_tokens(root, &mapping.cached_image_input_details)),
             text_output_tokens: mapped_u32(root, mapping.text_output_tokens.as_deref()),
-            image_output_tokens: mapped_u32(root, mapping.image_output_tokens.as_deref()),
+            image_output_tokens: mapped_u32(root, mapping.image_output_tokens.as_deref())
+                .or_else(|| image_modality_tokens(root, &mapping.image_output_details)),
         },
         mapping.input_tokens_include_cached,
         mapping.input_tokens_include_cache_creation,
     )
+}
+
+// Like the gateway: a details array counts only if all its IMAGE entries carry a token count.
+fn image_modality_tokens(root: &Value, pointers: &[String]) -> Option<u32> {
+    let per_array = pointers.iter().map(|pointer| {
+        let images = select(root, pointer)?
+            .as_array()?
+            .iter()
+            .filter(|entry| entry.get("modality").and_then(Value::as_str) == Some("IMAGE"))
+            .map(|entry| entry.get("tokenCount").and_then(crate::sse::value_to_u32))
+            .collect::<Option<Vec<_>>>()?;
+        (!images.is_empty()).then(|| images.into_iter().try_fold(0u32, u32::checked_add))?
+    });
+    per_array
+        .flatten()
+        .try_fold(None, |total: Option<u32>, tokens| {
+            total.unwrap_or(0).checked_add(tokens).map(Some)
+        })
+        .flatten()
 }
 
 fn mapped_u32(root: &Value, pointer: Option<&str>) -> Option<u32> {
@@ -2040,6 +2077,80 @@ fn mapped_u32(root: &Value, pointer: Option<&str>) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+
+    #[test]
+    fn gemini_image_tokens_come_from_the_modality_details() {
+        let mapping: crate::manifest::UsageMapping = serde_json::from_value(json!({
+            "inputTokens": "/usageMetadata/promptTokenCount",
+            "toolUseInputTokens": "/usageMetadata/toolUsePromptTokenCount",
+            "outputTokens": "/usageMetadata/candidatesTokenCount",
+            "reasoningOutputTokens": "/usageMetadata/thoughtsTokenCount",
+            "cachedInputTokens": "/usageMetadata/cachedContentTokenCount",
+            "imageInputDetails": ["/usageMetadata/promptTokensDetails", "/usageMetadata/toolUsePromptTokensDetails"],
+            "cachedImageInputDetails": ["/usageMetadata/cacheTokensDetails"],
+            "imageOutputDetails": ["/usageMetadata/candidatesTokensDetails"]
+        }))
+        .unwrap();
+        let usage = |metadata: Value| {
+            super::map_usage(&json!({ "usageMetadata": metadata }), &mapping).unwrap()
+        };
+        let edit = usage(json!({
+            "promptTokenCount": 1400, "candidatesTokenCount": 1290, "thoughtsTokenCount": 400,
+            "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 120}, {"modality": "IMAGE", "tokenCount": 1280}],
+            "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 1120}, {"modality": "TEXT", "tokenCount": 170}]
+        }));
+        assert_eq!(edit.image_input_tokens, Some(1280));
+        assert_eq!(edit.image_output_tokens, Some(1120));
+        assert_eq!(
+            edit.output_tokens,
+            Some(1690),
+            "thoughts and text stay at the text rate"
+        );
+        assert_eq!(edit.cached_image_input_tokens, None);
+
+        let grounded = usage(json!({
+            "promptTokenCount": 100, "toolUsePromptTokenCount": 50, "candidatesTokenCount": 10,
+            "toolUsePromptTokensDetails": [{"modality": "IMAGE", "tokenCount": 30}],
+            "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 10}]
+        }));
+        assert_eq!(grounded.image_input_tokens, Some(30));
+        assert_eq!(grounded.image_output_tokens, None, "no IMAGE entry");
+
+        let malformed = usage(json!({
+            "promptTokenCount": 10, "candidatesTokenCount": 10,
+            "candidatesTokensDetails": [{"modality": "IMAGE"}]
+        }));
+        assert_eq!(
+            malformed.image_output_tokens, None,
+            "an IMAGE entry without a count"
+        );
+    }
+
+    #[test]
+    fn gemini_tool_use_prompt_tokens_are_billed_as_input() {
+        let mapping: crate::manifest::UsageMapping = serde_json::from_value(json!({
+            "inputTokens": "/usageMetadata/promptTokenCount",
+            "toolUseInputTokens": "/usageMetadata/toolUsePromptTokenCount",
+            "outputTokens": "/usageMetadata/candidatesTokenCount",
+            "reasoningOutputTokens": "/usageMetadata/thoughtsTokenCount"
+        }))
+        .unwrap();
+        let usage = |metadata: Value| {
+            super::map_usage(&json!({ "usageMetadata": metadata }), &mapping).unwrap()
+        };
+        let grounded = usage(
+            json!({"promptTokenCount": 190000, "toolUsePromptTokenCount": 15000,
+            "candidatesTokenCount": 2000, "thoughtsTokenCount": 1000}),
+        );
+        assert_eq!(
+            grounded.input_tokens,
+            Some(205_000),
+            "the tier is chosen on 205K, like the wallet"
+        );
+        assert_eq!(grounded.output_tokens, Some(3_000));
+        let plain = usage(json!({"promptTokenCount": 1000, "candidatesTokenCount": 500}));
+        assert_eq!(plain.input_tokens, Some(1_000));
+    }
 
     #[test]
     fn image_usage_maps_cached_image_and_output_details() {

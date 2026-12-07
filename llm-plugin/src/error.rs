@@ -52,6 +52,13 @@ pub enum ProviderError {
 
     #[error("{0}")]
     NonReplayable(Box<ProviderError>),
+
+    // The provider accepted and billed the request, then its response couldn't be used.
+    #[error("{error}")]
+    Billed {
+        usage: crate::TokenUsage,
+        error: Box<ProviderError>,
+    },
 }
 
 impl ProviderError {
@@ -59,10 +66,18 @@ impl ProviderError {
     /// `is_retryable()` on the original error to preserve dispatch guarantees.
     pub fn underlying(&self) -> &Self {
         let mut error = self;
-        while let Self::NonReplayable(inner) = error {
+        while let Self::NonReplayable(inner) | Self::Billed { error: inner, .. } = error {
             error = inner;
         }
         error
+    }
+
+    pub fn billed_usage(&self) -> Option<&crate::TokenUsage> {
+        match self {
+            Self::Billed { usage, .. } => Some(usage),
+            Self::NonReplayable(inner) => inner.billed_usage(),
+            _ => None,
+        }
     }
 
     /// Whether retrying the same request could plausibly succeed.
@@ -88,7 +103,8 @@ impl ProviderError {
             | Self::PaymentRequired
             | Self::Cancelled
             | Self::ResponseTooLarge
-            | Self::NonReplayable(_) => false,
+            | Self::NonReplayable(_)
+            | Self::Billed { .. } => false,
         }
     }
 
