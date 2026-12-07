@@ -648,6 +648,9 @@ struct CatalogModel {
     output_per_million_microdollars: i64,
     cached_input_per_million_microdollars: Option<i64>,
     cache_creation_per_million_microdollars: Option<i64>,
+    image_input_per_million_microdollars: Option<i64>,
+    image_cached_input_per_million_microdollars: Option<i64>,
+    image_output_per_million_microdollars: Option<i64>,
     #[serde(default)]
     pricing_tiers: Option<Value>,
 }
@@ -720,6 +723,9 @@ fn catalog_models(
                 || [
                     model.cached_input_per_million_microdollars,
                     model.cache_creation_per_million_microdollars,
+                    model.image_input_per_million_microdollars,
+                    model.image_cached_input_per_million_microdollars,
+                    model.image_output_per_million_microdollars,
                 ]
                 .into_iter()
                 .flatten()
@@ -797,10 +803,22 @@ fn catalog_models(
                 metadata["pricingTiers"] = gateway_pricing_tiers(tiers);
             }
             if model_type == ProviderModelType::ImageGenerator {
-                // The gateway publishes base tariffs only. Do not price image inputs as free
-                // or substitute a native provider's tariff for the workspace tariff.
-                metadata["imageInputTokenRate"] = json!(input_rate);
-                metadata["imageOutputTokenRate"] = json!(output_rate);
+                // Price images exactly as the wallet settles them: the published image tariff,
+                // else the base tariff, never free and never the native provider's tariff.
+                let per_token = |rate: Option<i64>, base: f64| {
+                    rate.map_or(base, |rate| rate as f64 / 1_000_000.0)
+                };
+                metadata["imageInputTokenRate"] = json!(per_token(
+                    model.image_input_per_million_microdollars,
+                    input_rate
+                ));
+                metadata["imageOutputTokenRate"] = json!(per_token(
+                    model.image_output_per_million_microdollars,
+                    output_rate
+                ));
+                if let Some(rate) = model.image_cached_input_per_million_microdollars {
+                    metadata["imageCachedInputTokenRate"] = json!(rate as f64 / 1_000_000.0);
+                }
             }
             if let Some(native_model) = native_model {
                 for field in [
@@ -1423,6 +1441,67 @@ mod tests {
             !models
                 .iter()
                 .any(|model| model.id.as_str() == "qwen/invalid")
+        );
+    }
+
+    #[test]
+    fn gateway_image_tariffs_price_grengin_images_like_the_wallet() {
+        let model = |id: &str| {
+            json!({"id":format!("openai/{id}"),"native_model_id":id,"name":id,"capability":"image","status":"available",
+            "input_per_million_microdollars":5_000_000,"output_per_million_microdollars":30_000_000,
+            "cached_input_per_million_microdollars":1_250_000,"image_input_per_million_microdollars":8_000_000,
+            "image_cached_input_per_million_microdollars":2_000_000,"image_output_per_million_microdollars":30_000_000})
+        };
+        let mut invalid = model("invalid");
+        invalid["image_output_per_million_microdollars"] = json!(-1);
+        let catalog = json!({"providers":[{"id":"openai","status":"available","models":[model("sunburst"), invalid]}]});
+        let mut openai = ProviderManifestV1::from_json(include_bytes!(
+            "../../llm-plugin/examples/openai-compatible.provider.json"
+        ))
+        .unwrap();
+        openai.id = "openai".into();
+        openai.models = ["sunburst", "invalid"]
+            .map(|id| {
+                serde_json::from_value(json!({"id":id,"name":id,"modelType":"image_generator",
+                    "capabilities":{"imageGeneration":true}}))
+                .unwrap()
+            })
+            .into();
+        let openai = prepare_native_manifest("openai", openai).unwrap();
+        let manifests = BTreeMap::from([("openai".into(), &openai)]);
+        let models = catalog_models(
+            serde_json::from_value(catalog).unwrap(),
+            &manifests,
+            &declared(),
+        )
+        .unwrap();
+        assert!(
+            !models
+                .iter()
+                .any(|model| model.id.as_str() == "openai/invalid")
+        );
+        let sunburst = crate::services::provider_models::to_model_info(
+            "grengin",
+            models
+                .iter()
+                .find(|model| model.id.as_str() == "openai/sunburst")
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(sunburst.image_cached_input_token_rate, Some(2.0));
+        let edit = crate::services::image_gen_helpers::ImageTokens {
+            text_input: 200,
+            image_input: 1_000,
+            output: 1_000,
+        };
+        assert_eq!(
+            edit.cost(crate::services::image_gen_helpers::ImageTokenRates {
+                input: sunburst.input_token_rate,
+                output: sunburst.output_token_rate,
+                image_input: sunburst.image_input_token_rate,
+                image_output: sunburst.image_output_token_rate,
+            }),
+            rust_decimal::Decimal::from_str_exact("0.039").unwrap()
         );
     }
 }
