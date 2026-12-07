@@ -314,9 +314,11 @@ impl AppState {
         )
         .await
         .map_err(ConfigError::Custom)?;
-        if migrations_behind(&database).await {
+        // Booting lets /health report Degraded; the SSO tables may lack this build's columns.
+        let schema_behind = migrations_behind(&database).await;
+        if schema_behind {
             eprintln!(
-                "SSO bootstrap skipped: database migrations are behind this build; run grengin-migrate up and restart"
+                "SSO sign-in disabled: database migrations are behind this build; run grengin-migrate up and restart"
             );
         } else {
             bootstrap_sso_providers_from_env(&database, &settings.auth.app_key)
@@ -352,7 +354,9 @@ impl AppState {
             live_models_cache: LiveModelsCache::new(),
             discovery_catalog,
         };
-        state.reload_oidc_providers().await?;
+        if !schema_behind {
+            state.reload_oidc_providers().await?;
+        }
         let _ = state.load_mcp_servers_from_db().await;
         let _ = crate::services::provider_runtime::load_enabled_providers(&state)
             .await
