@@ -219,6 +219,8 @@ pub struct AppState {
 
 #[derive(Clone)]
 pub struct OidcProviderRuntime {
+    // The row's updatedAt: a slow rebuild must not replace a newer runtime.
+    pub revision: DateTime<Utc>,
     pub client: Option<AuthProtocolClient>,
     pub azure_multitenant_validation: Option<AzureMultitenantValidation>,
     pub redirect_url: String,
@@ -517,21 +519,21 @@ impl AppState {
             Some(model) => Some(self.build_oidc_provider_runtime(&model).await?),
             None => None,
         };
-        self.install_oidc_runtimes(vec![(provider, runtime)]).await;
-        Ok(())
-    }
-
-    pub async fn install_oidc_runtimes(
-        &self,
-        runtimes: Vec<(String, Option<OidcProviderRuntime>)>,
-    ) {
         let mut installed = self.oidc_providers.write().await;
-        for (provider, runtime) in runtimes {
-            match runtime {
-                Some(runtime) => installed.insert(provider, runtime),
-                None => installed.remove(&provider),
-            };
+        match runtime {
+            Some(runtime) => {
+                let newer_installed = installed
+                    .get(&provider)
+                    .is_some_and(|current| current.revision > runtime.revision);
+                if !newer_installed {
+                    installed.insert(provider, runtime);
+                }
+            }
+            None => {
+                installed.remove(&provider);
+            }
         }
+        Ok(())
     }
 
     pub async fn oidc_provider(&self, provider: &str) -> Option<OidcProviderRuntime> {
@@ -647,6 +649,7 @@ impl AppState {
             }
         };
         Ok(OidcProviderRuntime {
+            revision: model.updated_at,
             client,
             azure_multitenant_validation,
             redirect_url: model.redirect_url.clone(),
