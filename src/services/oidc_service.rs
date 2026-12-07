@@ -154,6 +154,7 @@ fn merged_identities(
     provider: &str,
     subject: &str,
     email: Option<&str>,
+    email_verified: bool,
 ) -> Option<serde_json::Value> {
     let mut map = existing.clone();
     map.insert(
@@ -161,6 +162,7 @@ fn merged_identities(
         users::ProviderIdentity {
             subject: subject.to_string(),
             email: email.map(str::to_string),
+            email_verified: Some(email_verified),
             linked_at: Some(Utc::now()),
         },
     );
@@ -381,9 +383,7 @@ struct SsoLogin<'a> {
     email_linking: &'a EmailLinkingMode,
     jit_provisioning: bool,
     proxy_assertion: bool,
-    // The proxy omits email_verified when it can't vouch for an address (Azure, non-authoritative
-    // Google). That still passes the domain checks above, but claiming an account by email needs
-    // an explicit `true`.
+    // Claiming an account by email needs the proxy's explicit `true`; older proxies omit the claim.
     email_link_verified: bool,
 }
 
@@ -397,7 +397,13 @@ impl SsoLogin<'_> {
     }
 
     fn identities_with(&self, existing: &users::IdentityMap) -> Option<serde_json::Value> {
-        merged_identities(existing, self.provider, self.subject, self.email)
+        merged_identities(
+            existing,
+            self.provider,
+            self.subject,
+            self.email,
+            self.email_verified,
+        )
     }
 }
 
@@ -1206,12 +1212,18 @@ mod tests {
 
     #[test]
     fn identity_merge_replaces_only_the_same_provider() {
-        let first = merged_identities(&users::IdentityMap::new(), "okta", "old-subject", None)
-            .expect("first identity map");
+        let first = merged_identities(
+            &users::IdentityMap::new(),
+            "okta",
+            "old-subject",
+            None,
+            true,
+        )
+        .expect("first identity map");
         let first: users::IdentityMap =
             serde_json::from_value(first).expect("parsed first identity map");
-        let second =
-            merged_identities(&first, "OKTA", "new-subject", None).expect("second identity map");
+        let second = merged_identities(&first, "OKTA", "new-subject", None, true)
+            .expect("second identity map");
         let second: users::IdentityMap =
             serde_json::from_value(second).expect("parsed second identity map");
 

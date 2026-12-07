@@ -21,10 +21,8 @@ use crate::{
     models::sso_providers,
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
-        sso_seed::{
-            EMPTY_VALUE, ProviderChange, ensure_sso_change_keeps_admin_login,
-            grengin_proxy_available_for_provider,
-        },
+        sso_provider_change::{LockedSsoProviders, ProviderChange},
+        sso_seed::{EMPTY_VALUE, grengin_proxy_available_for_provider},
         sso_validation::{
             build_draft_config, config_hash, grengin_proxy_config_hash, has_sensitive_changes,
             issue_validation_token, issue_validation_token_for_hash, normalize_allowed_domains,
@@ -41,7 +39,6 @@ use chrono::Utc;
 use reqwest::{StatusCode, Url};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter,
-    QuerySelect, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -455,31 +452,11 @@ pub async fn delete_sso_provider_by_id(
             Some(provider_id),
         )
         .await?;
-    let transaction = app_state.database.begin().await.map_err(|error| {
-        eprintln!("SSO delete transaction start failed: {error}");
-        AuthError::DbTimeout
-    })?;
-    let providers = sso_providers::Entity::find()
-        .lock_exclusive()
-        .all(&transaction)
-        .await
-        .map_err(|error| {
-            eprintln!("SSO provider lock failed: {error}");
-            AuthError::DbTimeout
-        })?;
-    let model = providers
-        .iter()
-        .find(|provider| provider.id == provider_id)
-        .cloned()
+    let locked = LockedSsoProviders::lock(&app_state).await?;
+    let model = locked
+        .find(provider_id)
         .ok_or(AuthError::ResourceNotFound)?;
     let provider = model.provider.clone();
-    ensure_sso_change_keeps_admin_login(
-        &transaction,
-        &providers,
-        ProviderChange::Remove(provider_id),
-        &app_state.loaded_enabled_oidc_providers().await,
-    )
-    .await?;
     let mut active_model = model.into_active_model();
     active_model.client_id = Set("<empty>".to_string());
     active_model.client_secret = Set("<empty>".to_string());
@@ -487,14 +464,16 @@ pub async fn delete_sso_provider_by_id(
     active_model.is_default = Set(false);
     active_model.is_enabled = Set(false);
     active_model.tenant_id = Set(None);
-    active_model.update(&transaction).await.map_err(|e| {
-        eprintln!("Db get one error: {}", e);
-        AuthError::DbTimeout
-    })?;
-    transaction.commit().await.map_err(|error| {
-        eprintln!("SSO delete transaction commit failed: {error}");
-        AuthError::DbTimeout
-    })?;
+    active_model
+        .update(locked.transaction())
+        .await
+        .map_err(|e| {
+            eprintln!("Db get one error: {}", e);
+            AuthError::DbTimeout
+        })?;
+    locked
+        .commit(&app_state, ProviderChange::Remove(provider_id))
+        .await?;
     app_state
         .refresh_oidc_client(&provider)
         .await
@@ -532,23 +511,8 @@ pub async fn update_sso_provider_by_id(
             Some(provider_id),
         )
         .await?;
-    let transaction = app_state.database.begin().await.map_err(|error| {
-        eprintln!("SSO update transaction start failed: {error}");
-        AuthError::DbTimeout
-    })?;
-    let providers = sso_providers::Entity::find()
-        .lock_exclusive()
-        .all(&transaction)
-        .await
-        .map_err(|error| {
-            eprintln!("SSO provider lock failed: {error}");
-            AuthError::DbTimeout
-        })?;
-    let model = providers
-        .iter()
-        .find(|provider| provider.id == provider_id)
-        .cloned()
-        .ok_or(AuthError::DbNotFound)?;
+    let locked = LockedSsoProviders::lock(&app_state).await?;
+    let model = locked.find(provider_id).ok_or(AuthError::DbNotFound)?;
     let original_provider = model.provider.clone();
     let draft = build_draft_config(
         &app_state,
@@ -633,21 +597,16 @@ pub async fn update_sso_provider_by_id(
         ));
     }
     active_model.updated_at = Set(Utc::now());
-    let updated_model = active_model.update(&transaction).await.map_err(|e| {
-        eprintln!("Db update error {:?}", e);
-        AuthError::DbTimeout
-    })?;
-    ensure_sso_change_keeps_admin_login(
-        &transaction,
-        &providers,
-        ProviderChange::Replace(&updated_model),
-        &app_state.loaded_enabled_oidc_providers().await,
-    )
-    .await?;
-    transaction.commit().await.map_err(|error| {
-        eprintln!("SSO update transaction commit failed: {error}");
-        AuthError::DbTimeout
-    })?;
+    let updated_model = active_model
+        .update(locked.transaction())
+        .await
+        .map_err(|e| {
+            eprintln!("Db update error {:?}", e);
+            AuthError::DbTimeout
+        })?;
+    locked
+        .commit(&app_state, ProviderChange::Replace(&updated_model))
+        .await?;
     if original_provider != updated_model.provider {
         app_state
             .refresh_oidc_client(&original_provider)
@@ -774,22 +733,9 @@ pub async fn quick_setup_grengin_proxy(
         )
         .await?;
 
-    let transaction = app_state.database.begin().await.map_err(|error| {
-        eprintln!("SSO proxy setup transaction start failed: {error}");
-        AuthError::DbTimeout
-    })?;
-    let providers = sso_providers::Entity::find()
-        .lock_exclusive()
-        .all(&transaction)
-        .await
-        .map_err(|error| {
-            eprintln!("SSO provider lock failed: {error}");
-            AuthError::DbTimeout
-        })?;
-    let model = providers
-        .iter()
-        .find(|provider| provider.id == provider_id)
-        .cloned()
+    let locked = LockedSsoProviders::lock(&app_state).await?;
+    let model = locked
+        .find(provider_id)
         .ok_or(AuthError::ResourceNotFound)?;
 
     let (proxy_redirect_url, tenant_id, allowed_domains) =
@@ -832,21 +778,13 @@ pub async fn quick_setup_grengin_proxy(
         active.tenant_id = Set(Some(tid.clone()));
     }
 
-    let saved = active.update(&transaction).await.map_err(|e| {
+    let saved = active.update(locked.transaction()).await.map_err(|e| {
         eprintln!("db update error: {e:?}");
         AuthError::DbTimeout
     })?;
-    ensure_sso_change_keeps_admin_login(
-        &transaction,
-        &providers,
-        ProviderChange::Replace(&saved),
-        &app_state.loaded_enabled_oidc_providers().await,
-    )
-    .await?;
-    transaction.commit().await.map_err(|error| {
-        eprintln!("SSO proxy setup transaction commit failed: {error}");
-        AuthError::DbTimeout
-    })?;
+    locked
+        .commit(&app_state, ProviderChange::Replace(&saved))
+        .await?;
 
     app_state
         .refresh_oidc_client(&saved.provider)

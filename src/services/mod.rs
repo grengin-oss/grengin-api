@@ -94,6 +94,7 @@ pub mod share_access;
 pub mod skill_access;
 pub mod skills_helpers;
 pub mod sso_egress;
+pub mod sso_provider_change;
 #[cfg(test)]
 mod sso_proxy_tests;
 pub mod sso_seed;

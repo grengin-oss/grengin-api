@@ -23,7 +23,10 @@ use crate::{
     services::owner_bootstrap::ensure_bootstrap_super_admin,
     services::reply_feed::ReplyFeed,
     services::sso_egress::SsoHttpClient,
-    services::{deployment_health::migrations_behind, sso_seed::bootstrap_sso_providers_from_env},
+    services::{
+        deployment_health::migrations_behind, sso_seed::bootstrap_sso_providers_from_env,
+        sso_validation::normalize_allowed_domains,
+    },
 };
 use anyhow::Error;
 use chrono::{DateTime, Utc};
@@ -200,6 +203,8 @@ pub struct AppState {
     pub share_fork_slots: Arc<tokio::sync::Semaphore>,
     pub share_index_slots: Arc<tokio::sync::Semaphore>,
     pub oidc_providers: RwLock<HashMap<String, OidcProviderRuntime>>,
+    // False when startup skipped the SSO load (schema behind); SSO changes then wait for a restart.
+    pub oidc_providers_loaded: bool,
     pub req_client: ReqwestClient,
     pub sso_client: SsoHttpClient,
     pub settings: Settings,
@@ -340,6 +345,7 @@ impl AppState {
         let state = Self {
             database,
             oidc_providers: RwLock::new(HashMap::new()),
+            oidc_providers_loaded: !schema_behind,
             req_client,
             sso_client,
             settings,
@@ -372,6 +378,7 @@ impl AppState {
         Arc::new(Self {
             database,
             oidc_providers: RwLock::new(HashMap::new()),
+            oidc_providers_loaded: true,
             discovery_catalog: DiscoveryCatalog::new(req_client.clone(), "http://127.0.0.1:9")
                 .expect("test discovery catalog"),
             req_client,
@@ -641,7 +648,7 @@ impl AppState {
             client,
             azure_multitenant_validation,
             redirect_url: model.redirect_url.clone(),
-            allowed_domains: model.allowed_domains.clone(),
+            allowed_domains: normalize_allowed_domains(&model.allowed_domains),
             is_enabled: model.is_enabled,
             use_grengin_proxy: model.use_grengin_proxy,
             jit_provisioning: model.jit_provisioning,

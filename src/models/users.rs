@@ -15,6 +15,9 @@ pub struct ProviderIdentity {
     pub subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    // Whether the provider verified `email` at the last sign-in; absent on older links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_at: Option<DateTime<Utc>>,
 }

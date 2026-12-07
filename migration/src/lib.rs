@@ -111,6 +111,24 @@ where
         .map(|row| row.map(|migration| migration.version))
 }
 
+// Any migration of this build that hasn't run, wherever it sorts: branch builds can skip one.
+pub async fn has_unapplied_migrations<C>(db: &C) -> Result<bool, DbErr>
+where
+    C: ConnectionTrait,
+{
+    use sea_orm_migration::{sea_orm::EntityTrait, seaql_migrations};
+
+    let applied = seaql_migrations::Entity::find()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|migration| migration.version)
+        .collect::<std::collections::HashSet<_>>();
+    Ok(Migrator::migrations()
+        .iter()
+        .any(|migration| !applied.contains(migration.name())))
+}
+
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
