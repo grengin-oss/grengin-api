@@ -76,10 +76,8 @@ impl ImageTokens {
             image_input,
             cached_image_input: usage.cached_image_input_tokens.unwrap_or(0),
             output,
-            // An image response without output details generated only image tokens.
-            image_output: usage
-                .image_output_tokens
-                .unwrap_or_else(|| output.saturating_sub(usage.text_output_tokens.unwrap_or(0))),
+            // The plugin runtime decides, like the gateway, when unsplit output is all image.
+            image_output: usage.image_output_tokens.unwrap_or(0),
         }
     }
 
@@ -360,13 +358,9 @@ mod tests {
                 image_input: 1_000,
                 cached_image_input: 500,
                 output: 100,
-                image_output: 100,
+                image_output: 0,
             },
-            "without output details every output token is an image token"
-        );
-        assert_eq!(
-            ImageTokens::from_usage(&usage((Some(10), None))).image_output,
-            90
+            "Gemini text with no IMAGE entry is billed at the text rate"
         );
         assert_eq!(
             ImageTokens::from_usage(&usage((Some(10), Some(70)))).image_output,
