@@ -646,6 +646,8 @@ struct CatalogModel {
     status: String,
     input_per_million_microdollars: i64,
     output_per_million_microdollars: i64,
+    cached_input_per_million_microdollars: Option<i64>,
+    cache_creation_per_million_microdollars: Option<i64>,
     #[serde(default)]
     pricing_tiers: Option<Value>,
 }
@@ -715,6 +717,13 @@ fn catalog_models(
             if model.status != "available"
                 || model.input_per_million_microdollars < 0
                 || model.output_per_million_microdollars < 0
+                || [
+                    model.cached_input_per_million_microdollars,
+                    model.cache_creation_per_million_microdollars,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|rate| rate < 0)
             {
                 continue;
             }
@@ -774,6 +783,12 @@ fn catalog_models(
                 "inputPerMillionMicrodollars": model.input_per_million_microdollars,
                 "outputPerMillionMicrodollars": model.output_per_million_microdollars,
             });
+            if let Some(rate) = model.cached_input_per_million_microdollars {
+                metadata["cachedInputTokenRate"] = json!(rate as f64 / 1_000_000.0);
+            }
+            if let Some(rate) = model.cache_creation_per_million_microdollars {
+                metadata["cacheCreationTokenRate"] = json!(rate as f64 / 1_000_000.0);
+            }
             if let Some(tiers) = model
                 .pricing_tiers
                 .as_ref()
@@ -1338,11 +1353,21 @@ mod tests {
             json!({"id":format!("qwen/{id}"),"native_model_id":id,"name":id,"capability":"text","status":"available",
             "input_per_million_microdollars":8_000_000,"output_per_million_microdollars":40_000_000,"pricing_tiers":tiers})
         };
+        let mut tiered = model(
+            "tiered",
+            json!([{"above_input_tokens":272_000,"input_per_million_microdollars":16_000_000,
+                "output_per_million_microdollars":60_000_000,"cached_input_per_million_microdollars":800_000,
+                "cache_creation_per_million_microdollars":20_000_000}]),
+        );
+        tiered["cached_input_per_million_microdollars"] = json!(400_000);
+        tiered["cache_creation_per_million_microdollars"] = json!(10_000_000);
+        let mut invalid = model("invalid", Value::Null);
+        invalid["cache_creation_per_million_microdollars"] = json!(-1);
         let catalog = json!({"providers":[{"id":"qwen","status":"available","models":[
-            model("tiered", json!([{"above_input_tokens":272_000,"input_per_million_microdollars":16_000_000,
-                "output_per_million_microdollars":60_000_000,"cached_input_per_million_microdollars":800_000}])),
+            tiered,
             model("broken", json!({"above_input_tokens":272_000})),
-            model("flat", Value::Null)
+            model("flat", Value::Null),
+            invalid
         ]}]});
         let mut qwen = ProviderManifestV1::from_json(include_bytes!(
             "../../llm-plugin/examples/openai.provider.json"
@@ -1367,6 +1392,21 @@ mod tests {
             pricing.input_output_cost(300_000, 1_000),
             rust_decimal::Decimal::from_str_exact("4.86").unwrap()
         );
+        let usage = |input| crate::services::chat_usage::UsageTotals {
+            input,
+            cached_input: 100_000,
+            cache_creation: 50_000,
+            output: 1_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            pricing.cost(&usage(200_000)),
+            rust_decimal::Decimal::from_str_exact("0.98").unwrap()
+        );
+        assert_eq!(
+            pricing.cost(&usage(300_000)),
+            rust_decimal::Decimal::from_str_exact("3.54").unwrap()
+        );
         assert!(crate::services::model_pricing::tiers_valid(
             &tiered.pricing_tiers,
             true
@@ -1375,6 +1415,14 @@ mod tests {
             &info("qwen/broken").pricing_tiers,
             true
         ));
-        assert!(info("qwen/flat").pricing_tiers.is_empty());
+        let flat = info("qwen/flat");
+        assert!(flat.pricing_tiers.is_empty());
+        assert!(flat.cached_input_token_rate.is_none());
+        assert!(flat.cache_creation_token_rate.is_none());
+        assert!(
+            !models
+                .iter()
+                .any(|model| model.id.as_str() == "qwen/invalid")
+        );
     }
 }
