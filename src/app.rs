@@ -37,7 +37,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 async fn sample_root(
     State(app_state): State<SharedState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let health = load_deployment_health(&app_state.database).await;
+    let health = load_deployment_health(&app_state).await;
     let status = if health.is_ready() {
         StatusCode::OK
     } else {

@@ -25,8 +25,9 @@ use crate::{
         sso_seed::{EMPTY_VALUE, grengin_proxy_available_for_provider},
         sso_validation::{
             build_draft_config, config_hash, grengin_proxy_config_hash, has_sensitive_changes,
-            issue_validation_token, issue_validation_token_for_hash, normalize_allowed_domains,
-            validate_grengin_proxy, validate_sso_draft, validate_validation_token,
+            issue_validation_token, issue_validation_token_for_hash, leaves_grengin_proxy,
+            normalize_allowed_domains, validate_grengin_proxy, validate_sso_draft,
+            validate_validation_token,
         },
     },
     state::SharedState,
@@ -456,13 +457,13 @@ pub async fn delete_sso_provider_by_id(
     let model = locked
         .find(provider_id)
         .ok_or(AuthError::ResourceNotFound)?;
-    let provider = model.provider.clone();
     let mut active_model = model.into_active_model();
     active_model.client_id = Set("<empty>".to_string());
     active_model.client_secret = Set("<empty>".to_string());
     active_model.updated_at = Set(Utc::now());
     active_model.is_default = Set(false);
     active_model.is_enabled = Set(false);
+    active_model.use_grengin_proxy = Set(false);
     active_model.tenant_id = Set(None);
     active_model
         .update(locked.transaction())
@@ -474,13 +475,6 @@ pub async fn delete_sso_provider_by_id(
     locked
         .commit(&app_state, ProviderChange::Remove(provider_id))
         .await?;
-    app_state
-        .refresh_oidc_client(&provider)
-        .await
-        .map_err(|error| {
-            eprintln!("OIDC provider fallback refresh failed: {error:?}");
-            AuthError::ServiceTemporarilyUnavailable
-        })?;
     Ok((StatusCode::OK, "Deleted successfully"))
 }
 
@@ -513,7 +507,11 @@ pub async fn update_sso_provider_by_id(
         .await?;
     let locked = LockedSsoProviders::lock(&app_state).await?;
     let model = locked.find(provider_id).ok_or(AuthError::DbNotFound)?;
-    let original_provider = model.provider.clone();
+    let leaving_proxy = leaves_grengin_proxy(
+        &model,
+        req.client_id.as_deref(),
+        req.client_secret.as_deref(),
+    )?;
     let draft = build_draft_config(
         &app_state,
         &model,
@@ -541,6 +539,9 @@ pub async fn update_sso_provider_by_id(
     }
 
     let mut active_model = model.into_active_model();
+    if leaving_proxy {
+        active_model.use_grengin_proxy = Set(false);
+    }
     if req.provider.is_some() {
         active_model.provider = Set(draft.provider.clone());
     }
@@ -607,22 +608,6 @@ pub async fn update_sso_provider_by_id(
     locked
         .commit(&app_state, ProviderChange::Replace(&updated_model))
         .await?;
-    if original_provider != updated_model.provider {
-        app_state
-            .refresh_oidc_client(&original_provider)
-            .await
-            .map_err(|error| {
-                eprintln!("Previous OIDC provider cache refresh failed: {error:?}");
-                AuthError::ServiceTemporarilyUnavailable
-            })?;
-    }
-    app_state
-        .refresh_oidc_client(&updated_model.provider)
-        .await
-        .map_err(|error| {
-            eprintln!("OIDC provider cache refresh failed: {error:?}");
-            AuthError::ServiceTemporarilyUnavailable
-        })?;
     let response = provider_response(&app_state, updated_model);
     Ok((StatusCode::OK, Json(response)))
 }
@@ -785,15 +770,6 @@ pub async fn quick_setup_grengin_proxy(
     locked
         .commit(&app_state, ProviderChange::Replace(&saved))
         .await?;
-
-    app_state
-        .refresh_oidc_client(&saved.provider)
-        .await
-        .map_err(|error| {
-            eprintln!("OIDC proxy provider cache refresh failed: {error:?}");
-            AuthError::ServiceTemporarilyUnavailable
-        })?;
-
     Ok(StatusCode::OK)
 }
 

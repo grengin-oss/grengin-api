@@ -14,7 +14,7 @@ use crate::{
         authorization::AuthorizationService, oidc_service::ensure_email_domain_allowed,
         sso_validation::normalize_allowed_domains,
     },
-    state::AppState,
+    state::{AppState, OidcProviderRuntime},
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
@@ -23,12 +23,32 @@ use sea_orm::{
 use std::collections::HashSet;
 use uuid::Uuid;
 
+#[derive(Clone, Copy)]
 pub enum ProviderChange<'a> {
     Remove(Uuid),
     Replace(&'a sso_providers::Model),
 }
 
 impl ProviderChange<'_> {
+    // The providers whose runtime the change rebuilds: a renamed provider frees its old name.
+    fn provider_names(&self, providers: &[sso_providers::Model]) -> Vec<String> {
+        let id = match self {
+            Self::Remove(id) => *id,
+            Self::Replace(updated) => updated.id,
+        };
+        let mut names = providers
+            .iter()
+            .filter(|provider| provider.id == id)
+            .map(|provider| normalized(&provider.provider))
+            .collect::<Vec<_>>();
+        if let Self::Replace(updated) = self {
+            names.push(normalized(&updated.provider));
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
     fn apply(&self, providers: &[sso_providers::Model]) -> Vec<sso_providers::Model> {
         match self {
             Self::Remove(id) => providers
@@ -94,40 +114,92 @@ impl LockedSsoProviders {
         &self.transaction
     }
 
+    // The new runtimes are built before the commit and installed after it, so a provider that
+    // can't start (discovery down, bad configuration) is refused and the working client stays.
     pub async fn commit(
         self,
         app_state: &AppState,
         change: ProviderChange<'_>,
     ) -> Result<(), AuthError> {
-        ensure_sso_change_keeps_admin_login(
-            &self.transaction,
-            &self.providers,
-            change,
-            &app_state.loaded_enabled_oidc_providers().await,
-        )
-        .await?;
+        let runtimes = self.build_runtimes(app_state, change).await?;
+        let mut working = app_state.loaded_enabled_oidc_providers().await;
+        for (provider, runtime) in &runtimes {
+            if runtime.as_ref().is_some_and(|runtime| runtime.is_enabled) {
+                working.insert(provider.clone());
+            } else {
+                working.remove(provider);
+            }
+        }
+        ensure_sso_change_keeps_admin_login(&self.transaction, &self.providers, change, &working)
+            .await?;
         self.transaction.commit().await.map_err(|error| {
             eprintln!("SSO provider transaction commit failed: {error}");
             AuthError::DbTimeout
-        })
+        })?;
+        app_state.install_oidc_runtimes(runtimes).await;
+        Ok(())
+    }
+
+    async fn build_runtimes(
+        &self,
+        app_state: &AppState,
+        change: ProviderChange<'_>,
+    ) -> Result<Vec<(String, Option<OidcProviderRuntime>)>, AuthError> {
+        let mut runtimes = Vec::new();
+        for provider in change.provider_names(&self.providers) {
+            let row = sso_providers::Entity::find()
+                .filter(sso_providers::Column::Provider.eq(&provider))
+                .one(&self.transaction)
+                .await
+                .map_err(|error| {
+                    eprintln!("SSO provider reload failed: {error}");
+                    AuthError::DbTimeout
+                })?;
+            let runtime = match row {
+                None => None,
+                Some(row) => match app_state.build_oidc_provider_runtime(&row).await {
+                    Ok(runtime) => Some(runtime),
+                    Err(error) if row.is_enabled => {
+                        eprintln!("SSO provider change refused: {provider} can't start: {error:?}");
+                        return Err(AuthError::ServiceTemporarilyUnavailable);
+                    }
+                    Err(error) => {
+                        eprintln!("Disabled SSO provider {provider} unloaded: {error:?}");
+                        None
+                    }
+                },
+            };
+            runtimes.push((provider, runtime));
+        }
+        Ok(runtimes)
     }
 }
 
+fn normalized(provider: &str) -> String {
+    provider.trim().to_ascii_lowercase()
+}
+
 // Refused only if an admin could sign in via a linked identity before and none can after.
+// Before counts every enabled provider, so one that failed to load still protects its admins;
+// after counts only the providers that work once the change is in.
 async fn ensure_sso_change_keeps_admin_login<C: ConnectionTrait>(
     db: &C,
     providers: &[sso_providers::Model],
     change: ProviderChange<'_>,
-    loaded_providers: &HashSet<String>,
+    working_after: &HashSet<String>,
 ) -> Result<(), AuthError> {
-    let before_paths = sign_in_paths(providers, loaded_providers);
-    let after_paths = sign_in_paths(&change.apply(providers), loaded_providers)
+    let before_paths = sign_in_paths(providers);
+    let after_paths = sign_in_paths(&change.apply(providers))
         .into_iter()
         .map(|path| path.carried_over_from(&before_paths))
         .collect::<Vec<_>>();
     if before_paths.iter().all(|path| after_paths.contains(path)) {
         return Ok(());
     }
+    let after_paths = after_paths
+        .into_iter()
+        .filter(|path| working_after.contains(&path.provider))
+        .collect::<Vec<_>>();
     let holders = AuthorizationService::new(db)
         .org_wide_permission_holders(PERMISSION_SSO_PROVIDERS_MANAGE)
         .await?;
@@ -234,20 +306,16 @@ impl SignInPath {
     }
 }
 
-fn sign_in_paths(
-    providers: &[sso_providers::Model],
-    loaded_providers: &HashSet<String>,
-) -> Vec<SignInPath> {
+fn sign_in_paths(providers: &[sso_providers::Model]) -> Vec<SignInPath> {
     providers
         .iter()
         .filter(|provider| provider.is_enabled)
         .map(|provider| SignInPath {
-            provider: provider.provider.trim().to_ascii_lowercase(),
+            provider: normalized(&provider.provider),
             issuer: SubjectIssuer::of(provider),
             allowed_domains: normalize_allowed_domains(&provider.allowed_domains),
             linked_identities_match: true,
         })
-        .filter(|path| loaded_providers.contains(&path.provider))
         .collect()
 }
 
@@ -266,7 +334,7 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn only_enabled_and_loaded_providers_are_sign_in_paths() {
+    fn only_enabled_providers_are_sign_in_paths() {
         let google = sso_providers::Model {
             allowed_domains: vec![" @Acme.com".to_string()],
             ..provider_model("Google", true)
@@ -277,14 +345,21 @@ mod tests {
             provider_model("okta", false),
         ];
         assert_eq!(
-            sign_in_paths(&providers, &loaded(&["google", "okta"])),
-            vec![SignInPath {
+            sign_in_paths(&providers)
+                .into_iter()
+                .map(|path| path.provider)
+                .collect::<Vec<_>>(),
+            ["google", "azure"],
+            "okta is disabled"
+        );
+        assert_eq!(
+            sign_in_paths(&providers)[0],
+            SignInPath {
                 provider: "google".to_string(),
                 issuer: SubjectIssuer::Google,
                 allowed_domains: vec!["acme.com".to_string()],
                 linked_identities_match: true,
-            }],
-            "azure failed to load and okta is disabled"
+            }
         );
     }
 
@@ -346,8 +421,8 @@ mod tests {
     #[test]
     fn linked_identities_stop_counting_only_when_the_subject_issuer_changes() {
         let carried = |before: sso_providers::Model, after: sso_providers::Model| {
-            let before = sign_in_paths(&[before], &loaded(&["azure", "google", "okta", "github"]));
-            sign_in_paths(&[after], &loaded(&["azure", "google", "okta", "github"]))
+            let before = sign_in_paths(&[before]);
+            sign_in_paths(&[after])
                 .into_iter()
                 .map(|path| path.carried_over_from(&before).linked_identities_match)
                 .collect::<Vec<_>>()
@@ -570,6 +645,19 @@ mod tests {
             .is_ok()
         );
 
+        assert!(
+            refused(
+                ensure_sso_change_keeps_admin_login(
+                    &db,
+                    &providers,
+                    ProviderChange::Replace(&first_off),
+                    &loaded(&[&second])
+                )
+                .await
+            ),
+            "a provider that failed to load is still the admin's way in once it works again"
+        );
+
         db.execute_unprepared(&format!(
             r#"UPDATE users SET identities = identities || '{{"{second}": {{"subject": "admin"}}}}' WHERE id = '{admin}'"#
         ))
@@ -596,6 +684,33 @@ mod tests {
                 .await
             ),
             "the other provider failed to load"
+        );
+        assert!(
+            refused(
+                ensure_sso_change_keeps_admin_login(
+                    &db,
+                    &providers,
+                    ProviderChange::Replace(&first_off),
+                    &loaded(&[])
+                )
+                .await
+            ),
+            "nothing loaded is no reason to allow everything"
+        );
+        let second_renamed = sso_providers::Model {
+            name: "Renamed".to_string(),
+            ..second_provider.clone()
+        };
+        assert!(
+            ensure_sso_change_keeps_admin_login(
+                &db,
+                &providers,
+                ProviderChange::Replace(&second_renamed),
+                &loaded(&[])
+            )
+            .await
+            .is_ok(),
+            "a change that keeps every sign-in path needs no admin check"
         );
 
         db.execute_unprepared(&format!(

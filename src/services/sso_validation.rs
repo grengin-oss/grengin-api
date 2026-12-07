@@ -213,6 +213,29 @@ fn secret_destination_changed(
         || configuration.oauth2 != stored_oauth2
 }
 
+// The runtime ignores stored credentials while proxy mode is on, so new ones turn it off; an
+// echoed placeholder client id alone is not a switch.
+pub fn leaves_grengin_proxy(
+    model: &sso_providers::Model,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+) -> Result<bool, AuthError> {
+    if !model.use_grengin_proxy {
+        return Ok(false);
+    }
+    let new_client_id =
+        client_id.is_some_and(|id| !id.trim().is_empty() && id.trim() != model.client_id);
+    let new_secret = client_secret.is_some_and(|secret| !secret.trim().is_empty());
+    match (new_client_id, new_secret) {
+        (false, false) => Ok(false),
+        (true, true) => Ok(true),
+        (false, true) => Err(AuthError::InvalidRequest { field: "client_id" }),
+        (true, false) => Err(AuthError::InvalidRequest {
+            field: "client_secret",
+        }),
+    }
+}
+
 pub fn has_sensitive_changes(
     app_state: &SharedState,
     model: &sso_providers::Model,
@@ -537,6 +560,67 @@ pub async fn validate_sso_draft(
 mod tests {
     use super::*;
     use crate::auth::jwt::{KEYS, Keys};
+
+    #[test]
+    fn direct_credentials_take_a_provider_off_the_proxy() {
+        let proxy = sso_providers::Model {
+            use_grengin_proxy: true,
+            client_id: "managed-by-grengin-proxy".to_string(),
+            ..leave_proxy_fixture()
+        };
+        let leaves =
+            |id: Option<&str>, secret: Option<&str>| leaves_grengin_proxy(&proxy, id, secret);
+        assert!(matches!(leaves(None, None), Ok(false)));
+        assert!(
+            matches!(leaves(Some("managed-by-grengin-proxy"), None), Ok(false)),
+            "an edit form echoing the placeholder stays on the proxy"
+        );
+        assert!(matches!(
+            leaves(Some("own-client"), Some("secret")),
+            Ok(true)
+        ));
+        assert!(matches!(
+            leaves(Some("own-client"), None),
+            Err(AuthError::InvalidRequest {
+                field: "client_secret"
+            })
+        ));
+        assert!(matches!(
+            leaves(None, Some("secret")),
+            Err(AuthError::InvalidRequest { field: "client_id" })
+        ));
+        let direct = sso_providers::Model {
+            use_grengin_proxy: false,
+            ..proxy.clone()
+        };
+        assert!(matches!(
+            leaves_grengin_proxy(&direct, Some("own-client"), None),
+            Ok(false)
+        ));
+    }
+
+    fn leave_proxy_fixture() -> sso_providers::Model {
+        let now = chrono::Utc::now();
+        sso_providers::Model {
+            id: uuid::Uuid::new_v4(),
+            provider: "google".to_string(),
+            name: "Google".to_string(),
+            tenant_id: None,
+            client_id: "client".to_string(),
+            client_secret: "secret".to_string(),
+            issuer_url: "https://accounts.google.com".to_string(),
+            redirect_url: "https://chat.example.com/auth/google/callback".to_string(),
+            allowed_domains: Vec::new(),
+            is_enabled: true,
+            is_default: false,
+            use_grengin_proxy: false,
+            jit_provisioning: true,
+            configuration: None,
+            created_at: now,
+            updated_at: now,
+            bootstrapped_at: None,
+        }
+    }
 
     fn draft() -> SsoDraftConfig {
         SsoDraftConfig {
