@@ -72,12 +72,10 @@ pub async fn list_effective_auth_providers(
     Ok(providers)
 }
 
-// Refuses to disable or delete a provider unless an active org-wide SSO admin already has an
-// identity on another provider that is enabled and loaded. A provider that failed to load can't
-// sign anyone in, and JIT or email linking don't guarantee an admin gets back in.
 // Compares who could sign in before and after a provider change, so a change that leaves no
-// administrator able to sign in (disable, delete, narrower allowed_domains) is refused. A change
-// that can't remove a sign-in path skips the user lookup.
+// administrator able to sign in (disable, delete, narrower allowed_domains, another client) is
+// refused. Only linked identities count: JIT and email linking don't guarantee an admin gets back
+// in. A change that can't remove a sign-in path skips the user lookup.
 pub enum ProviderChange<'a> {
     Remove(Uuid),
     Replace(&'a sso_providers::Model),
@@ -112,7 +110,10 @@ pub async fn ensure_sso_change_keeps_admin_login<C: ConnectionTrait>(
     loaded_providers: &HashSet<String>,
 ) -> Result<(), AuthError> {
     let before_paths = sign_in_paths(providers, loaded_providers);
-    let after_paths = sign_in_paths(&change.apply(providers), loaded_providers);
+    let after_paths = sign_in_paths(&change.apply(providers), loaded_providers)
+        .into_iter()
+        .map(|path| path.carried_over_from(&before_paths))
+        .collect::<Vec<_>>();
     if before_paths.iter().all(|path| after_paths.contains(path)) {
         return Ok(());
     }
@@ -140,16 +141,39 @@ pub async fn ensure_sso_change_keeps_admin_login<C: ConnectionTrait>(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SignInClient {
+    use_grengin_proxy: bool,
+    client_id: String,
+    tenant_id: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SignInPath {
     provider: String,
+    client: SignInClient,
     allowed_domains: Vec<String>,
+    linked_identities_match: bool,
 }
 
 impl SignInPath {
+    // Microsoft and most OIDC providers issue a subject per application, so identities linked
+    // through one client don't match sign-ins through another (direct vs proxy, new client ID).
+    // Google's subject is the account ID for every client.
+    fn carried_over_from(mut self, before: &[SignInPath]) -> Self {
+        self.linked_identities_match = self.provider == "google"
+            || before
+                .iter()
+                .any(|path| path.provider == self.provider && path.client == self.client);
+        self
+    }
+
     // Matches the callback: the domain check runs on the provider's email before the identity
     // lookup, so a linked identity counts only if its stored email passes allowed_domains.
     fn admits(&self, user: &users::Model) -> bool {
+        if !self.linked_identities_match {
+            return false;
+        }
         match user.identity_for(&self.provider) {
             Some(identity) => {
                 ensure_email_domain_allowed(identity.email.as_deref(), true, &self.allowed_domains)
@@ -177,7 +201,13 @@ fn sign_in_paths(
         .filter(|provider| provider.is_enabled)
         .map(|provider| SignInPath {
             provider: provider.provider.trim().to_ascii_lowercase(),
+            client: SignInClient {
+                use_grengin_proxy: provider.use_grengin_proxy,
+                client_id: provider.client_id.clone(),
+                tenant_id: provider.tenant_id.clone(),
+            },
             allowed_domains: normalize_allowed_domains(&provider.allowed_domains),
+            linked_identities_match: true,
         })
         .filter(|path| loaded_providers.contains(&path.provider))
         .collect()
@@ -502,8 +532,8 @@ pub fn grengin_proxy_available_for_provider(provider: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BootstrapAction, EMPTY_VALUE, GRENGIN_PROXY_CLIENT, ProviderChange, SignInPath,
-        ensure_sso_change_keeps_admin_login, seed_for_template, sign_in_paths,
+        BootstrapAction, EMPTY_VALUE, GRENGIN_PROXY_CLIENT, ProviderChange, SignInClient,
+        SignInPath, ensure_sso_change_keeps_admin_login, seed_for_template, sign_in_paths,
     };
     use crate::{
         auth::{encryption::decrypt_key, error::AuthError, sso_provider::sso_providers_list},
@@ -531,7 +561,13 @@ mod tests {
             sign_in_paths(&providers, &loaded(&["google", "okta"])),
             vec![SignInPath {
                 provider: "google".to_string(),
+                client: SignInClient {
+                    use_grengin_proxy: false,
+                    client_id: "client-id".to_string(),
+                    tenant_id: None,
+                },
                 allowed_domains: vec!["acme.com".to_string()],
+                linked_identities_match: true,
             }],
             "azure failed to load and okta is disabled"
         );
@@ -541,7 +577,9 @@ mod tests {
     fn an_admin_signs_in_only_where_their_identity_passes_the_domains() {
         let path = |domains: &[&str]| SignInPath {
             provider: "azure".to_string(),
+            client: direct_client("azure-client"),
             allowed_domains: domains.iter().map(|domain| domain.to_string()).collect(),
+            linked_identities_match: true,
         };
         let linked = |email: serde_json::Value| {
             user_with(serde_json::json!({ "azure": { "subject": "a-1", "email": email } }))
@@ -569,6 +607,41 @@ mod tests {
         assert!(
             !path(&["corp.com"]).admits(&legacy),
             "a legacy id has no email to check"
+        );
+    }
+
+    #[test]
+    fn linked_identities_stop_counting_when_the_client_changes_except_for_google() {
+        let path = |provider: &str, client: SignInClient| SignInPath {
+            provider: provider.to_string(),
+            client,
+            allowed_domains: Vec::new(),
+            linked_identities_match: true,
+        };
+        let proxy = SignInClient {
+            use_grengin_proxy: true,
+            client_id: GRENGIN_PROXY_CLIENT.to_string(),
+            tenant_id: None,
+        };
+        let azure_admin = user_with(serde_json::json!({ "azure": { "subject": "a-1" } }));
+        let before = [path("azure", direct_client("azure-client"))];
+
+        let unchanged = path("azure", direct_client("azure-client")).carried_over_from(&before);
+        assert!(unchanged.admits(&azure_admin));
+        let to_proxy = path("azure", proxy.clone()).carried_over_from(&before);
+        assert!(
+            !to_proxy.admits(&azure_admin),
+            "Azure issues a new subject for the proxy's app"
+        );
+        let new_client = path("azure", direct_client("other-client")).carried_over_from(&before);
+        assert!(!new_client.admits(&azure_admin));
+
+        let google_admin = user_with(serde_json::json!({ "google": { "subject": "g-1" } }));
+        let google_before = [path("google", direct_client("google-client"))];
+        assert!(
+            path("google", proxy)
+                .carried_over_from(&google_before)
+                .admits(&google_admin)
         );
     }
 
@@ -657,6 +730,22 @@ mod tests {
                 .await
             ),
             "the admin's email no longer passes the provider's domains"
+        );
+        let first_new_client = sso_providers::Model {
+            client_id: "another-client".to_string(),
+            ..first_provider.clone()
+        };
+        assert!(
+            refused(
+                ensure_sso_change_keeps_admin_login(
+                    &db,
+                    &providers,
+                    ProviderChange::Replace(&first_new_client),
+                    &both_loaded
+                )
+                .await
+            ),
+            "identities linked through the old client don't match the new one"
         );
         let first_corp = restricted(&first_provider, "corp.example");
         assert!(
@@ -955,6 +1044,14 @@ mod tests {
             effective_permissions: None,
             metadata: None,
             identities: (!identities.is_null()).then_some(identities),
+        }
+    }
+
+    fn direct_client(client_id: &str) -> SignInClient {
+        SignInClient {
+            use_grengin_proxy: false,
+            client_id: client_id.to_string(),
+            tenant_id: None,
         }
     }
 
