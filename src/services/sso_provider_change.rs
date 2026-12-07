@@ -139,12 +139,7 @@ impl LockedSsoProviders {
             eprintln!("SSO provider transaction commit failed: {error}");
             AuthError::DbTimeout
         })?;
-        for (provider, runtime) in runtimes {
-            match runtime {
-                Some(runtime) => installed.insert(provider, runtime),
-                None => installed.remove(&provider),
-            };
-        }
+        installed.apply_change(runtimes);
         Ok(())
     }
 
