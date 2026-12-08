@@ -39,6 +39,7 @@ use std::{
         Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, RwLock, broadcast};
 use uuid::Uuid;
@@ -237,9 +238,26 @@ pub(crate) struct OidcProviderCache {
     runtimes: HashMap<String, OidcProviderRuntime>,
     // Unlike a runtime's revision, this still records a change after the old name is removed.
     generation: u64,
+    // Keyed only by enabled provider rows, so unauthenticated lookups cannot grow it.
+    retried_at: HashMap<String, Instant>,
 }
 
+const MISSING_PROVIDER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 impl OidcProviderCache {
+    fn take_retry_slot(&mut self, provider: &str) -> bool {
+        let now = Instant::now();
+        if self
+            .retried_at
+            .get(provider)
+            .is_some_and(|at| now.duration_since(*at) < MISSING_PROVIDER_RETRY_INTERVAL)
+        {
+            return false;
+        }
+        self.retried_at.insert(provider.to_string(), now);
+        true
+    }
+
     pub(crate) fn apply_change(&mut self, updates: Vec<(String, Option<OidcProviderRuntime>)>) {
         self.generation = self.generation.wrapping_add(1);
         for (provider, runtime) in updates {
@@ -571,11 +589,45 @@ impl AppState {
     }
 
     pub async fn oidc_provider(&self, provider: &str) -> Option<OidcProviderRuntime> {
+        let provider = provider.trim().to_ascii_lowercase();
+        let cached = self
+            .oidc_providers
+            .read()
+            .await
+            .runtimes
+            .get(&provider)
+            .cloned();
+        match cached {
+            Some(runtime) => Some(runtime),
+            None => self.retry_missing_oidc_provider(&provider).await,
+        }
+    }
+
+    // An enabled provider whose client failed to build at startup (discovery or JWKS down)
+    // would otherwise stay unavailable until a restart or an admin edit.
+    async fn retry_missing_oidc_provider(&self, provider: &str) -> Option<OidcProviderRuntime> {
+        if !self.oidc_providers_loaded {
+            return None;
+        }
+        let enabled = sso_providers::Entity::find()
+            .filter(sso_providers::Column::Provider.eq(provider))
+            .filter(sso_providers::Column::IsEnabled.eq(true))
+            .one(&self.database)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !enabled || !self.oidc_providers.write().await.take_retry_slot(provider) {
+            return None;
+        }
+        if let Err(error) = self.refresh_oidc_client(&provider.to_string()).await {
+            eprintln!("Retrying OIDC provider '{provider}' failed: {error:?}");
+        }
         self.oidc_providers
             .read()
             .await
             .runtimes
-            .get(&provider.trim().to_ascii_lowercase())
+            .get(provider)
             .cloned()
     }
 
@@ -853,6 +905,19 @@ mod tests {
             configuration: Default::default(),
             azure_public_client: None,
         }
+    }
+
+    #[test]
+    fn missing_provider_retries_are_throttled_per_provider() {
+        let mut cache = OidcProviderCache::default();
+        assert!(cache.take_retry_slot("google"));
+        assert!(!cache.take_retry_slot("google"));
+        assert!(cache.take_retry_slot("azure"));
+        cache.retried_at.insert(
+            "google".to_string(),
+            std::time::Instant::now() - super::MISSING_PROVIDER_RETRY_INTERVAL,
+        );
+        assert!(cache.take_retry_slot("google"));
     }
 
     #[test]
