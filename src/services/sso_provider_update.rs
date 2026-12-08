@@ -20,6 +20,8 @@ use reqwest::Url;
 use sea_orm::{ActiveValue::Set, IntoActiveModel};
 use uuid::Uuid;
 
+const PROXY_AZURE_TENANT: &str = "common";
+
 pub struct GrenginProxySettings {
     pub redirect_url: String,
     pub tenant_id: Option<String>,
@@ -53,16 +55,8 @@ impl GrenginProxySettings {
                 redirect_uri: Some(proxy_redirect_url),
             });
         }
-        let tenant_id = match model.provider.as_str() {
-            "azure" => Some(
-                tenant_id
-                    .map(str::trim)
-                    .filter(|tenant| !tenant.is_empty())
-                    .unwrap_or("common")
-                    .to_string(),
-            ),
-            _ => None,
-        };
+        ensure_proxy_tenant(model, tenant_id)?;
+        let tenant_id = (model.provider == "azure").then(|| PROXY_AZURE_TENANT.to_string());
         Ok(Self {
             redirect_url: parsed.to_string(),
             tenant_id,
@@ -145,21 +139,34 @@ pub async fn proxy_update(
     req: SsoProviderUpdate,
 ) -> Result<sso_providers::ActiveModel, AuthError> {
     ensure_no_direct_settings(&model, &req)?;
-    let settings = GrenginProxySettings::for_provider(
-        &model,
-        req.allowed_domains
-            .as_deref()
-            .unwrap_or(&model.allowed_domains),
-        req.tenant_id.as_deref().or(model.tenant_id.as_deref()),
-    )?;
     let entering = !model.use_grengin_proxy;
+    // Only entering proxy mode sets the managed client and callback; an ordinary edit keeps the
+    // stored callback, which can differ from today's REDIRECT_URL and is what sign-in uses.
+    let settings = if entering {
+        Some(GrenginProxySettings::for_provider(
+            &model,
+            req.allowed_domains
+                .as_deref()
+                .unwrap_or(&model.allowed_domains),
+            req.tenant_id.as_deref(),
+        )?)
+    } else {
+        ensure_proxy_tenant(&model, req.tenant_id.as_deref())?;
+        None
+    };
     let is_enabled = req.is_enabled.unwrap_or(entering || model.is_enabled);
-    let tenant_changed = settings.tenant_id.is_some() && settings.tenant_id != model.tenant_id;
-    if is_enabled && (entering || !model.is_enabled || tenant_changed) {
+    if is_enabled && (entering || !model.is_enabled) {
         ensure_grengin_proxy_reachable(app_state).await?;
     }
     let mut active = model.into_active_model();
-    settings.apply(&mut active, &app_state.settings.auth.app_key)?;
+    match settings {
+        Some(settings) => settings.apply(&mut active, &app_state.settings.auth.app_key)?,
+        None => {
+            if let Some(allowed_domains) = req.allowed_domains {
+                active.allowed_domains = Set(normalize_allowed_domains(&allowed_domains));
+            }
+        }
+    }
     active.is_enabled = Set(is_enabled);
     apply_common_fields(&mut active, req.name, req.jit_provisioning);
     Ok(active)
@@ -288,6 +295,23 @@ async fn ensure_grengin_proxy_reachable(app_state: &SharedState) -> Result<(), A
         return Err(AuthError::ServiceTemporarilyUnavailable);
     }
     Ok(())
+}
+
+// The broker signs Azure users in through Microsoft's common endpoint and asserts no tenant, so a
+// specific tenant would look like a restriction nothing enforces; an echoed stored value passes.
+fn ensure_proxy_tenant(
+    model: &sso_providers::Model,
+    requested: Option<&str>,
+) -> Result<(), AuthError> {
+    match requested.map(str::trim).filter(|tenant| !tenant.is_empty()) {
+        Some(tenant)
+            if !tenant.eq_ignore_ascii_case(PROXY_AZURE_TENANT)
+                && Some(tenant) != model.tenant_id.as_deref() =>
+        {
+            Err(AuthError::InvalidRequest { field: "tenant_id" })
+        }
+        _ => Ok(()),
+    }
 }
 
 // Proxy mode owns the client, issuer and redirect; an echoed current value is not a change.
@@ -474,6 +498,22 @@ mod tests {
                 .expect("azure settings");
         assert_eq!(settings.tenant_id.as_deref(), Some("common"));
         assert_eq!(settings.allowed_domains, vec!["example.com".to_string()]);
+    }
+
+    #[test]
+    fn the_proxy_takes_no_azure_tenant() {
+        let mut model = provider(false);
+        model.provider = "azure".to_string();
+        model.tenant_id = Some("contoso-tenant".to_string());
+        assert!(matches!(
+            GrenginProxySettings::for_provider(&model, &[], Some("fabrikam-tenant")),
+            Err(AuthError::InvalidRequest { field: "tenant_id" })
+        ));
+        for echoed in ["contoso-tenant", "COMMON", " "] {
+            let settings = GrenginProxySettings::for_provider(&model, &[], Some(echoed))
+                .expect("echoed or common tenant");
+            assert_eq!(settings.tenant_id.as_deref(), Some("common"));
+        }
     }
 
     #[test]
