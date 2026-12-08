@@ -259,6 +259,19 @@ fn email_link_allowed(
         && linked_subject.is_none_or(|linked| linked == subject)
 }
 
+// An account an admin created that nobody has signed in to is an invitation for its email. The
+// Grengin proxy vouches for that email, so its sign-in accepts the invitation even where linking
+// an existing account by email is disabled (managed workspaces); a claimed account stays closed.
+fn accepts_invitation(login: &SsoLogin<'_>, email: &str, user: &users::Model) -> bool {
+    login.proxy_assertion
+        && login.email_link_verified
+        && !is_placeholder_email(email)
+        && user.password.is_none()
+        && user.google_id.is_none()
+        && user.azure_id.is_none()
+        && user.identity_map().is_empty()
+}
+
 fn ensure_pending_account_email(
     email: Option<&str>,
     email_verified: bool,
@@ -528,7 +541,8 @@ async fn claim_existing_user(
             .as_ref()
             .map(|identity| identity.subject.as_str()),
         login.subject,
-    ) {
+    ) && !accepts_invitation(login, email, &user)
+    {
         return Err(AuthError::InvalidToken);
     }
     ensure_login_status(&user.status)?;
@@ -1547,6 +1561,73 @@ mod tests {
         ));
     }
 
+    fn invited_user() -> users::Model {
+        let now = Utc::now();
+        users::Model {
+            id: Uuid::new_v4(),
+            status: UserStatus::Active,
+            picture: None,
+            email: "ada@corp.com".to_string(),
+            email_verified: false,
+            name: Some("Ada".to_string()),
+            password: None,
+            google_id: None,
+            azure_id: None,
+            mfa_enabled: false,
+            mfa_secret: None,
+            created_at: now,
+            updated_at: now,
+            last_login_at: now,
+            password_changed_at: None,
+            hd: Some("corp.com".to_string()),
+            department_id: None,
+            is_independent: false,
+            effective_permissions: None,
+            metadata: None,
+            identities: None,
+        }
+    }
+
+    #[test]
+    fn only_a_verified_proxy_sign_in_accepts_an_unclaimed_invitation() {
+        let disabled = EmailLinkingMode::Disabled;
+        let mut login = keycloak_login("ada-subject", "ada@corp.com", &disabled);
+        login.proxy_assertion = true;
+        let invited = invited_user();
+        assert!(accepts_invitation(&login, "ada@corp.com", &invited));
+
+        let mut direct = keycloak_login("ada-subject", "ada@corp.com", &disabled);
+        direct.proxy_assertion = false;
+        assert!(!accepts_invitation(&direct, "ada@corp.com", &invited));
+
+        login.email_link_verified = false;
+        assert!(!accepts_invitation(&login, "ada@corp.com", &invited));
+    }
+
+    #[test]
+    fn a_claimed_account_is_not_an_invitation() {
+        let disabled = EmailLinkingMode::Disabled;
+        let mut login = keycloak_login("ada-subject", "ada@corp.com", &disabled);
+        login.proxy_assertion = true;
+        let with_password = users::Model {
+            password: Some("hash".to_string()),
+            ..invited_user()
+        };
+        let with_google = users::Model {
+            google_id: Some("google-subject".to_string()),
+            ..invited_user()
+        };
+        let with_identity = users::Model {
+            identities: Some(serde_json::json!({
+                "keycloak": {"subject": "other-subject"}
+            })),
+            ..invited_user()
+        };
+        for user in [with_password, with_google, with_identity] {
+            assert!(!accepts_invitation(&login, "ada@corp.com", &user));
+        }
+    }
+
     #[test]
     fn placeholder_email_never_links_to_an_existing_account() {
         let placeholder = format!("subject-1@{}", PLACEHOLDER_EMAIL_DOMAIN.to_uppercase());
@@ -2000,6 +2081,71 @@ mod tests {
             Err(AuthError::AccountDeactivated)
         ));
         assert_eq!(user_count(db).await, 2);
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_proxy_sign_in_accepts_an_invitation_when_email_linking_is_disabled() {
+        let fresh = FreshDatabase::create().await;
+        let db = &fresh.db;
+        crate::services::owner_bootstrap::ensure_bootstrap_super_admin(
+            db,
+            Some("owner@example.com"),
+        )
+        .await
+        .expect("bootstrap owner");
+        for email in ["ada@example.com", "grace@example.com"] {
+            let invited: users::ActiveModel = users::Model {
+                email: email.to_string(),
+                ..invited_user()
+            }
+            .into();
+            invited.insert(db).await.expect("invite");
+        }
+        let disabled = EmailLinkingMode::Disabled;
+
+        let mut direct = keycloak_login("grace-subject", "grace@example.com", &disabled);
+        direct.jit_provisioning = false;
+        assert!(matches!(
+            resolve_sso_user(db, &direct).await,
+            Err(AuthError::InvalidToken)
+        ));
+
+        let mut proxy = keycloak_login("ada-subject", "ada@example.com", &disabled);
+        proxy.proxy_assertion = true;
+        proxy.jit_provisioning = false;
+        let ada = resolve_sso_user(db, &proxy)
+            .await
+            .expect("invitation accepted");
+        assert_eq!(ada.email, "ada@example.com");
+        let linked = users::Entity::find_by_id(ada.id)
+            .one(db)
+            .await
+            .expect("ada lookup")
+            .expect("ada row");
+        assert_eq!(
+            linked
+                .identity_for("keycloak")
+                .map(|identity| identity.subject),
+            Some("ada-subject".to_string())
+        );
+        assert_eq!(
+            resolve_sso_user(db, &proxy)
+                .await
+                .expect("repeat sign-in")
+                .id,
+            ada.id
+        );
+
+        let mut impostor = keycloak_login("other-subject", "Ada@Example.com", &disabled);
+        impostor.proxy_assertion = true;
+        impostor.jit_provisioning = false;
+        assert!(matches!(
+            resolve_sso_user(db, &impostor).await,
+            Err(AuthError::InvalidToken)
+        ));
+        assert_eq!(user_count(db).await, 3);
         fresh.remove().await;
     }
 
