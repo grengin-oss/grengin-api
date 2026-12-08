@@ -1,0 +1,491 @@
+// SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{
+    auth::{encryption::encrypt_key, error::AuthError},
+    dto::admin_sso_providers::SsoProviderUpdate,
+    models::sso_providers,
+    services::{
+        sso_seed::{EMPTY_VALUE, GRENGIN_PROXY_CLIENT, grengin_proxy_available_for_provider},
+        sso_validation::{
+            build_draft_config, config_hash, grengin_proxy_config_hash, has_sensitive_changes,
+            leaves_grengin_proxy, normalize_allowed_domains, validate_grengin_proxy,
+            validate_validation_token,
+        },
+    },
+    state::SharedState,
+};
+use chrono::Utc;
+use reqwest::Url;
+use sea_orm::{ActiveValue::Set, IntoActiveModel};
+use uuid::Uuid;
+
+pub struct GrenginProxySettings {
+    pub redirect_url: String,
+    pub tenant_id: Option<String>,
+    pub allowed_domains: Vec<String>,
+}
+
+impl GrenginProxySettings {
+    pub fn for_provider(
+        model: &sso_providers::Model,
+        allowed_domains: &[String],
+        tenant_id: Option<&str>,
+    ) -> Result<Self, AuthError> {
+        if !grengin_proxy_available_for_provider(&model.provider) {
+            return Err(AuthError::InvalidProvider {
+                provider: Some(model.provider.clone()),
+            });
+        }
+        let app_redirect_url =
+            std::env::var("REDIRECT_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
+        let proxy_redirect_url = format!(
+            "{}/auth/{}/callback",
+            app_redirect_url.trim_end_matches('/'),
+            model.provider
+        );
+        let parsed =
+            Url::parse(&proxy_redirect_url).map_err(|_| AuthError::InvalidRedirectUri {
+                redirect_uri: Some(proxy_redirect_url.clone()),
+            })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(AuthError::InvalidRedirectUri {
+                redirect_uri: Some(proxy_redirect_url),
+            });
+        }
+        let tenant_id = match model.provider.as_str() {
+            "azure" => Some(
+                tenant_id
+                    .map(str::trim)
+                    .filter(|tenant| !tenant.is_empty())
+                    .unwrap_or("common")
+                    .to_string(),
+            ),
+            _ => None,
+        };
+        Ok(Self {
+            redirect_url: parsed.to_string(),
+            tenant_id,
+            allowed_domains: normalize_allowed_domains(allowed_domains),
+        })
+    }
+
+    pub fn config_hash(&self, provider: &str) -> String {
+        grengin_proxy_config_hash(
+            provider,
+            self.tenant_id.as_deref(),
+            &self.redirect_url,
+            &self.allowed_domains,
+        )
+    }
+
+    pub fn apply(
+        self,
+        active: &mut sso_providers::ActiveModel,
+        app_key: &[u8; 32],
+    ) -> Result<(), AuthError> {
+        let managed_secret =
+            encrypt_key(app_key, GRENGIN_PROXY_CLIENT.as_bytes()).map_err(|error| {
+                eprintln!("encryption error: {error:?}");
+                AuthError::ServiceTemporarilyUnavailable
+            })?;
+        active.client_id = Set(GRENGIN_PROXY_CLIENT.to_string());
+        active.client_secret = Set(managed_secret);
+        active.redirect_url = Set(self.redirect_url);
+        active.allowed_domains = Set(self.allowed_domains);
+        active.use_grengin_proxy = Set(true);
+        if self.tenant_id.is_some() {
+            active.tenant_id = Set(self.tenant_id);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyModeChange {
+    StayDirect,
+    LeaveForDirect,
+    Proxy,
+    Disable,
+}
+
+impl ProxyModeChange {
+    pub fn for_update(
+        model: &sso_providers::Model,
+        req: &SsoProviderUpdate,
+    ) -> Result<Self, AuthError> {
+        let new_credentials = leaves_grengin_proxy(
+            model,
+            req.client_id.as_deref(),
+            req.client_secret.as_deref(),
+        )?;
+        if new_credentials {
+            return match req.use_grengin_proxy {
+                Some(true) => Err(AuthError::InvalidRequest {
+                    field: "use_grengin_proxy",
+                }),
+                _ => Ok(Self::LeaveForDirect),
+            };
+        }
+        match (model.use_grengin_proxy, req.use_grengin_proxy) {
+            // Without credentials of its own the provider has nothing to sign in with off the proxy.
+            (true, Some(false)) if req.is_enabled == Some(true) => {
+                Err(AuthError::InvalidRequest { field: "client_id" })
+            }
+            (true, Some(false)) => Ok(Self::Disable),
+            (true, _) | (false, Some(true)) => Ok(Self::Proxy),
+            (false, _) => Ok(Self::StayDirect),
+        }
+    }
+}
+
+pub async fn proxy_update(
+    app_state: &SharedState,
+    model: sso_providers::Model,
+    req: SsoProviderUpdate,
+) -> Result<sso_providers::ActiveModel, AuthError> {
+    ensure_no_direct_settings(&model, &req)?;
+    let settings = GrenginProxySettings::for_provider(
+        &model,
+        req.allowed_domains
+            .as_deref()
+            .unwrap_or(&model.allowed_domains),
+        req.tenant_id.as_deref().or(model.tenant_id.as_deref()),
+    )?;
+    let entering = !model.use_grengin_proxy;
+    let is_enabled = req.is_enabled.unwrap_or(entering || model.is_enabled);
+    let tenant_changed = settings.tenant_id.is_some() && settings.tenant_id != model.tenant_id;
+    if is_enabled && (entering || !model.is_enabled || tenant_changed) {
+        ensure_grengin_proxy_reachable(app_state).await?;
+    }
+    let mut active = model.into_active_model();
+    settings.apply(&mut active, &app_state.settings.auth.app_key)?;
+    active.is_enabled = Set(is_enabled);
+    apply_common_fields(&mut active, req.name, req.jit_provisioning);
+    Ok(active)
+}
+
+pub fn disable_proxy_update(
+    model: sso_providers::Model,
+    req: SsoProviderUpdate,
+) -> Result<sso_providers::ActiveModel, AuthError> {
+    ensure_no_direct_settings(&model, &req)?;
+    let mut active = model.into_active_model();
+    active.client_id = Set(EMPTY_VALUE.to_string());
+    active.client_secret = Set(EMPTY_VALUE.to_string());
+    active.is_enabled = Set(false);
+    active.use_grengin_proxy = Set(false);
+    if let Some(allowed_domains) = req.allowed_domains {
+        active.allowed_domains = Set(normalize_allowed_domains(&allowed_domains));
+    }
+    apply_common_fields(&mut active, req.name, req.jit_provisioning);
+    Ok(active)
+}
+
+pub fn direct_update(
+    app_state: &SharedState,
+    user_id: Uuid,
+    provider_id: Uuid,
+    model: sso_providers::Model,
+    req: SsoProviderUpdate,
+    change: ProxyModeChange,
+) -> Result<sso_providers::ActiveModel, AuthError> {
+    let draft = build_draft_config(
+        app_state,
+        &model,
+        req.provider.as_ref(),
+        req.tenant_id.as_ref(),
+        req.client_id.as_ref(),
+        req.client_secret.as_ref(),
+        req.issuer_url.as_ref(),
+        req.redirect_url.as_ref(),
+        req.frontend_hosted_url.as_ref(),
+        req.configuration.as_ref(),
+    )?;
+    let enabling_provider = req.is_enabled == Some(true) && !model.is_enabled;
+    if has_sensitive_changes(app_state, &model, &draft) || enabling_provider {
+        let validation_token = req
+            .validation_token
+            .as_deref()
+            .ok_or(AuthError::InvalidToken)?;
+        validate_validation_token(validation_token, provider_id, user_id, &config_hash(&draft))?;
+    }
+
+    let mut active_model = model.into_active_model();
+    if change == ProxyModeChange::LeaveForDirect {
+        active_model.use_grengin_proxy = Set(false);
+    }
+    if req.provider.is_some() {
+        active_model.provider = Set(draft.provider.clone());
+    }
+    if let Some(name) = req.name {
+        active_model.name = Set(name);
+    }
+    if let Some(allowed_domains) = req.allowed_domains {
+        active_model.allowed_domains = Set(normalize_allowed_domains(&allowed_domains));
+    }
+    if let Some(client_id) = req.client_id {
+        active_model.client_id = Set(client_id);
+    }
+    if let Some(is_enabled) = req.is_enabled {
+        active_model.is_enabled = Set(is_enabled);
+    }
+    if req.issuer_url.is_some() {
+        active_model.issuer_url = Set(draft.issuer_url.clone());
+    }
+    if req.redirect_url.is_some() || req.frontend_hosted_url.is_some() {
+        active_model.redirect_url = Set(draft.redirect_url.clone());
+    }
+    if req.tenant_id.is_some() {
+        active_model.tenant_id = Set(draft.tenant_id.clone());
+    }
+    if let Some(client_secret) = req.client_secret {
+        active_model.client_secret = Set(encrypt_key(
+            &app_state.settings.auth.app_key,
+            client_secret.as_bytes(),
+        )
+        .map_err(|e| {
+            eprintln!("Sso key encryption error {:?}", e);
+            AuthError::DbTimeout
+        })?);
+    }
+    if let Some(jit_provisioning) = req.jit_provisioning {
+        active_model.jit_provisioning = Set(jit_provisioning);
+    }
+    if let Some(configuration) = req.configuration {
+        configuration
+            .validate_for_provider(&draft.provider)
+            .map_err(|_| AuthError::InvalidProvider {
+                provider: Some(draft.provider.clone()),
+            })?;
+        active_model.configuration = Set(Some(
+            serde_json::to_value(configuration)
+                .map_err(|_| AuthError::InvalidCallbackParameters)?,
+        ));
+    }
+    active_model.updated_at = Set(Utc::now());
+    Ok(active_model)
+}
+
+fn apply_common_fields(
+    active: &mut sso_providers::ActiveModel,
+    name: Option<String>,
+    jit_provisioning: Option<bool>,
+) {
+    if let Some(name) = name {
+        active.name = Set(name);
+    }
+    if let Some(jit_provisioning) = jit_provisioning {
+        active.jit_provisioning = Set(jit_provisioning);
+    }
+    active.updated_at = Set(Utc::now());
+}
+
+async fn ensure_grengin_proxy_reachable(app_state: &SharedState) -> Result<(), AuthError> {
+    let (valid, message) = validate_grengin_proxy(app_state).await?;
+    if !valid {
+        eprintln!("Grengin SSO proxy check failed: {message}");
+        return Err(AuthError::ServiceTemporarilyUnavailable);
+    }
+    Ok(())
+}
+
+// Proxy mode owns the client, issuer and redirect; an echoed current value is not a change.
+fn ensure_no_direct_settings(
+    model: &sso_providers::Model,
+    req: &SsoProviderUpdate,
+) -> Result<(), AuthError> {
+    let changes = |value: &Option<String>, current: &str| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty() && value != current)
+    };
+    let field = if changes(&req.client_id, &model.client_id) {
+        Some("client_id")
+    } else if req
+        .client_secret
+        .as_deref()
+        .is_some_and(|secret| !secret.trim().is_empty())
+    {
+        Some("client_secret")
+    } else if changes(&req.provider, &model.provider) {
+        Some("provider")
+    } else if changes(&req.issuer_url, &model.issuer_url) {
+        Some("issuer_url")
+    } else if changes(&req.redirect_url, &model.redirect_url) {
+        Some("redirect_url")
+    } else if req.frontend_hosted_url.is_some() {
+        Some("frontend_hosted_url")
+    } else if req.configuration.is_some() {
+        Some("configuration")
+    } else {
+        None
+    };
+    match field {
+        Some(field) => Err(AuthError::InvalidRequest { field }),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn provider(use_grengin_proxy: bool) -> sso_providers::Model {
+        let now = Utc::now();
+        sso_providers::Model {
+            id: uuid::Uuid::new_v4(),
+            provider: "google".to_string(),
+            name: "Google".to_string(),
+            tenant_id: None,
+            client_id: if use_grengin_proxy {
+                GRENGIN_PROXY_CLIENT.to_string()
+            } else {
+                "direct-client".to_string()
+            },
+            client_secret: "encrypted".to_string(),
+            issuer_url: "https://accounts.google.com".to_string(),
+            redirect_url: "https://chat.example.com/auth/google/callback".to_string(),
+            allowed_domains: Vec::new(),
+            is_enabled: true,
+            is_default: false,
+            use_grengin_proxy,
+            jit_provisioning: true,
+            configuration: None,
+            created_at: now,
+            updated_at: now,
+            bootstrapped_at: Some(now),
+        }
+    }
+
+    fn update(body: serde_json::Value) -> SsoProviderUpdate {
+        serde_json::from_value(body).expect("update body")
+    }
+
+    fn change(
+        use_grengin_proxy: bool,
+        body: serde_json::Value,
+    ) -> Result<ProxyModeChange, AuthError> {
+        ProxyModeChange::for_update(&provider(use_grengin_proxy), &update(body))
+    }
+
+    #[test]
+    fn the_toggle_moves_between_modes() {
+        assert_eq!(
+            change(false, json!({"use_grengin_proxy": true})).unwrap(),
+            ProxyModeChange::Proxy
+        );
+        assert_eq!(
+            change(true, json!({"use_grengin_proxy": false})).unwrap(),
+            ProxyModeChange::Disable
+        );
+        assert_eq!(
+            change(false, json!({"use_grengin_proxy": false})).unwrap(),
+            ProxyModeChange::StayDirect
+        );
+    }
+
+    #[test]
+    fn edits_without_the_toggle_keep_the_current_mode() {
+        assert_eq!(
+            change(
+                true,
+                json!({"allowed_domains": ["example.com"], "is_enabled": true})
+            )
+            .unwrap(),
+            ProxyModeChange::Proxy
+        );
+        assert_eq!(
+            change(false, json!({"allowed_domains": ["example.com"]})).unwrap(),
+            ProxyModeChange::StayDirect
+        );
+    }
+
+    #[test]
+    fn new_credentials_leave_the_proxy_and_cannot_be_combined_with_it() {
+        let credentials = json!({"client_id": "own-client", "client_secret": "own-secret"});
+        assert_eq!(
+            change(true, credentials.clone()).unwrap(),
+            ProxyModeChange::LeaveForDirect
+        );
+        let mut with_proxy = credentials;
+        with_proxy["use_grengin_proxy"] = json!(true);
+        assert!(matches!(
+            change(true, with_proxy),
+            Err(AuthError::InvalidRequest {
+                field: "use_grengin_proxy"
+            })
+        ));
+    }
+
+    #[test]
+    fn turning_the_proxy_off_cannot_keep_the_provider_enabled_without_credentials() {
+        assert!(matches!(
+            change(
+                true,
+                json!({"use_grengin_proxy": false, "is_enabled": true})
+            ),
+            Err(AuthError::InvalidRequest { field: "client_id" })
+        ));
+    }
+
+    #[test]
+    fn proxy_mode_refuses_direct_settings_but_accepts_echoes() {
+        let model = provider(false);
+        let echoed = update(json!({
+            "use_grengin_proxy": true,
+            "client_id": "direct-client",
+            "client_secret": "",
+            "provider": "google",
+        }));
+        assert!(ensure_no_direct_settings(&model, &echoed).is_ok());
+        for (body, field) in [
+            (json!({"client_id": "other"}), "client_id"),
+            (json!({"client_secret": "secret"}), "client_secret"),
+            (
+                json!({"issuer_url": "https://issuer.example.com"}),
+                "issuer_url",
+            ),
+            (
+                json!({"frontend_hosted_url": "https://chat.example.com"}),
+                "frontend_hosted_url",
+            ),
+        ] {
+            assert!(matches!(
+                ensure_no_direct_settings(&model, &update(body)),
+                Err(AuthError::InvalidRequest { field: refused }) if refused == field
+            ));
+        }
+    }
+
+    #[test]
+    fn only_google_and_azure_have_proxy_settings() {
+        let mut model = provider(false);
+        model.provider = "keycloak".to_string();
+        assert!(matches!(
+            GrenginProxySettings::for_provider(&model, &[], None),
+            Err(AuthError::InvalidProvider { .. })
+        ));
+        model.provider = "azure".to_string();
+        let settings =
+            GrenginProxySettings::for_provider(&model, &["@Example.com ".to_string()], None)
+                .expect("azure settings");
+        assert_eq!(settings.tenant_id.as_deref(), Some("common"));
+        assert_eq!(settings.allowed_domains, vec!["example.com".to_string()]);
+    }
+
+    #[test]
+    fn disabling_the_proxy_clears_the_managed_client() {
+        let active = disable_proxy_update(
+            provider(true),
+            update(json!({"use_grengin_proxy": false, "jit_provisioning": false})),
+        )
+        .expect("disable");
+        assert_eq!(active.client_id, Set(EMPTY_VALUE.to_string()));
+        assert_eq!(active.is_enabled, Set(false));
+        assert_eq!(active.use_grengin_proxy, Set(false));
+        assert_eq!(active.jit_provisioning, Set(false));
+    }
+}

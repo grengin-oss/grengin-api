@@ -553,7 +553,8 @@ async fn claim_existing_user(
     Ok(Some(user))
 }
 
-// A deleted account keeps its email and legacy subject (both unique), so provisioning would fail.
+// A deleted account keeps its legacy subject (unique) and email, so provisioning would either
+// conflict or quietly give a removed person a fresh account.
 async fn ensure_not_deleted_account(
     txn: &DatabaseTransaction,
     login: &SsoLogin<'_>,

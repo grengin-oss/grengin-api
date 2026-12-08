@@ -22,7 +22,7 @@ use sea_orm::{
 use uuid::Uuid;
 
 pub const EMPTY_VALUE: &str = "<empty>";
-const GRENGIN_PROXY_CLIENT: &str = "managed-by-grengin-proxy";
+pub const GRENGIN_PROXY_CLIENT: &str = "managed-by-grengin-proxy";
 
 pub fn auth_provider_summary(model: sso_providers::Model) -> AuthProviderSummary {
     let configuration = OidcProviderConfiguration::from_value_for_provider(
