@@ -283,7 +283,7 @@ pub async fn get_sso_provider_by_id(
                     value: model.name,
                 },
                 tenant_id: model.tenant_id.map(|t_id| EditableField {
-                    editable: true,
+                    editable: !model.use_grengin_proxy,
                     value: t_id,
                 }),
                 redirect_url: EditableField {
