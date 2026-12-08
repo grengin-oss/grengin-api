@@ -114,9 +114,9 @@ fn env_flag(env: EnvLookup, names: &[&str]) -> bool {
 
 fn seed_for_template(template: SsoProviderTemplate, env: EnvLookup) -> SsoProviderSeed {
     let proxy_enabled = env_flag(env, &["SSO_PROXY_AUTO_ENABLE", "SSO_PROXY_ENABLED"]);
-    let proxy_jit = env("GRENGIN_PROXY_JIT_PROVISIONING").is_some_and(|value| {
+    let proxy_jit = non_empty_env(env, &["GRENGIN_PROXY_JIT_PROVISIONING"]).is_some_and(|value| {
         !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
+            value.to_ascii_lowercase().as_str(),
             "false" | "0" | "no" | "off"
         )
     });
@@ -249,8 +249,13 @@ impl SsoProviderSeed {
         if !row.is_enabled && self.is_enabled && !self.use_grengin_proxy {
             return BootstrapAction::AdoptCredentials;
         }
-        if self.has_credentials && placeholder_awaits_env_seed(row, secret_configured) {
-            return BootstrapAction::ApplySeed;
+        if placeholder_awaits_env_seed(row, secret_configured) {
+            // An untouched placeholder stays unstamped until env supplies credentials.
+            return if self.has_credentials {
+                BootstrapAction::ApplySeed
+            } else {
+                BootstrapAction::Skip
+            };
         }
         BootstrapAction::MarkBootstrapped
     }
@@ -285,7 +290,7 @@ impl SsoProviderSeed {
             configuration: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
-            bootstrapped_at: Set(Some(now)),
+            bootstrapped_at: Set(self.has_credentials.then_some(now)),
         })
     }
 
@@ -574,16 +579,59 @@ mod tests {
     }
 
     #[test]
-    fn rows_without_env_credentials_are_only_marked() {
+    fn placeholders_wait_for_env_credentials() {
         let empty = seed("google", &HashMap::new());
+        let inserted = empty.new_row(&APP_KEY, Utc::now()).unwrap();
+        assert_eq!(inserted.bootstrapped_at, Set(None));
+
         let placeholder = sso_providers::Model {
             client_id: EMPTY_VALUE.to_string(),
             ..provider_model("google", false)
         };
         assert_eq!(
             empty.action_for(Some(&placeholder), false),
+            BootstrapAction::Skip
+        );
+        assert_eq!(
+            seed("google", &direct_google_env()).action_for(Some(&placeholder), false),
+            BootstrapAction::AdoptCredentials
+        );
+        let proxy = seed("google", &env_of(&[("SSO_PROXY_ENABLED", "true")]));
+        assert_eq!(
+            proxy.action_for(Some(&placeholder), false),
+            BootstrapAction::ApplySeed
+        );
+
+        let configured_by_admin = sso_providers::Model {
+            updated_at: Utc::now() + chrono::Duration::minutes(5),
+            ..provider_model("google", false)
+        };
+        assert_eq!(
+            empty.action_for(Some(&configured_by_admin), true),
             BootstrapAction::MarkBootstrapped
         );
+    }
+
+    #[test]
+    fn empty_proxy_jit_variable_is_unset() {
+        for value in ["", "  "] {
+            let proxy = seed(
+                "google",
+                &env_of(&[
+                    ("SSO_PROXY_ENABLED", "true"),
+                    ("GRENGIN_PROXY_JIT_PROVISIONING", value),
+                ]),
+            );
+            assert!(!proxy.jit_provisioning);
+        }
+        let proxy = seed(
+            "google",
+            &env_of(&[
+                ("SSO_PROXY_ENABLED", "true"),
+                ("GRENGIN_PROXY_JIT_PROVISIONING", "true"),
+            ]),
+        );
+        assert!(proxy.jit_provisioning);
     }
 
     fn direct_google_env() -> HashMap<&'static str, &'static str> {

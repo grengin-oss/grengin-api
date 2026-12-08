@@ -116,10 +116,11 @@ pub async fn oidc_login_start(
     // configured value or is a recognised mobile scheme (msauth://).  Arbitrary
     // redirect_uris are an open-redirect / CSRF vector: an attacker could steer
     // the OAuth dance to their own endpoint, capture the assertion JWT, and then
-    // replay it against the real instance.
+    // replay it against the real instance. The Grengin proxy relays only to web callbacks.
     let redirect_uri_value = match &query.redirect_uri {
         Some(provided) => {
-            let is_mobile = is_azure_mobile_redirect_uri(&provider, provided);
+            let is_mobile =
+                !runtime.use_grengin_proxy && is_azure_mobile_redirect_uri(&provider, provided);
             let matches_configured = default_redirect_uri.as_deref() == Some(provided.as_str());
             if !is_mobile && !matches_configured {
                 return Err(AuthError::InvalidRedirectUri {

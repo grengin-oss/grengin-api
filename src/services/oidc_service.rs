@@ -40,9 +40,9 @@ use openidconnect::{
 use openidconnect::{OAuth2TokenResponse, TokenResponse as OidcTokenResponse};
 use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    Select, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
+    DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Select, TransactionTrait,
 };
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -170,6 +170,8 @@ fn merged_identities(
 }
 
 const PLACEHOLDER_EMAIL_DOMAIN: &str = "users.noreply.oidc";
+// The Grengin SSO proxy before website#82 invented this address for Azure logins without email.
+const PROXY_PLACEHOLDER_EMAIL_DOMAIN: &str = "azure.noreply.oidc";
 
 #[derive(Clone, Copy)]
 struct AzureEmailEvidence {
@@ -203,9 +205,11 @@ fn ensure_proxy_assertion_expected(use_grengin_proxy: bool) -> Result<(), AuthEr
 }
 
 fn is_placeholder_email(email: &str) -> bool {
-    email
-        .rsplit_once('@')
-        .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(PLACEHOLDER_EMAIL_DOMAIN))
+    email.rsplit_once('@').is_some_and(|(_, domain)| {
+        [PLACEHOLDER_EMAIL_DOMAIN, PROXY_PLACEHOLDER_EMAIL_DOMAIN]
+            .iter()
+            .any(|placeholder| domain.eq_ignore_ascii_case(placeholder))
+    })
 }
 
 pub(crate) fn ensure_email_domain_allowed(
@@ -334,6 +338,10 @@ fn oauth_session_key(provider: &str, state: &str) -> String {
     format!("{}:{state}", provider.trim().to_ascii_lowercase())
 }
 
+fn oauth_session_ttl() -> chrono::Duration {
+    chrono::Duration::minutes(15)
+}
+
 pub async fn store_oauth_session(
     database: &DatabaseConnection,
     provider: &str,
@@ -342,6 +350,14 @@ pub async fn store_oauth_session(
     nonce: String,
     redirect_uri: String,
 ) -> Result<(), AuthError> {
+    // Abandoned sign-ins are never consumed, so expired rows are swept here.
+    if let Err(error) = oauth_sessions::Entity::delete_many()
+        .filter(oauth_sessions::Column::CreatedAt.lt(Utc::now() - oauth_session_ttl()))
+        .exec(database)
+        .await
+    {
+        eprintln!("db error while purging expired oauth sessions: {error:?}");
+    }
     oauth_sessions::ActiveModel {
         state: Set(oauth_session_key(provider, state)),
         pkce_verifier: Set(pkce_verifier),
@@ -537,6 +553,36 @@ async fn claim_existing_user(
     Ok(Some(user))
 }
 
+// A deleted account keeps its email and legacy subject (both unique), so provisioning would fail.
+async fn ensure_not_deleted_account(
+    txn: &DatabaseTransaction,
+    login: &SsoLogin<'_>,
+    email: &str,
+) -> Result<(), AuthError> {
+    let mut holder = Condition::any().add(
+        Expr::expr(Func::lower(Expr::col(users::Column::Email))).eq(Func::lower(Expr::val(email))),
+    );
+    if let Some(subject) = login.legacy_subject("google") {
+        holder = holder.add(users::Column::GoogleId.eq(subject));
+    }
+    if let Some(subject) = login.legacy_subject("azure") {
+        holder = holder.add(users::Column::AzureId.eq(subject));
+    }
+    let deleted = users::Entity::find()
+        .filter(users::Column::Status.eq(UserStatus::Deleted))
+        .filter(holder)
+        .count(txn)
+        .await
+        .map_err(|e| {
+            eprintln!("db error while checking deleted accounts {e:?}");
+            AuthError::ServiceTemporarilyUnavailable
+        })?;
+    if deleted > 0 {
+        return Err(AuthError::AccountDeactivated);
+    }
+    Ok(())
+}
+
 // Caller must hold lock_first_user_bootstrap so the first-user decision and insert are atomic.
 async fn provision_sso_user(
     txn: &DatabaseTransaction,
@@ -575,13 +621,15 @@ async fn provision_sso_user(
             eprintln!("the {role_name} role is missing; run migrations before SSO sign-in");
             AuthError::ServiceTemporarilyUnavailable
         })?;
+    let email = login
+        .email
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}@{PLACEHOLDER_EMAIL_DOMAIN}", login.subject));
+    ensure_not_deleted_account(txn, login, &email).await?;
     let now = Utc::now();
     let new_user = users::ActiveModel {
         id: Set(Uuid::new_v4()),
-        email: Set(login
-            .email
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{}@{PLACEHOLDER_EMAIL_DOMAIN}", login.subject))),
+        email: Set(email),
         name: Set(login.display_name.map(str::to_string)),
         google_id: Set(login.legacy_subject("google")),
         azure_id: Set(login.legacy_subject("azure")),
@@ -715,7 +763,7 @@ pub async fn oidc_oauth_callback(
         })?
         .ok_or(AuthError::InvalidToken)?;
     // Reject sessions older than 15 minutes — prevents indefinitely-valid state tokens.
-    if sess.created_at < Utc::now() - chrono::Duration::minutes(15) {
+    if sess.created_at < Utc::now() - oauth_session_ttl() {
         return Err(AuthError::InvalidToken);
     }
     let redirect_uri_value = sess
@@ -1438,11 +1486,13 @@ mod tests {
 
     #[test]
     fn pending_account_rejects_placeholder_email_even_if_verified() {
-        let email = format!("subject@{}", PLACEHOLDER_EMAIL_DOMAIN.to_uppercase());
-        assert!(matches!(
-            ensure_pending_account_email(Some(&email), true),
-            Err(AuthError::InvalidToken)
-        ));
+        for domain in [PLACEHOLDER_EMAIL_DOMAIN, PROXY_PLACEHOLDER_EMAIL_DOMAIN] {
+            let email = format!("subject@{}", domain.to_uppercase());
+            assert!(matches!(
+                ensure_pending_account_email(Some(&email), true),
+                Err(AuthError::InvalidToken)
+            ));
+        }
     }
 
     #[test]
@@ -1908,6 +1958,47 @@ mod tests {
             .expect("keycloak identity linked");
         assert_eq!(linked.subject, "owner-subject");
         assert_eq!(role_names(db, owner.id).await, vec![ROLE_SUPER_ADMIN]);
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_deleted_account_is_refused_instead_of_reprovisioned() {
+        let fresh = FreshDatabase::create().await;
+        let db = &fresh.db;
+        crate::services::owner_bootstrap::ensure_bootstrap_super_admin(
+            db,
+            Some("owner@example.com"),
+        )
+        .await
+        .expect("bootstrap owner");
+        let linking = EmailLinkingMode::VerifiedEmail;
+        let login = keycloak_login("ada-subject", "ada@example.com", &linking);
+        assert!(matches!(
+            resolve_sso_user(db, &login).await,
+            Err(AuthError::AccountPendingApproval)
+        ));
+        let ada = users::Entity::find()
+            .filter(users::Column::Email.eq("ada@example.com"))
+            .one(db)
+            .await
+            .expect("ada lookup")
+            .expect("ada row");
+        let mut deleted: users::ActiveModel = ada.into();
+        deleted.status = Set(UserStatus::Deleted);
+        deleted.update(db).await.expect("delete ada");
+
+        assert!(matches!(
+            resolve_sso_user(db, &login).await,
+            Err(AuthError::AccountDeactivated)
+        ));
+        let mut other_subject = keycloak_login("ada-new-subject", "Ada@Example.com", &linking);
+        other_subject.email_link_verified = true;
+        assert!(matches!(
+            resolve_sso_user(db, &other_subject).await,
+            Err(AuthError::AccountDeactivated)
+        ));
+        assert_eq!(user_count(db).await, 2);
         fresh.remove().await;
     }
 

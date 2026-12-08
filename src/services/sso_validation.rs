@@ -11,6 +11,7 @@ use crate::{
             OidcProviderConfiguration, build_discovered_oidc_client, normalize_provider_slug,
             validate_issuer_url_for_provider, validate_redirect_url_for_provider,
         },
+        sso_provider::is_editable,
         sso_proxy::sso_proxy_jwks_url,
     },
     models::sso_providers,
@@ -139,6 +140,7 @@ pub fn build_draft_config(
         normalize_provider_slug(&provider_input).map_err(|_| AuthError::InvalidProvider {
             provider: Some(provider_input),
         })?;
+    ensure_slug_change_allowed(&model.provider, &provider)?;
     let tenant_id = tenant_id.cloned().or_else(|| model.tenant_id.clone());
     let decrypted_existing_secret =
         decrypt_key(&app_state.settings.auth.app_key, &model.client_secret)
@@ -234,6 +236,16 @@ pub fn leaves_grengin_proxy(
             field: "client_secret",
         }),
     }
+}
+
+// Env bootstrap and the login routes key Google and Azure by slug, so those slugs never move.
+fn ensure_slug_change_allowed(current: &str, next: &str) -> Result<(), AuthError> {
+    if current == next || (is_editable(current) && is_editable(next)) {
+        return Ok(());
+    }
+    Err(AuthError::InvalidProvider {
+        provider: Some(next.to_string()),
+    })
 }
 
 pub fn has_sensitive_changes(
@@ -597,6 +609,15 @@ mod tests {
             leaves_grengin_proxy(&direct, Some("own-client"), None),
             Ok(false)
         ));
+    }
+
+    #[test]
+    fn built_in_provider_slugs_never_move() {
+        assert!(ensure_slug_change_allowed("google", "google").is_ok());
+        assert!(ensure_slug_change_allowed("keycloak", "okta").is_ok());
+        assert!(ensure_slug_change_allowed("google", "google-old").is_err());
+        assert!(ensure_slug_change_allowed("azure", "entra").is_err());
+        assert!(ensure_slug_change_allowed("keycloak", "azure").is_err());
     }
 
     fn leave_proxy_fixture() -> sso_providers::Model {
