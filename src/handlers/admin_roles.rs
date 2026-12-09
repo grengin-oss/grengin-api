@@ -20,7 +20,7 @@ use crate::{
         error::{AuthError, Error},
         permissions::{
             PERMISSION_ROLES_ASSIGN, PERMISSION_ROLES_MANAGE, PERMISSION_ROLES_VIEW,
-            ROLE_DEPARTMENT_ADMIN,
+            ROLE_DEPARTMENT_ADMIN, ROLE_SUPER_ADMIN,
         },
     },
     dto::admin_roles::{
@@ -34,7 +34,8 @@ use crate::{
         auth_audit::record_required_auth_event,
         authorization::{AuthorizationService, PermissionScopeMode},
         role_assignment::{
-            added_permissions, ensure_role_assignment_allowed, ensure_role_definition_allowed,
+            SuperAdminLoss, added_permissions, ensure_active_super_admin_remains,
+            ensure_role_assignment_allowed, ensure_role_definition_allowed,
             ensure_role_grant_allowed, load_role_permission_keys, resolve_permission_ids,
         },
     },
@@ -927,6 +928,9 @@ pub async fn remove_role_from_user(
         eprintln!("assignment delete transaction error: {e}");
         AuthError::DbTimeout
     })?;
+    if role.name == ROLE_SUPER_ADMIN && assignment.scope_department_id.is_none() {
+        ensure_active_super_admin_remains(&txn, SuperAdminLoss::Assignment(assignment_id)).await?;
+    }
     user_role_assignments::Entity::delete_by_id(assignment_id)
         .exec(&txn)
         .await

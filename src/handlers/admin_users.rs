@@ -6,7 +6,7 @@ use crate::{
     auth::{
         claims::Claims,
         error::{AuthError, Error},
-        permissions::{PERMISSION_USERS_MANAGE, PERMISSION_USERS_VIEW},
+        permissions::{PERMISSION_USERS_MANAGE, PERMISSION_USERS_VIEW, ROLE_SUPER_ADMIN},
     },
     dto::{
         admin_user::{
@@ -15,10 +15,11 @@ use crate::{
         common::{PaginationQuery, SortRule},
     },
     models::{
-        departments, roles, user_role_assignments,
-        users::{self, TourGuideMetadata, UserStatus},
+        departments, user_role_assignments,
+        users::{self, UserStatus},
     },
     services::{
+        admin_user_helpers::{self, add_invited_user, set_user_status},
         authorization::{AuthorizationService, PermissionScopeMode},
         role_assignment::{ensure_user_management_allowed, ensure_user_unassignment_allowed},
     },
@@ -32,8 +33,8 @@ use chrono::Utc;
 use migration::extension::postgres::PgExpr;
 use reqwest::StatusCode;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, IntoActiveModel,
-    JoinType, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, JoinType, Order,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
 };
 use uuid::Uuid;
 
@@ -302,61 +303,7 @@ pub async fn add_new_user(
             None,
         )
         .await?;
-    let user_id = Uuid::new_v4();
-    let now = Utc::now();
-    let user = users::ActiveModel {
-        id: Set(user_id),
-        status: Set(UserStatus::Active),
-        picture: Set(None),
-        email: Set(req.email.trim().to_string()),
-        email_verified: Set(false),
-        name: Set(Some(req.name)),
-        password: Set(None),
-        google_id: Set(None),
-        azure_id: Set(None),
-        mfa_enabled: Set(false),
-        mfa_secret: Set(None),
-        created_at: Set(now),
-        updated_at: Set(now),
-        last_login_at: Set(now),
-        password_changed_at: Set(None),
-        hd: Set(req
-            .email
-            .trim()
-            .split_once("@")
-            .map(|splited| splited.1.to_string())),
-        department_id: Set(req.department_id),
-        is_independent: Set(false),
-        effective_permissions: Set(None),
-        metadata: Set(TourGuideMetadata::default().merge_into(None)),
-        identities: Set(None),
-    };
-    user.insert(&app_state.database).await.map_err(|e| {
-        eprintln!("insert error: {e}");
-        AuthError::DbTimeout
-    })?;
-    let role = roles::Entity::find()
-        .filter(roles::Column::Name.eq("User"))
-        .one(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("role lookup error: {e}");
-            AuthError::DbTimeout
-        })?
-        .ok_or(AuthError::ResourceNotFound)?;
-    let assignment = user_role_assignments::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        user_id: Set(user_id),
-        role_id: Set(role.id),
-        scope_department_id: Set(None),
-        assigned_by: Set(claims.user_id),
-        created_at: Set(now),
-        updated_at: Set(now),
-    };
-    assignment.insert(&app_state.database).await.map_err(|e| {
-        eprintln!("role assignment insert error: {e}");
-        AuthError::DbTimeout
-    })?;
+    let user_id = add_invited_user(&app_state.database, claims.user_id, req).await?;
     let _ = authz.recompute_effective_permissions(user_id).await;
     Ok((StatusCode::CREATED, "User added successfully"))
 }
@@ -514,13 +461,7 @@ pub async fn patch_user_status(
         )
         .await?;
     ensure_user_management_allowed(&app_state.database, claims.user_id, user_id).await?;
-    let mut active: users::ActiveModel = model.into();
-    active.status = Set(req.status);
-    active.updated_at = Set(Utc::now());
-    active.update(&app_state.database).await.map_err(|e| {
-        eprintln!("db update error: {e}");
-        AuthError::DbTimeout
-    })?;
+    set_user_status(&app_state.database, model, req.status).await?;
     Ok((StatusCode::OK, "User status updated successfully"))
 }
 
@@ -562,15 +503,9 @@ pub async fn delete_user(
         )
         .await?;
     ensure_user_management_allowed(&app_state.database, claims.user_id, user_id).await?;
-    let mut active_model = user.into_active_model();
-    active_model.updated_at = Set(Utc::now());
-    active_model.status = Set(UserStatus::Deleted);
-    active_model
-        .update(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("db find error: {e}");
-            AuthError::DbTimeout
-        })?;
+    if claims.user_id == user_id && authz.user_has_role_name(user_id, ROLE_SUPER_ADMIN).await? {
+        return Err(AuthError::SuperAdminSelfStatusConflict);
+    }
+    admin_user_helpers::delete_user(&app_state.database, user).await?;
     Ok(StatusCode::NO_CONTENT)
 }

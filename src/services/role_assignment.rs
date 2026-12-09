@@ -7,7 +7,8 @@ use std::{
 };
 
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter,
+    QuerySelect, RelationTrait, sea_query::LockType,
 };
 use uuid::Uuid;
 
@@ -19,7 +20,10 @@ use crate::{
         },
     },
     dto::admin_roles::RoleChangeDeniedPayload,
-    models::{permissions, role_permissions, roles},
+    models::{
+        permissions, role_permissions, roles, user_role_assignments,
+        users::{self, UserStatus},
+    },
     services::{
         auth_audit::{build_audit_payload, record_auth_event},
         permission_grants::{
@@ -369,6 +373,59 @@ async fn deny(
         let _ = record_auth_event(db, "auth.permission_denied", Some(actor_id), payload).await;
     }
     AuthError::PermissionDenied
+}
+
+// What a change takes from the organization's active Super Admins.
+#[derive(Debug, Clone, Copy)]
+pub enum SuperAdminLoss {
+    User(Uuid),
+    Assignment(Uuid),
+}
+
+// Grants are (assignment id, user id) of active org-wide Super Admins. An organization that
+// already has none is left to recover rather than blocked.
+fn keeps_active_super_admin(grants: &[(Uuid, Uuid)], loss: SuperAdminLoss) -> bool {
+    grants.is_empty()
+        || grants.iter().any(|&(assignment_id, user_id)| match loss {
+            SuperAdminLoss::User(id) => user_id != id,
+            SuperAdminLoss::Assignment(id) => assignment_id != id,
+        })
+}
+
+// Call inside the change's transaction: the grants stay locked until it commits, so two Super
+// Admins can't remove each other at once. NO KEY UPDATE leaves role assignment inserts unblocked.
+pub async fn ensure_active_super_admin_remains<C: ConnectionTrait>(
+    conn: &C,
+    loss: SuperAdminLoss,
+) -> Result<(), AuthError> {
+    let grants: Vec<(Uuid, Uuid)> = user_role_assignments::Entity::find()
+        .select_only()
+        .column(user_role_assignments::Column::Id)
+        .column(user_role_assignments::Column::UserId)
+        .join(
+            JoinType::InnerJoin,
+            user_role_assignments::Relation::Roles.def(),
+        )
+        .join(
+            JoinType::InnerJoin,
+            user_role_assignments::Relation::Users.def(),
+        )
+        .filter(roles::Column::Name.eq(ROLE_SUPER_ADMIN))
+        .filter(user_role_assignments::Column::ScopeDepartmentId.is_null())
+        .filter(users::Column::Status.eq(UserStatus::Active))
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple()
+        .all(conn)
+        .await
+        .map_err(|e| {
+            eprintln!("super admin lookup error: {e}");
+            AuthError::DbTimeout
+        })?;
+    if keeps_active_super_admin(&grants, loss) {
+        Ok(())
+    } else {
+        Err(AuthError::LastActiveSuperAdmin)
+    }
 }
 
 #[cfg(test)]
@@ -894,5 +951,40 @@ mod tests {
             check_user_management(&scoped_admin_who_is_also_a_user("a"), &target),
             Ok(())
         );
+    }
+
+    #[test]
+    fn the_last_active_super_admin_cannot_be_removed() {
+        let (owner, owner_grant) = (Uuid::new_v4(), Uuid::new_v4());
+        let (other, other_grant) = (Uuid::new_v4(), Uuid::new_v4());
+        let alone = [(owner_grant, owner)];
+        assert!(!keeps_active_super_admin(
+            &alone,
+            SuperAdminLoss::User(owner)
+        ));
+        assert!(!keeps_active_super_admin(
+            &alone,
+            SuperAdminLoss::Assignment(owner_grant)
+        ));
+        assert!(keeps_active_super_admin(
+            &alone,
+            SuperAdminLoss::User(other)
+        ));
+        let two = [(owner_grant, owner), (other_grant, other)];
+        assert!(keeps_active_super_admin(&two, SuperAdminLoss::User(owner)));
+        assert!(keeps_active_super_admin(
+            &two,
+            SuperAdminLoss::Assignment(owner_grant)
+        ));
+        let doubly_granted = [(owner_grant, owner), (other_grant, owner)];
+        assert!(!keeps_active_super_admin(
+            &doubly_granted,
+            SuperAdminLoss::User(owner)
+        ));
+        assert!(keeps_active_super_admin(
+            &doubly_granted,
+            SuperAdminLoss::Assignment(owner_grant)
+        ));
+        assert!(keeps_active_super_admin(&[], SuperAdminLoss::User(owner)));
     }
 }
