@@ -51,6 +51,7 @@ pub enum AuthErrorCode {
     SuperAdminSelfStatusConflict = 6305,
     McpServerNameConflict = 6306,
     InvalidRequestField = 6307,
+    LastActiveSuperAdmin = 6308,
 
     // 6400-6499: SSO config / admin controls
     SsoProviderNotConfigured = 6400,
@@ -123,6 +124,7 @@ pub enum AuthError {
     EmailAlreadyExist,
     BudgetExceedsParentAvailable,
     SuperAdminSelfStatusConflict,
+    LastActiveSuperAdmin,
 
     OrgDoesNotExist { org_id: Option<Uuid> },
     ResourceNotFound,
@@ -569,6 +571,29 @@ impl AuthError {
                     StatusCode::BAD_REQUEST,
                     ErrorDetail {
                         code: AuthErrorCode::BudgetExceedsParentAvailable,
+                        description: Self::render(description_tpl, &params),
+                        solution: Self::render(solution_tpl, &params),
+                        description_key,
+                        solution_key,
+                        params,
+                        external_code: None,
+                    },
+                )
+            }
+
+            AuthError::LastActiveSuperAdmin => {
+                let params = Self::base_params();
+                let description_key = "error.auth.last_active_super_admin.description".to_string();
+                let solution_key = "error.auth.last_active_super_admin.solution".to_string();
+
+                let description_tpl =
+                    "This would leave the organization without an active super admin.";
+                let solution_tpl = "Make another user a super admin first, then try again.";
+
+                (
+                    StatusCode::CONFLICT,
+                    ErrorDetail {
+                        code: AuthErrorCode::LastActiveSuperAdmin,
                         description: Self::render(description_tpl, &params),
                         solution: Self::render(solution_tpl, &params),
                         description_key,

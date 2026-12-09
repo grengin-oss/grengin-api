@@ -530,6 +530,11 @@ async fn claim_existing_user(
         return Ok(None);
     };
     let user = lock_user_for_login(txn, user_id).await?;
+    // An admin may have changed the address between the lookup and the lock; the account it was
+    // found by is no longer this email's.
+    if user.email.to_lowercase() != email.to_lowercase() {
+        return Ok(None);
+    }
     let provider = login.normalized_provider();
     // A login that may not claim this account learns nothing about it, not even its status.
     let linked_identity = user.identity_for(&provider);
@@ -1072,6 +1077,7 @@ pub async fn oidc_oauth_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::test_database::FreshDatabase;
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
     use openidconnect::{
         AuthUrl, ClientId, ClientSecret, EmptyAdditionalProviderMetadata, IssuerUrl,
@@ -1673,51 +1679,6 @@ mod tests {
         assert!(apple_callback_display_name(Some("not-json")).is_none());
     }
 
-    // First-user provisioning needs an empty users table, which the shared security-test
-    // database cannot promise, so each DB-backed test migrates a database of its own.
-    struct FreshDatabase {
-        server: DatabaseConnection,
-        name: String,
-        db: DatabaseConnection,
-    }
-
-    impl FreshDatabase {
-        async fn create() -> Self {
-            use migration::MigratorTrait;
-            let raw =
-                std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
-            assert!(
-                raw.contains("/grengin_security_test"),
-                "refusing a non-test database"
-            );
-            let server = sea_orm::Database::connect(&raw)
-                .await
-                .expect("test database server");
-            let name = format!("grengin_security_test_sso_{}", Uuid::new_v4().simple());
-            server
-                .execute_unprepared(&format!(r#"CREATE DATABASE "{name}""#))
-                .await
-                .expect("create fresh database");
-            let mut url = url::Url::parse(&raw).expect("database URL");
-            url.set_path(&format!("/{name}"));
-            let db = sea_orm::Database::connect(url.as_str())
-                .await
-                .expect("fresh database");
-            migration::Migrator::up(&db, None)
-                .await
-                .expect("migrate fresh database");
-            Self { server, name, db }
-        }
-
-        async fn remove(self) {
-            self.db.close().await.expect("close fresh database");
-            self.server
-                .execute_unprepared(&format!(r#"DROP DATABASE "{}" WITH (FORCE)"#, self.name))
-                .await
-                .expect("drop fresh database");
-        }
-    }
-
     fn keycloak_login<'a>(
         subject: &'a str,
         email: &'a str,
@@ -2146,6 +2107,96 @@ mod tests {
             Err(AuthError::InvalidToken)
         ));
         assert_eq!(user_count(db).await, 3);
+        fresh.remove().await;
+    }
+
+    async fn wait_for_row_lock_waiter(db: &DatabaseConnection) {
+        let query = sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS n FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted \
+             AND pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())",
+        );
+        for _ in 0..200 {
+            let waiting = db
+                .query_one(query.clone())
+                .await
+                .expect("lock waiters")
+                .map(|row| row.try_get::<i64>("", "n").expect("waiter count"))
+                .unwrap_or_default();
+            if waiting == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the login never queued on the invitation's row lock");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn an_invitation_whose_email_changes_during_sign_in_stays_unclaimed() {
+        let fresh = FreshDatabase::create().await;
+        let db = fresh.db.clone();
+        crate::services::owner_bootstrap::ensure_bootstrap_super_admin(
+            &db,
+            Some("owner@example.com"),
+        )
+        .await
+        .expect("bootstrap owner");
+        let invited: users::ActiveModel = users::Model {
+            email: "ada@example.com".to_string(),
+            ..invited_user()
+        }
+        .into();
+        let ada = invited.insert(&db).await.expect("invite");
+
+        // The admin's correction holds the row while the login finds it by the old address.
+        let admin = db.begin().await.expect("admin edit");
+        let row = users::Entity::find_by_id(ada.id)
+            .lock_exclusive()
+            .one(&admin)
+            .await
+            .expect("lock invite")
+            .expect("invite row");
+        let mut corrected: users::ActiveModel = row.into();
+        corrected.email = Set("ada.byron@example.com".to_string());
+        corrected.update(&admin).await.expect("correct email");
+
+        let login_db = db.clone();
+        let sign_in = tokio::spawn(async move {
+            let disabled = EmailLinkingMode::Disabled;
+            let mut proxy = keycloak_login("ada-subject", "ada@example.com", &disabled);
+            proxy.proxy_assertion = true;
+            proxy.jit_provisioning = false;
+            resolve_sso_user(&login_db, &proxy)
+                .await
+                .map(|user| user.id)
+        });
+        wait_for_row_lock_waiter(&db).await;
+        admin.commit().await.expect("commit correction");
+
+        assert!(matches!(
+            sign_in.await.expect("sign-in task"),
+            Err(AuthError::SsoJitProvisioningDisabled { .. })
+        ));
+        let unclaimed = users::Entity::find_by_id(ada.id)
+            .one(&db)
+            .await
+            .expect("ada lookup")
+            .expect("ada row");
+        assert!(unclaimed.identity_map().is_empty());
+        assert_eq!(user_count(&db).await, 2);
+
+        let disabled = EmailLinkingMode::Disabled;
+        let mut corrected_login = keycloak_login("ada-subject", "ada.byron@example.com", &disabled);
+        corrected_login.proxy_assertion = true;
+        corrected_login.jit_provisioning = false;
+        assert_eq!(
+            resolve_sso_user(&db, &corrected_login)
+                .await
+                .expect("the corrected address accepts the invitation")
+                .id,
+            ada.id
+        );
         fresh.remove().await;
     }
 
