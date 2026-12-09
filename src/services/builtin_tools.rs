@@ -154,6 +154,12 @@ const EXPERIMENTAL_SKILLS: [(Uuid, &str, &str, &str, &str, &str); 2] = [
     ),
 ];
 
+pub fn experimental_skill(id: Uuid) -> Option<skills::Model> {
+    experimental_skills()
+        .into_iter()
+        .find(|skill| skill.id == id)
+}
+
 pub fn experimental_skills() -> Vec<skills::Model> {
     if !experiment_enabled() {
         return Vec::new();
