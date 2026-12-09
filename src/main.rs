@@ -19,8 +19,16 @@ pub mod services;
 pub mod state;
 pub mod utils;
 
-#[tokio::main]
-async fn main() -> Result<(), Error> {
-    init_app().await?;
-    Ok(())
+fn main() -> Result<(), Error> {
+    // The code sandbox re-runs this binary as a one-shot child; it must start no runtime or app.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == js_sandbox::CHILD_FLAG)
+    {
+        std::process::exit(js_sandbox::child_main());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(init_app())
 }

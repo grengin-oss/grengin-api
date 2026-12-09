@@ -33,6 +33,10 @@ use crate::{
             ARTIFACT_SYSTEM_HINT, ArtifactAccum, ArtifactParseEvent, ArtifactParser,
             content_type_to_ext,
         },
+        builtin_tools::{
+            BuiltinRun, ReplyFiles, add_builtin_tools, code_run_summary,
+            execute as execute_builtin, mark_code_call,
+        },
         chat_attachments::{hydrate_prompt_files, validate_incoming_attachments},
         chat_helpers::{
             effective_max_tokens, effective_native_web_search, supports_native_web_search,
@@ -47,7 +51,8 @@ use crate::{
         },
         chat_usage::{TurnEnd, TurnUsage, UsageTotals, with_usage_estimated},
         connector_tool_summary::{
-            ToolFailure, connector_call_summary, result_summary, stored_tool_call, tool_details,
+            ToolFailure, connector_call_summary, fixed_summary, result_summary, stored_tool_call,
+            stored_tool_result, tool_details,
         },
         conversation_access::{
             can_access_conversation, find_active_conversation_for_user,
@@ -1180,6 +1185,14 @@ pub async fn handle_chat_stream(
             },
         );
     }
+    let connector_tool_count = mcp_tool_lookup.len();
+    let mut mcp_tool_lookup = mcp_tool_lookup;
+    if supports_mcp_tools {
+        add_builtin_tools(
+            &mut mcp_tool_lookup,
+            active_skills.iter().map(|skill| skill.identifier.as_str()),
+        );
+    }
     if !is_image_gen {
         hydrate_prompt_files(&mut previous_prompts, claims.user_id, &app_state).await?;
     }
@@ -1194,8 +1207,11 @@ pub async fn handle_chat_stream(
             req.config.clone().unwrap_or(Value::Null),
         );
         if !selected_tools.is_empty()
-            && mcp_tool_lookup.len() == 1
-            && let Some(tool_name) = mcp_tool_lookup.keys().next()
+            && connector_tool_count == 1
+            && let Some(tool_name) = mcp_tool_lookup
+                .iter()
+                .find(|(_, tool)| tool.builtin.is_none())
+                .map(|(name, _)| name)
         {
             provider_request.tool_choice = Some(llm_plugin::ToolChoice::Named(tool_name.clone()));
         }
@@ -1250,6 +1266,8 @@ pub async fn handle_chat_stream(
        let mut next_tool_results: Option<Vec<llm_plugin::ToolResult>> = None;
        let mut tool_round: usize = 0;
        let max_tool_rounds: usize = 3;
+       let mut tool_limit_reached = false;
+       let mut reply_files = ReplyFiles::default();
        let mut pending_mcp_tool_calls: Vec<ToolCall> = Vec::new();
        // tool_id → tool_name for every tool_call SSE emitted to the client (non-artifact).
        // Used to flush unresolved calls as failed results when the stream ends early.
@@ -1920,6 +1938,7 @@ pub async fn handle_chat_stream(
                                None
                            };
                            if let Some(mut tool_call) = tool_call {
+                               mark_code_call(&mut tool_call, descriptor, parsed_input.as_ref());
                                tool_call.text_offset = Some(message_content.encode_utf16().count());
                                tool_calls.push(stored_tool_call(&tool_call));
                                new_llm_message.tools_calls = Set(tool_calls.clone());
@@ -2001,7 +2020,7 @@ pub async fn handle_chat_stream(
                                    emitted_tc.insert(id.clone(), call.tool_name.clone());
                                }
                            }
-                           let tool_call = ChatStreamToolCall {
+                           let mut tool_call = ChatStreamToolCall {
                                summary: Some(connector_call_summary(descriptor, &call.tool_name, Some(&arguments))),
                                tool_name: call.tool_name.clone(),
                                tool_id: call.tool_id.clone(),
@@ -2011,6 +2030,7 @@ pub async fn handle_chat_stream(
                                text_offset: Some(message_content.encode_utf16().count()),
                                ..Default::default()
                            };
+                           mark_code_call(&mut tool_call, descriptor, Some(&arguments));
                            tool_calls.push(stored_tool_call(&tool_call));
                            new_llm_message.tools_calls = Set(tool_calls.clone());
                            new_llm_message.updated_at = Set(Utc::now());
@@ -2180,6 +2200,9 @@ pub async fn handle_chat_stream(
                                cost: message_cost.to_f32(),
                                event: None, tool_call: None, tool_result: None, tool_status: None,
                            }.to_string());
+                       tool_limit_reached = mcp_tooling_enabled
+                           && !pending_mcp_tool_calls.is_empty()
+                           && tool_round >= max_tool_rounds;
                        if mcp_tooling_enabled
                            && !pending_mcp_tool_calls.is_empty()
                            && tool_round < max_tool_rounds
@@ -2208,6 +2231,58 @@ pub async fn handle_chat_stream(
                                    Value::Null => json!({}),
                                    other => json!({ "value": other }),
                                };
+
+                               if let Some(builtin) = tool_ref.builtin {
+                                   if let Some(tool_id) = call.tool_id.clone() {
+                                       let chat_stream = ChatStream {
+                                           tool_status: Some(ChatStreamToolStatus { tool_id, state: ToolCallState::Running }),
+                                           ..Default::default()
+                                       };
+                                       yield Event::default().event(ChatStreamEvents::ToolStatus.to_string()).data(chat_stream.to_string());
+                                   }
+                                   let exec_start = Instant::now();
+                                   let Some(run) = crate::services::mcp_execution::cancellable_tool_call(
+                                       &cancel_handle,
+                                       execute_builtin(&app_state, claims.user_id, builtin, &args_for_call, &mut reply_files),
+                                   ).await else {
+                                       break;
+                                   };
+                                   let duration_ms = exec_start.elapsed().as_millis() as i32;
+                                   if let Some(id) = call.tool_id.as_ref() {
+                                       completed_tr.insert(id.clone());
+                                   }
+                                   let BuiltinRun { details, state, timeout_s, is_error, model_output } = run;
+                                   let tool_result = ChatStreamToolResult {
+                                       tool_name: Some(call.tool_name.clone()),
+                                       tool_id: call.tool_id.clone(),
+                                       kind: Some(ChatToolKind::Code),
+                                       status: Some(if is_error { "error" } else { "success" }.to_string()),
+                                       summary: Some(code_run_summary(&details)),
+                                       state: Some(state),
+                                       duration_ms: Some(duration_ms),
+                                       timeout_s,
+                                       code_run: Some(details),
+                                       ..Default::default()
+                                   };
+                                   tool_results.push(stored_tool_result(&tool_result));
+                                   new_llm_message.tools_results = Set(tool_results.clone());
+                                   new_llm_message.updated_at = Set(Utc::now());
+                                   if let Err(error) = save_reply(&app_state.database, claims.user_id, &new_llm_message).await {
+                                       persist_error = Some(error);
+                                       break 'events;
+                                   }
+                                   let chat_stream = ChatStream { tool_result: Some(tool_result), ..Default::default() };
+                                   yield Event::default().event(ChatStreamEvents::ToolResult.to_string()).data(chat_stream.to_string());
+                                   if let Some(call_id) = call.tool_id.clone() {
+                                       provider_tool_results.push(llm_plugin::ToolResult {
+                                           call_id: llm_plugin::ToolCallId::new(call_id),
+                                           name: call.tool_name.clone(),
+                                           output: crate::services::mcp_execution::output_for_model(model_output),
+                                           is_error,
+                                       });
+                                   }
+                                   continue;
+                               }
 
                                let access_error = match tool_ref.permission {
                                    McpPermission::Denied => Some("mcp access denied".to_string()),
@@ -2582,6 +2657,10 @@ pub async fn handle_chat_stream(
                }
                // Flush any tool calls that were emitted to the client but never got a result.
                // Happens when the stream errors or is cancelled mid-execution.
+               // The limit message is ours, so it skips the sanitizer that hides connector error text.
+               let limit_message = tool_limit_reached.then(|| {
+                   format!("Not run: this reply reached its limit of {max_tool_rounds} tool rounds")
+               });
                for (tool_id, tool_name) in emitted_tc.iter() {
                    if !completed_tr.contains(tool_id) {
                        let failed = ChatStreamToolResult {
@@ -2590,7 +2669,10 @@ pub async fn handle_chat_stream(
                            tool_id: Some(tool_id.clone()),
                            kind: Some(ChatToolKind::Other),
                            status: Some("error".to_string()),
-                           summary: Some(result_summary(&json!({"error": "Tool execution did not complete"}), true)),
+                           summary: Some(match &limit_message {
+                               Some(text) => fixed_summary(text.clone()),
+                               None => result_summary(&json!({"error": "Tool execution did not complete"}), true),
+                           }),
                            state: Some(ToolCallState::Stopped),
                            ..Default::default()
                        };

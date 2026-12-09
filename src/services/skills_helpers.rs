@@ -151,13 +151,15 @@ pub async fn load_skills_for_stream(
         }
     }
 
-    skills::Entity::find()
+    let mut active = skills::Entity::find()
         .filter(skills::Column::Id.is_in(all_ids))
         .filter(skills::Column::IsActive.eq(true))
         .filter(visible_skills_condition(Some(user_id)))
         .all(db)
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+    active.extend(crate::services::builtin_tools::experimental_skills());
+    active
 }
 
 /// Fetch all knowledge rows for a set of skill ids and return their inline
