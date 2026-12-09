@@ -298,6 +298,7 @@ fn classify_exit(status: Option<ExitStatus>, stderr: &str) -> Failure {
 }
 
 fn apply_limits() -> std::io::Result<()> {
+    prefer_child_for_oom_kill();
     for (resource, value) in [
         (libc::RLIMIT_AS, ADDRESS_SPACE_BYTES),
         (libc::RLIMIT_CPU, CPU_SECONDS),
@@ -315,6 +316,22 @@ fn apply_limits() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+// The child shares the API container's memory cap; when that cap is hit, the kernel must kill
+// the run, not the API. Best effort: a refused write leaves the default score.
+fn prefer_child_for_oom_kill() {
+    // SAFETY: open, write and close are async-signal-safe and touch only this process's own file.
+    unsafe {
+        let fd = libc::open(
+            c"/proc/self/oom_score_adj".as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC,
+        );
+        if fd >= 0 {
+            libc::write(fd, b"1000".as_ptr().cast(), 4);
+            libc::close(fd);
+        }
+    }
 }
 
 #[cfg(test)]
