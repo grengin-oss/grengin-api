@@ -24,7 +24,7 @@ use crate::{
     },
     models::ai_engines::{self, ApiKeyStatus},
     services::{
-        ai_engine_defaults::{enabled_after_key, starter_models},
+        ai_engine_defaults::{catalog_starter_models, enabled_after_key},
         ai_engine_helpers::save_engine_if_unchanged,
         authorization::{AuthorizationService, PermissionScopeMode},
         provider_chat::provider_error_class,
@@ -922,9 +922,10 @@ pub async fn create_engine(
             is_enabled = false;
             policy
         } else {
-            let models = request
-                .whitelisted_models
-                .unwrap_or_else(|| starter_models(&manifest));
+            let models = match request.whitelisted_models {
+                Some(models) => models,
+                None => catalog_starter_models(&state.req_client, &manifest).await,
+            };
             let default = request
                 .default_model
                 .or_else(|| models.first().cloned())

@@ -15,7 +15,7 @@ use crate::{
         save_engine_if_unchanged, sort_engines_by_readiness,
     },
     services::{
-        ai_engine_defaults::{enabled_after_key, starter_models},
+        ai_engine_defaults::{catalog_starter_models, enabled_after_key},
         ai_plugin::{
             apply_base_url_override, apply_grengin_update, check_replacement_connection,
             discover_custom_engine_models, ensure_key_follows_destination, is_catalog_grengin,
@@ -376,7 +376,7 @@ pub async fn update_ai_engines_by_key(
         manifest
             .models
             .retain(|model| ai_engine.whitelist_models.contains(&model.id));
-        let models = starter_models(&manifest);
+        let models = catalog_starter_models(&app_state.req_client, &manifest).await;
         if !models.is_empty() {
             if req.default_model.is_none() {
                 active_model.default_model = Set(models[0].clone());

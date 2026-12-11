@@ -4,7 +4,18 @@
 use llm_plugin::{ProviderManifestV1, ProviderModelType};
 use std::collections::HashSet;
 
-pub fn starter_models(manifest: &ProviderManifestV1) -> Vec<String> {
+use crate::services::models_cache::catalog_default_model;
+
+pub async fn catalog_starter_models(
+    req_client: &reqwest::Client,
+    manifest: &ProviderManifestV1,
+) -> Vec<String> {
+    let preferred = catalog_default_model(req_client, &manifest.id).await;
+    starter_models(manifest, preferred.as_deref())
+}
+
+// The catalog default leads the list (it becomes the engine default), then the newest models.
+pub fn starter_models(manifest: &ProviderManifestV1, preferred: Option<&str>) -> Vec<String> {
     let mut models = manifest
         .models
         .iter()
@@ -38,13 +49,17 @@ pub fn starter_models(manifest: &ProviderManifestV1) -> Vec<String> {
     let image = models
         .iter()
         .find(|model| model.model_type == ProviderModelType::ImageGenerator);
-    let mut seen = HashSet::new();
-    let mut selected = models
+    let text_models = models
         .iter()
-        .filter(|model| model.model_type == ProviderModelType::TextGenerator)
-        .filter(|model| seen.insert(model.id.clone()))
+        .filter(|model| model.model_type == ProviderModelType::TextGenerator);
+    let preferred = preferred.filter(|id| text_models.clone().any(|model| model.id == *id));
+    let mut seen = HashSet::new();
+    let mut selected = preferred
+        .into_iter()
+        .chain(text_models.map(|model| model.id.as_str()))
+        .filter(|id| seen.insert(*id))
         .take(if image.is_some() { 2 } else { 3 })
-        .map(|model| model.id.clone())
+        .map(str::to_string)
         .collect::<Vec<_>>();
     if let Some(image) = image {
         selected.push(image.id.clone());
@@ -76,11 +91,28 @@ mod tests {
             {"id":"second","name":"Second","modelType":"text_generator","metadata":{"launchDate":"2026-09-01"}},
             {"id":"image","name":"Image","modelType":"image_generator","metadata":{"launchDate":"2026-09-01"}}
         ])).unwrap();
-        assert_eq!(starter_models(&manifest), vec!["new", "second", "image"]);
+        assert_eq!(
+            starter_models(&manifest, None),
+            vec!["new", "second", "image"]
+        );
+        assert_eq!(
+            starter_models(&manifest, Some("old")),
+            vec!["old", "new", "image"]
+        );
+        assert_eq!(
+            starter_models(&manifest, Some("second")),
+            vec!["second", "new", "image"]
+        );
+        for ignored in ["retired", "embed", "image", "missing"] {
+            assert_eq!(
+                starter_models(&manifest, Some(ignored)),
+                vec!["new", "second", "image"]
+            );
+        }
         manifest
             .models
             .retain(|model| model.model_type == ProviderModelType::TextEmbedder);
-        assert!(starter_models(&manifest).is_empty());
+        assert!(starter_models(&manifest, Some("embed")).is_empty());
     }
 
     #[test]
