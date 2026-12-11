@@ -277,7 +277,6 @@ pub async fn build_retrieval_prompt<C: ConnectionTrait>(
 pub fn assemble_prompts_with_budget(
     summary: Option<Prompt>,
     retrieval: Option<Prompt>,
-    project_retrieval: Option<Prompt>,
     mut recent: Vec<Prompt>,
     mut current: Vec<Prompt>,
     max_tokens: usize,
@@ -287,10 +286,7 @@ pub fn assemble_prompts_with_budget(
     if let Some(p) = summary.clone() {
         prompts.push(p);
     }
-    if let Some(p) = retrieval.clone() {
-        prompts.push(p);
-    }
-    if let Some(p) = project_retrieval.clone() {
+    if let Some(p) = retrieval {
         prompts.push(p);
     }
     prompts.extend(recent.clone());
@@ -299,12 +295,9 @@ pub fn assemble_prompts_with_budget(
         return prompts;
     }
 
-    // Tier 2: drop conversation history (lowest value density)
+    // Tier 2: drop retrieved conversation history (lowest value density)
     let mut prompts = Vec::new();
-    if let Some(p) = summary.clone() {
-        prompts.push(p);
-    }
-    if let Some(p) = project_retrieval.clone() {
+    if let Some(p) = summary {
         prompts.push(p);
     }
     prompts.extend(recent.clone());
@@ -313,18 +306,7 @@ pub fn assemble_prompts_with_budget(
         return prompts;
     }
 
-    // Tier 3: drop project docs too
-    let mut prompts = Vec::new();
-    if let Some(p) = summary.clone() {
-        prompts.push(p);
-    }
-    prompts.extend(recent.clone());
-    prompts.extend(current.clone());
-    if estimate_tokens(&prompts) <= max_tokens {
-        return prompts;
-    }
-
-    // Tier 4: bare — recent + current only
+    // Tier 3: bare — recent + current only
     let mut prompts = Vec::new();
     prompts.append(&mut recent);
     prompts.append(&mut current);
@@ -988,23 +970,21 @@ pub fn project_instructions_text(
     ))
 }
 
-pub fn text_tokens(text: &str) -> usize {
-    usize::try_from(estimate_text_tokens(text)).unwrap_or(usize::MAX)
-}
-
-// Without conversation memory the history goes out unchanged; project chunks get what is left.
-pub fn prompts_without_memory(
+// Project chunks are the last thing added: they take only the budget the finished prompt leaves,
+// and go after the leading system prompts, so nothing already in the prompt changes.
+pub fn add_project_context(
+    prompts: &mut Vec<Prompt>,
     project: Option<&ProjectContext>,
-    recent: Vec<Prompt>,
-    current: Vec<Prompt>,
     max_tokens: usize,
-) -> Vec<Prompt> {
-    let mut prompts = recent.into_iter().chain(current).collect::<Vec<_>>();
-    let remaining = max_tokens.saturating_sub(estimate_tokens(&prompts));
+) {
+    let remaining = max_tokens.saturating_sub(estimate_tokens(prompts));
     if let Some(prompt) = project.and_then(|context| context.fit(remaining)) {
-        prompts.insert(0, prompt);
+        let insert_at = prompts
+            .iter()
+            .position(|prompt| prompt.role != ChatRole::System)
+            .unwrap_or(prompts.len());
+        prompts.insert(insert_at, prompt);
     }
-    prompts
 }
 
 impl ChatRole {
@@ -1056,42 +1036,49 @@ mod tests {
     }
 
     #[test]
-    fn without_memory_history_stays_whole_and_project_chunks_take_only_what_is_left() {
-        let history = vec![prompt("h".repeat(7600 * 4))];
-        let current = vec![prompt("What do the sources say?".into())];
-        let history_tokens = super::estimate_tokens(&history) + super::estimate_tokens(&current);
+    fn project_chunks_take_only_the_budget_the_finished_prompt_leaves() {
+        use crate::models::messages::ChatRole;
+        let system = |text: String| crate::dto::prompt::Prompt {
+            role: ChatRole::System,
+            text,
+            files: Vec::new(),
+        };
         let chunks = (0..4)
             .map(|i| chunk(&format!("{i} {}", "c".repeat(1224))))
             .collect();
         let context = super::ProjectContext::from_rows(chunks, false).unwrap();
+        let history = prompt("h".repeat(7600 * 4));
+        let current = prompt("What do the sources say?".into());
 
-        let prompts =
-            super::prompts_without_memory(Some(&context), history.clone(), current.clone(), 8000);
+        // 7,606 tokens of history and message leave 394: one chunk (314) fits, ahead of history.
+        let mut prompts = vec![history.clone(), current.clone()];
+        super::add_project_context(&mut prompts, Some(&context), 8000);
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[0].text.starts_with("Relevant project documents:"));
+        assert_eq!(prompts[1].text, history.text);
         assert!(super::estimate_tokens(&prompts) <= 8000);
-        assert!(history_tokens < 8000);
-        assert_eq!(prompts.len(), 3, "some project context still fits");
-        assert_eq!(prompts[1].text, history[0].text);
-        assert_eq!(prompts[2].text, current[0].text);
 
-        let full =
-            super::prompts_without_memory(Some(&context), history.clone(), current.clone(), 7600);
-        assert_eq!(
-            full.len(),
-            2,
-            "history over budget: no project context, history unchanged"
-        );
-        assert_eq!(full[0].text, history[0].text);
+        // System prompt, instructions, skills and connector context (200) bring the prompt to
+        // 7,806: the last 194 tokens hold no chunk, and nothing else changes.
+        let finished = vec![
+            system("s".repeat(200 * 4)),
+            history.clone(),
+            current.clone(),
+        ];
+        let mut prompts = finished.clone();
+        super::add_project_context(&mut prompts, Some(&context), 8000);
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts.iter().zip(&finished).all(|(a, b)| a.text == b.text));
 
-        // 7,600 history tokens plus a 200-token system prompt and project instructions: 7,806.
-        let instructions = super::text_tokens(&"i".repeat(200 * 4));
-        let with_instructions =
-            super::prompts_without_memory(Some(&context), history, current, 8000 - instructions);
-        assert_eq!(
-            with_instructions.len(),
-            2,
-            "no chunk fits in the last 194 tokens"
-        );
-        assert!(super::estimate_tokens(&with_instructions) + instructions <= 8000);
+        // With room, chunks go after every leading system prompt.
+        let mut prompts = vec![
+            system("Rules".into()),
+            system("Connectors".into()),
+            prompt("Hello".into()),
+        ];
+        super::add_project_context(&mut prompts, Some(&context), 8000);
+        assert!(prompts[2].text.starts_with("Relevant project documents:"));
+        assert_eq!(prompts[3].text, "Hello");
     }
 
     #[test]

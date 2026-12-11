@@ -70,11 +70,11 @@ use crate::{
         },
         provider_resolver::{ResolveProviderError, model_route, resolve_provider},
         rag::{
-            EmbeddingTarget, ProjectContext, assemble_prompts_with_budget, begin_history_snapshot,
+            EmbeddingTarget, ProjectContext, add_project_context, assemble_prompts_with_budget, begin_history_snapshot,
             build_retrieval_prompt, embed_messages, embed_retrieval_query, end_history_snapshot,
             has_searchable_project_sources, load_recent_prompts, load_summary,
-            project_instructions_text, project_sources_prompt, prompts_without_memory,
-            summary_usable_with_cutoff, text_tokens, update_conversation_summary,
+            project_instructions_text, project_sources_prompt, summary_usable_with_cutoff,
+            update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
         reply_ledger::{charge_unsaved_reply, save_reply},
@@ -996,33 +996,21 @@ pub async fn handle_chat_stream(
             _ => None,
         };
     let project_instructions = project_instructions_text(&linked_projects, via_gateway);
-    let instruction_tokens = [
-        system_prompt_text.as_deref(),
-        project_instructions.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(text_tokens)
-    .sum::<usize>();
     let context_budget = app_state.settings.rag.max_context_tokens;
     let mut previous_prompts = if app_state.settings.rag.enabled {
         assemble_prompts_with_budget(
             summary_prompt,
             retrieval_prompt,
-            project_context
-                .as_ref()
-                .and_then(|context| context.fit(context_budget.saturating_sub(instruction_tokens))),
+            None,
             recent_prompts,
             current_prompts.clone(),
             context_budget,
         )
     } else {
-        prompts_without_memory(
-            project_context.as_ref(),
-            recent_prompts,
-            current_prompts.clone(),
-            context_budget.saturating_sub(instruction_tokens),
-        )
+        recent_prompts
+            .into_iter()
+            .chain(current_prompts.iter().cloned())
+            .collect()
     };
     if let Some(text) = system_prompt_text {
         previous_prompts.insert(
@@ -1194,6 +1182,7 @@ pub async fn handle_chat_stream(
             },
         );
     }
+    add_project_context(&mut previous_prompts, project_context.as_ref(), context_budget);
     if !is_image_gen {
         hydrate_prompt_files(&mut previous_prompts, claims.user_id, &app_state).await?;
     }
