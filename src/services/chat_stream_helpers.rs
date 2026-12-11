@@ -862,6 +862,7 @@ mod tests {
             supports_reasoning: false,
             supports_vision: false,
             supports_audio: false,
+            supports_video: false,
             supports_pdf_native: false,
             supports_web_search: false,
             supports_multiple_images: false,

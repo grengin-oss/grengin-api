@@ -232,6 +232,7 @@ pub fn to_model_info(provider_key: &str, model: ProviderModel) -> ModelInfo {
         supports_reasoning: chat.is_some_and(|chat| chat.reasoning),
         supports_vision: chat.is_some_and(|chat| chat.vision),
         supports_audio: metadata_bool(&model, "supportsAudio"),
+        supports_video: metadata_bool(&model, "supportsVideo"),
         supports_pdf_native: metadata_bool(&model, "supportsPdfNative"),
         supports_web_search: metadata_bool(&model, "supportsWebSearch"),
         supports_multiple_images: crate::services::models_cache::multiple_images_support(
@@ -350,6 +351,7 @@ mod tests {
             supports_reasoning: false,
             supports_vision: false,
             supports_audio: false,
+            supports_video: false,
             supports_pdf_native: false,
             supports_web_search: false,
             supports_multiple_images: false,

@@ -133,6 +133,7 @@ pub struct ModelInfo {
     pub supports_reasoning: bool,
     pub supports_vision: bool,
     pub supports_audio: bool,
+    pub supports_video: bool,
     pub supports_pdf_native: bool,
     pub supports_web_search: bool,
     pub supports_multiple_images: bool,
