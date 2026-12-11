@@ -604,18 +604,12 @@ pub async fn add_project_source(
         AuthError::DbTimeout
     })?;
 
-    if let Some(fid) = inserted.file_id {
-        process_source_before_response(
-            app_state,
-            claims.user_id,
-            inserted.id,
-            inserted.project_id,
-            fid,
-        )
-        .await;
-    }
+    let source = match inserted.file_id {
+        Some(fid) => process_source_before_response(app_state, claims.user_id, inserted, fid).await,
+        None => inserted,
+    };
 
-    Ok((StatusCode::CREATED, Json(source_to_response(inserted))))
+    Ok((StatusCode::CREATED, Json(source_to_response(source))))
 }
 
 #[utoipa::path(
@@ -1065,16 +1059,10 @@ pub async fn add_project_artifact(
         AuthError::DbTimeout
     })?;
 
-    process_source_before_response(
-        app_state,
-        claims.user_id,
-        inserted.id,
-        inserted.project_id,
-        file_uuid,
-    )
-    .await;
+    let source =
+        process_source_before_response(app_state, claims.user_id, inserted, file_uuid).await;
 
-    Ok((StatusCode::CREATED, Json(source_to_response(inserted))))
+    Ok((StatusCode::CREATED, Json(source_to_response(source))))
 }
 
 // --- artifact CRUD ---
@@ -1229,18 +1217,12 @@ pub async fn update_project_artifact(
         AuthError::DbTimeout
     })?;
 
-    if let Some(fid) = retrigger_file_id {
-        process_source_before_response(
-            app_state,
-            claims.user_id,
-            updated.id,
-            updated.project_id,
-            fid,
-        )
-        .await;
-    }
+    let source = match retrigger_file_id {
+        Some(fid) => process_source_before_response(app_state, claims.user_id, updated, fid).await,
+        None => updated,
+    };
 
-    Ok((StatusCode::OK, Json(source_to_response(updated))))
+    Ok((StatusCode::OK, Json(source_to_response(source))))
 }
 
 #[utoipa::path(

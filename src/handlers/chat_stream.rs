@@ -70,10 +70,11 @@ use crate::{
         },
         provider_resolver::{ResolveProviderError, model_route, resolve_provider},
         rag::{
-            EmbeddingTarget, assemble_prompts_with_budget, begin_history_snapshot,
-            build_retrieval_prompt, embed_messages, embed_retrieval_query, end_history_snapshot,
-            load_recent_prompts, load_summary, project_sources_prompt, summary_usable_with_cutoff,
-            update_conversation_summary,
+            EmbeddingTarget, ProjectContext, add_project_context, assemble_prompts_with_budget,
+            begin_history_snapshot, build_retrieval_prompt, embed_messages, embed_retrieval_query,
+            end_history_snapshot, has_searchable_project_sources, load_project_context,
+            load_recent_prompts, load_summary, project_instructions_text,
+            summary_usable_with_cutoff, update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
         reply_ledger::{charge_unsaved_reply, save_reply},
@@ -728,7 +729,7 @@ pub async fn handle_chat_stream(
     let image_prompt = retrieval_query.clone();
     let mut summary_prompt: Option<Prompt> = None;
     let mut retrieval_prompt: Option<Prompt> = None;
-    let mut project_retrieval_prompt: Option<Prompt> = None;
+    let mut project_context: Option<ProjectContext> = None;
     let mut recent_prompts: Vec<Prompt> = Vec::new();
     let mut linked_projects = Vec::new();
     let mut edit_in_progress: Option<EditInProgress> = None;
@@ -768,29 +769,27 @@ pub async fn handle_chat_stream(
             load_readable_linked_projects(&app_state.database, conversation_id, claims.user_id)
                 .await?;
 
+        // Project sources need only an embedding model; RAG_ENABLED is conversation memory.
         let mut retrieval_embedding = None;
-        if app_state.settings.rag.enabled {
-            let top_k = app_state.settings.rag.retrieval_top_k;
-            if app_state.settings.rag.retrieval_enabled || !linked_projects.is_empty() {
-                retrieval_embedding = embed_retrieval_query(
-                    &app_state,
-                    claims.user_id,
-                    conversation_id,
-                    &retrieval_query,
-                )
-                .await?;
-            }
-            if let Some(query) = retrieval_embedding.as_ref() {
-                project_retrieval_prompt = project_sources_prompt(
-                    &app_state,
-                    &linked_projects,
-                    query,
-                    top_k,
-                    !via_gateway,
-                )
-                .await;
-            }
+        let rag = &app_state.settings.rag;
+        let search_projects = has_searchable_project_sources(&app_state, &linked_projects).await;
+        if (rag.enabled && rag.retrieval_enabled) || search_projects {
+            retrieval_embedding = embed_retrieval_query(
+                &app_state,
+                claims.user_id,
+                conversation_id,
+                &retrieval_query,
+            )
+            .await?;
         }
+        project_context = load_project_context(
+            &app_state,
+            &linked_projects,
+            retrieval_embedding.as_ref().filter(|_| search_projects),
+            rag.retrieval_top_k,
+            !via_gateway,
+        )
+        .await;
 
         let snapshot = begin_history_snapshot(&app_state.database).await?;
         // A new message continues the thread on screen; an edit's new version takes the edited
@@ -893,21 +892,22 @@ pub async fn handle_chat_stream(
         .await?;
         if let Some(project) = requested_project {
             link_project(&app_state.database, created.0, project.id).await?;
-            if app_state.settings.rag.enabled
-                && let Some(query) =
-                    embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
-                        .await?
-            {
-                project_retrieval_prompt = project_sources_prompt(
-                    &app_state,
-                    std::slice::from_ref(&project),
-                    &query,
-                    app_state.settings.rag.retrieval_top_k,
-                    !via_gateway,
-                )
-                .await;
-            }
-            linked_projects = vec![project];
+            let project = std::slice::from_ref(&project);
+            let query = if has_searchable_project_sources(&app_state, project).await {
+                embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
+                    .await?
+            } else {
+                None
+            };
+            project_context = load_project_context(
+                &app_state,
+                project,
+                query.as_ref(),
+                app_state.settings.rag.retrieval_top_k,
+                !via_gateway,
+            )
+            .await;
+            linked_projects = project.to_vec();
         }
         created
     };
@@ -988,71 +988,52 @@ pub async fn handle_chat_stream(
             files: message.files,
         })
         .collect();
+    let system_prompt_text =
+        match system_prompts::resolve_system_prompt(&app_state.database, claims.user_id).await {
+            Ok(Some(prompt)) if !prompt.prompt_text.trim().is_empty() => Some(prompt.prompt_text),
+            _ => None,
+        };
+    let project_instructions = project_instructions_text(&linked_projects, via_gateway);
+    let context_budget = app_state.settings.rag.max_context_tokens;
     let mut previous_prompts = if app_state.settings.rag.enabled {
         assemble_prompts_with_budget(
             summary_prompt,
             retrieval_prompt,
-            project_retrieval_prompt,
             recent_prompts,
             current_prompts.clone(),
-            app_state.settings.rag.max_context_tokens,
+            context_budget,
         )
     } else {
-        let mut prompts = recent_prompts;
-        prompts.extend(current_prompts.clone());
-        prompts
+        recent_prompts
+            .into_iter()
+            .chain(current_prompts.iter().cloned())
+            .collect()
     };
-    if let Ok(Some(system_prompt)) =
-        system_prompts::resolve_system_prompt(&app_state.database, claims.user_id).await
-    {
-        if !system_prompt.prompt_text.trim().is_empty() {
+    if let Some(text) = system_prompt_text {
+        previous_prompts.insert(
+            0,
+            Prompt {
+                role: ChatRole::System,
+                text,
+                files: Vec::new(),
+            },
+        );
+    }
+    if let Some(project_text) = project_instructions {
+        if let Some(existing) = previous_prompts
+            .iter_mut()
+            .find(|p| p.role == ChatRole::System)
+        {
+            existing.text = format!("{}\n\n---\n\n{}", project_text, existing.text);
+        } else {
             previous_prompts.insert(
                 0,
                 Prompt {
                     role: ChatRole::System,
-                    text: system_prompt.prompt_text,
+                    text: project_text,
                     files: Vec::new(),
                 },
             );
-        }
-    }
-    if !linked_projects.is_empty() {
-        let mut project_blocks: Vec<String> = linked_projects
-            .into_iter()
-            .filter_map(|p| {
-                let instr = p.instructions?;
-                let trimmed = instr.trim().to_string();
-                if trimmed.is_empty() {
-                    return None;
-                }
-                Some(if via_gateway {
-                    trimmed
-                } else {
-                    format!("## Project: {}\n{}", p.name, trimmed)
-                })
-            })
-            .collect();
-        if !project_blocks.is_empty() {
-            project_blocks.sort();
-            let project_text = format!(
-                "You are working within the context of the following project(s). Follow their instructions carefully.\n\n{}",
-                project_blocks.join("\n\n---\n\n")
-            );
-            if let Some(existing) = previous_prompts
-                .iter_mut()
-                .find(|p| p.role == ChatRole::System)
-            {
-                existing.text = format!("{}\n\n---\n\n{}", project_text, existing.text);
-            } else {
-                previous_prompts.insert(
-                    0,
-                    Prompt {
-                        role: ChatRole::System,
-                        text: project_text,
-                        files: Vec::new(),
-                    },
-                );
-            }
         }
     }
     let active_skills = if is_image_gen {
@@ -1198,6 +1179,11 @@ pub async fn handle_chat_stream(
             },
         );
     }
+    add_project_context(
+        &mut previous_prompts,
+        project_context.as_ref(),
+        context_budget,
+    );
     if !is_image_gen {
         hydrate_prompt_files(&mut previous_prompts, claims.user_id, &app_state).await?;
     }

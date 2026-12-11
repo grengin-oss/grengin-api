@@ -73,6 +73,7 @@ pub async fn init_app() -> Result<(), Error> {
     spawn_analytics_cache_refresh(app_state.database.clone());
     spawn_audit_log_retention_worker(app_state.database.clone());
     spawn_storage_alerts(app_state.clone());
+    crate::services::project_source_processing::spawn_pending_chunk_embedding(app_state.clone());
     let configured_origins = std::env::var("CORS_ALLOWED_ORIGINS")
         .or_else(|_| std::env::var("REDIRECT_URL"))
         .ok();

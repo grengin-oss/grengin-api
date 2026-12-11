@@ -4,15 +4,17 @@
 use base64::prelude::*;
 use chrono::Utc;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter,
-    Statement,
+    ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement,
 };
 use uuid::Uuid;
 
 use crate::{
     config::setting::EmbeddingSettings,
     error::AppError,
-    models::{files, project_source_chunks, project_sources, project_sources::ProcessingStatus},
+    models::{
+        files, project_source_chunks, project_sources, project_sources::ProcessingStatus, projects,
+    },
     services::{
         file_storage::{FileWrite, StorageCategory, store_file_bytes},
         llm_usage_gate::{TokenCounts, UsagePurpose, UsageSubject, authorize_usage},
@@ -316,49 +318,180 @@ pub async fn delete_source_chunks(
     Ok(())
 }
 
+// Text is stored first and embedded after, so a file is readable without an embedding model.
 async fn store_chunks(
     db: &DatabaseConnection,
     source_id: Uuid,
     project_id: Uuid,
     chunks: &[String],
-    embeddings: &[Vec<f32>],
-    config: &EmbeddingSettings,
 ) -> Result<(), AppError> {
     delete_source_chunks(db, source_id).await?;
-
     let now = Utc::now();
-    for (i, (chunk, embedding)) in chunks.iter().zip(embeddings.iter()).enumerate() {
-        // $9::vector cast required — SeaORM has no pgvector type and no crate integration exists.
-        let sql = r#"
-            INSERT INTO "project_source_chunks"
-                ("id", "projectSourceId", "projectId", "chunkIndex", "content",
-                 "provider", "model", "dimensions", "embedding", "createdAt")
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::vector, $10)
-            ON CONFLICT ("projectSourceId", "chunkIndex") DO NOTHING
-        "#;
-        db.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            sql,
-            vec![
-                Uuid::new_v4().into(),
-                source_id.into(),
-                project_id.into(),
-                (i as i32).into(),
-                chunk.clone().into(),
-                config.provider.clone().into(),
-                config.model.clone().into(),
-                config.dimensions.into(),
-                format_pgvector(embedding).into(),
-                now.into(),
-            ],
-        ))
+    let rows = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| project_source_chunks::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            project_source_id: Set(source_id),
+            project_id: Set(project_id),
+            chunk_index: Set(i as i32),
+            content: Set(chunk.clone()),
+            created_at: Set(now),
+            // Unset, not Set(None): a NULL bound as text is rejected by the pgvector column.
+            ..Default::default()
+        });
+    project_source_chunks::Entity::insert_many(rows)
+        .exec_without_returning(db)
         .await
         .map_err(|e| {
             eprintln!("chunk insert error: {e}");
             AppError::DbTimeout
         })?;
+    Ok(())
+}
+
+// Embeds a source's chunks that the enabled model has not embedded. A failure leaves them
+// readable but unsearched; the next backfill retries.
+async fn embed_source_chunks(app_state: &SharedState, user_id: Uuid, source_id: Uuid) {
+    let Some(config) = app_state
+        .settings
+        .get_embedding_config()
+        .await
+        .filter(|config| config.is_enabled)
+    else {
+        return;
+    };
+    if let Err(e) = embed_missing_chunks(app_state, &config, user_id, source_id).await {
+        eprintln!("source {source_id} embedding skipped: {e:?}");
+    }
+}
+
+async fn embed_missing_chunks(
+    app_state: &SharedState,
+    config: &EmbeddingSettings,
+    user_id: Uuid,
+    source_id: Uuid,
+) -> Result<(), AppError> {
+    let db = &app_state.database;
+    // Only id and text: the pgvector column does not decode into the model's String.
+    let chunks = project_source_chunks::Entity::find()
+        .filter(project_source_chunks::Column::ProjectSourceId.eq(source_id))
+        .filter(not_embedded_by(config))
+        .order_by_asc(project_source_chunks::Column::ChunkIndex)
+        .select_only()
+        .column(project_source_chunks::Column::Id)
+        .column(project_source_chunks::Column::Content)
+        .into_tuple::<(Uuid, String)>()
+        .all(db)
+        .await
+        .map_err(|_| AppError::DbTimeout)?;
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let subject = UsageSubject {
+        user_id,
+        purpose: UsagePurpose::SourceEmbedding,
+        conversation_id: None,
+    };
+    let texts = chunks.iter().map(|(_, content)| content.clone()).collect();
+    let embeddings = generate_embeddings(app_state, config, subject, texts)
+        .await?
+        .ok_or(AppError::ServiceTemporarilyUnavailable)?;
+    for ((chunk_id, _), embedding) in chunks.iter().zip(embeddings.iter()) {
+        // $4::vector cast required — SeaORM has no pgvector type and no crate integration exists.
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"UPDATE "project_source_chunks"
+                SET "provider" = $1, "model" = $2, "dimensions" = $3, "embedding" = $4::vector
+                WHERE "id" = $5"#,
+            vec![
+                config.provider.clone().into(),
+                config.model.clone().into(),
+                config.dimensions.into(),
+                format_pgvector(embedding).into(),
+                (*chunk_id).into(),
+            ],
+        ))
+        .await
+        .map_err(|e| {
+            eprintln!("chunk embedding update error: {e}");
+            AppError::DbTimeout
+        })?;
     }
     Ok(())
+}
+
+fn not_embedded_by(config: &EmbeddingSettings) -> Condition {
+    Condition::any()
+        .add(project_source_chunks::Column::Embedding.is_null())
+        .add(project_source_chunks::Column::Provider.ne(config.provider.as_str()))
+        .add(project_source_chunks::Column::Model.ne(config.model.as_str()))
+        .add(project_source_chunks::Column::Provider.is_null())
+        .add(project_source_chunks::Column::Model.is_null())
+}
+
+// At startup and when embeddings are switched on: text stored while they were off, or embedded
+// by another model, becomes searchable. Each source is charged to its project's owner.
+pub fn spawn_pending_chunk_embedding(app_state: SharedState) {
+    tokio::spawn(async move { embed_pending_project_sources(&app_state).await });
+}
+
+pub(crate) async fn embed_pending_project_sources(app_state: &SharedState) {
+    let Some(config) = app_state
+        .settings
+        .get_embedding_config()
+        .await
+        .filter(|config| config.is_enabled)
+    else {
+        return;
+    };
+    let pending = match project_source_chunks::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            project_source_chunks::Relation::Project.def(),
+        )
+        .filter(not_embedded_by(&config))
+        .select_only()
+        .column(project_source_chunks::Column::ProjectSourceId)
+        .column(projects::Column::OwnerId)
+        .distinct()
+        .into_tuple::<(Uuid, Uuid)>()
+        .all(&app_state.database)
+        .await
+    {
+        Ok(pending) => pending,
+        Err(e) => {
+            eprintln!("embedding backfill query failed: {e}");
+            return;
+        }
+    };
+    for (source_id, owner) in pending {
+        if let Err(e) = embed_missing_chunks(app_state, &config, owner, source_id).await {
+            eprintln!("embedding backfill stopped at source {source_id}: {e:?}");
+            return;
+        }
+    }
+}
+
+// What a project member sees on a source that cannot be searched.
+enum SourceFailure {
+    NoText,
+    Failed(AppError),
+}
+
+impl SourceFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::NoText => "No text could be read from this file.".to_string(),
+            Self::Failed(error) => format!("{error:?}"),
+        }
+    }
+}
+
+impl From<AppError> for SourceFailure {
+    fn from(error: AppError) -> Self {
+        Self::Failed(error)
+    }
 }
 
 pub async fn process_project_source(
@@ -375,22 +508,12 @@ pub async fn process_project_source(
         return;
     }
 
-    let result = async {
+    let result: Result<(), SourceFailure> = async {
         let file = files::Entity::find_by_id(file_id)
             .one(db)
             .await
             .map_err(|_| AppError::DbTimeout)?
             .ok_or(AppError::ResourceNotFound)?;
-
-        let embedding_config = app_state
-            .settings
-            .get_embedding_config()
-            .await
-            .ok_or(AppError::ServiceTemporarilyUnavailable)?;
-
-        if !embedding_config.is_enabled {
-            return Ok(());
-        }
 
         let bytes = crate::services::file_storage::read_model_bytes(
             &app_state.settings.file_storage_root,
@@ -401,28 +524,11 @@ pub async fn process_project_source(
 
         let chunks = chunk_text(&text);
         if chunks.is_empty() {
-            return Ok(());
+            return Err(SourceFailure::NoText);
         }
-
-        let subject = UsageSubject {
-            user_id,
-            purpose: UsagePurpose::SourceEmbedding,
-            conversation_id: None,
-        };
-        let embeddings =
-            generate_embeddings(&app_state, &embedding_config, subject, chunks.clone())
-                .await?
-                .ok_or(AppError::ServiceTemporarilyUnavailable)?;
-
-        store_chunks(
-            db,
-            source_id,
-            project_id,
-            &chunks,
-            &embeddings,
-            &embedding_config,
-        )
-        .await
+        store_chunks(db, source_id, project_id, &chunks).await?;
+        embed_source_chunks(&app_state, user_id, source_id).await;
+        Ok(())
     }
     .await;
 
@@ -430,9 +536,14 @@ pub async fn process_project_source(
         Ok(()) => {
             let _ = update_source_status(db, source_id, ProcessingStatus::Ready, None).await;
         }
-        Err(e) => {
-            let msg = format!("{e:?}");
-            let _ = update_source_status(db, source_id, ProcessingStatus::Error, Some(&msg)).await;
+        Err(failure) => {
+            let _ = update_source_status(
+                db,
+                source_id,
+                ProcessingStatus::Error,
+                Some(&failure.message()),
+            )
+            .await;
         }
     }
 }
@@ -442,14 +553,23 @@ pub async fn process_project_source(
 /// This intentionally does not use `tokio::spawn`: Lambda may freeze the
 /// execution environment as soon as the response is returned, which could
 /// leave a detached indexing task unfinished.
+// The response carries the final status, so a source that failed indexing is never shown as
+// a successful upload. `source` is returned unchanged if the row cannot be read back.
 pub async fn process_source_before_response(
     app_state: SharedState,
     user_id: Uuid,
-    source_id: Uuid,
-    project_id: Uuid,
+    source: project_sources::Model,
     file_id: Uuid,
-) {
-    process_project_source(app_state, user_id, source_id, project_id, file_id).await;
+) -> project_sources::Model {
+    let db = app_state.database.clone();
+    process_project_source(app_state, user_id, source.id, source.project_id, file_id).await;
+    match project_sources::Entity::find_by_id(source.id)
+        .one(&db)
+        .await
+    {
+        Ok(Some(processed)) => processed,
+        _ => source,
+    }
 }
 
 pub async fn write_artifact_file(

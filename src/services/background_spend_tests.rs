@@ -73,6 +73,7 @@ struct Calls {
     pause_chat: AtomicBool,
     chat_started: tokio::sync::Notify,
     chat_release: tokio::sync::Notify,
+    chat_requests: std::sync::Mutex<Vec<String>>,
 }
 
 struct FakeProvider {
@@ -108,6 +109,11 @@ impl ChatProvider for FakeProvider {
     async fn start(&self, request: ChatRequest) -> Result<Box<dyn ChatSession>, ProviderError> {
         assert_eq!(request.model.as_str(), self.text_model);
         self.calls.chat.fetch_add(1, Ordering::SeqCst);
+        self.calls
+            .chat_requests
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(&request.messages).unwrap());
         if self.calls.pause_chat.load(Ordering::SeqCst) {
             self.calls.chat_started.notify_one();
             self.calls.chat_release.notified().await;
@@ -267,6 +273,14 @@ impl Fixture {
     // A blocked department's allocation (budgetAllocated keeps two decimals) is already spent by an
     // earlier chat reply.
     async fn new(blocked: bool) -> Self {
+        Self::with_memory(blocked, true, 8000).await
+    }
+
+    async fn with_memory(
+        blocked: bool,
+        conversation_memory: bool,
+        max_context_tokens: usize,
+    ) -> Self {
         let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
         assert!(
             url.contains("/grengin_security_test"),
@@ -318,12 +332,12 @@ impl Fixture {
                 is_enabled: true,
             })),
             rag: RagSettings {
-                enabled: true,
+                enabled: conversation_memory,
                 summary_enabled: true,
                 retrieval_enabled: true,
                 recent_message_pairs: 1,
                 retrieval_top_k: 3,
-                max_context_tokens: 8000,
+                max_context_tokens,
                 summary_llm_provider: None,
                 summary_llm_model: None,
             },
@@ -473,6 +487,48 @@ impl Fixture {
         source
     }
 
+    async fn text_source(&self, project: Uuid, name: &str, text: &str, status: &str) -> Uuid {
+        let (source, file) = (Uuid::new_v4(), Uuid::new_v4());
+        store_file_bytes(
+            &self.db,
+            &self.storage_root,
+            self.user,
+            FileWrite {
+                id: file,
+                category: StorageCategory::File,
+                name,
+                content_type: "text/plain",
+                bytes: text.as_bytes(),
+                content_sha256: None,
+                description: None,
+                metadata: None,
+            },
+        )
+        .await
+        .expect("stored text");
+        self.db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO project_sources (id, "projectId", "fileName", "fileType", "fileSize", origin, "uploadedAt", "fileId", "processingStatus")
+                     VALUES ('{source}', '{project}', '{name}', 'text/plain', {}, 'upload', now(), '{file}', '{status}')"#,
+                text.len()
+            ))
+            .await
+            .expect("project source");
+        if status == "pending" {
+            process_project_source(self.state.clone(), self.user, source, project, file).await;
+        }
+        source
+    }
+
+    async fn set_embeddings_enabled(&self, enabled: bool) {
+        let mut config = self.state.settings.get_embedding_config().await.unwrap();
+        config.is_enabled = enabled;
+        self.state
+            .settings
+            .set_embedding_config_in_state(config)
+            .await;
+    }
+
     async fn source_status(&self, source: Uuid) -> project_sources::Model {
         project_sources::Entity::find_by_id(source)
             .one(&self.db)
@@ -536,6 +592,155 @@ async fn source_extraction_and_its_embedding_each_write_one_charge() {
     let embedding = charges_for(&ledger, "source_embedding");
     assert_one_charge(&embedding, &owner, EMBED_MODEL, embedding_cost());
     assert_eq!(embedding[0].request_tokens, i64::from(EMBED_TOKENS));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_text_file_is_read_on_the_first_turn_without_embeddings() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    fixture.set_embeddings_enabled(false).await;
+    let project = Uuid::new_v4();
+    let (stranger, stranger_project) = (Uuid::new_v4(), Uuid::new_v4());
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Notes', 'general', 'private', '{}', now(), now());
+               INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt", "departmentId")
+                 VALUES ('{stranger}', 'active', 'stranger-{stranger}@example.invalid', true, false, now(), now(), now(), '{}');
+               INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{stranger_project}', 'Not yours', 'general', 'private', '{stranger}', now(), now())"#,
+            fixture.user, fixture.department
+        ))
+        .await
+        .expect("projects");
+    let source = fixture
+        .text_source(
+            project,
+            "owners.txt",
+            "The budget owner is Ana Ruiz; cost code ZX-41.",
+            "pending",
+        )
+        .await;
+    let status = fixture.source_status(source).await;
+
+    let first = chat_in_project(&fixture, project, None).await;
+    let requests = fixture.calls.chat_requests.lock().unwrap().clone();
+    let embeds = fixture.calls.embed.load(Ordering::SeqCst);
+    let denied = crate::handlers::chat_stream::handle_chat_stream(
+        crate::auth::claims::Claims {
+            sub: "spend@example.invalid".into(),
+            name: None,
+            user_id: fixture.user,
+            exp: usize::MAX,
+        },
+        None,
+        axum::extract::State(fixture.state.clone()),
+        None,
+        axum::Json(
+            serde_json::from_value(json!({
+                "provider": fixture.engine_key,
+                "model_name": TEXT_MODEL,
+                "project_id": stranger_project,
+                "messages": [{ "role": "user", "content": "Who owns the budget?", "files": [] }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .err();
+    let conversations = user_conversations(&fixture).await.len();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"DELETE FROM projects WHERE id = '{stranger_project}'; DELETE FROM users WHERE id = '{stranger}'"#
+        ))
+        .await
+        .expect("stranger cleanup");
+    fixture.cleanup().await;
+    assert_eq!(
+        status.processing_status, "ready",
+        "{:?}",
+        status.processing_error
+    );
+    assert!(first);
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.contains("owners.txt (readable)") && request.contains("ZX-41")),
+        "the first answer must see the file: {requests:?}"
+    );
+    assert_eq!(embeds, 0, "no embedding call without an embedding model");
+    assert!(
+        matches!(denied, Some(crate::error::AppError::ResourceNotFound)),
+        "{denied:?}"
+    );
+    assert_eq!(conversations, 1, "a denied request creates no chat");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn files_saved_without_embeddings_become_searchable_once_enabled() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    fixture.set_embeddings_enabled(false).await;
+    let project = Uuid::new_v4();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Notes', 'general', 'private', '{}', now(), now())"#,
+            fixture.user
+        ))
+        .await
+        .expect("project");
+    let saved_while_off = fixture
+        .text_source(project, "owners.txt", "Ana Ruiz owns ZX-41.", "pending")
+        .await;
+    // A pre-1.0.3 source marked ready with no text stays unread: no automatic re-read.
+    let legacy = fixture
+        .text_source(project, "legacy.txt", "Legacy note about ZX-42.", "ready")
+        .await;
+    let embeds_while_off = fixture.calls.embed.load(Ordering::SeqCst);
+
+    fixture.set_embeddings_enabled(true).await;
+    crate::services::project_source_processing::embed_pending_project_sources(&fixture.state).await;
+    let chunks = {
+        use crate::models::project_source_chunks::{Column, Entity};
+        use sea_orm::{QuerySelect, sea_query::Expr};
+        Entity::find()
+            .filter(Column::ProjectId.eq(project))
+            .select_only()
+            .column(Column::ProjectSourceId)
+            .column_as(
+                Expr::col(Column::Embedding)
+                    .is_not_null()
+                    .and(Expr::col(Column::Provider).is_not_null())
+                    .and(Expr::col(Column::Model).is_not_null()),
+                "embedded",
+            )
+            .into_tuple::<(Uuid, bool)>()
+            .all(&fixture.db)
+            .await
+            .expect("chunks")
+    };
+    let ledger = fixture.ledger().await;
+    let owner = fixture.owner();
+    fixture.cleanup().await;
+    assert_eq!(embeds_while_off, 0);
+    assert!(
+        chunks
+            .iter()
+            .any(|(chunk_source, _)| *chunk_source == saved_while_off),
+        "the file saved while embeddings were off is embedded"
+    );
+    assert!(
+        chunks.iter().all(|(chunk_source, _)| *chunk_source != legacy),
+        "legacy sources are not re-read automatically"
+    );
+    assert!(chunks.iter().all(|(_, embedded)| *embedded));
+    let charges = charges_for(&ledger, "source_embedding");
+    assert_eq!(charges.len(), 1, "one embedding charge for the one stored source");
+    assert!(charges.iter().all(|charge| charge.user_id == owner.user));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -875,13 +1080,35 @@ async fn start_chat_for(
     model: &str,
     conversation: Option<Uuid>,
 ) -> bool {
+    send_chat(
+        fixture,
+        json!({
+            "provider": provider,
+            "model_name": model,
+            "messages": [{ "role": "user", "content": "Plan a budget", "files": [] }]
+        }),
+        conversation,
+    )
+    .await
+}
+
+async fn chat_in_project(fixture: &Fixture, project: Uuid, conversation: Option<Uuid>) -> bool {
+    send_chat(
+        fixture,
+        json!({
+            "provider": fixture.engine_key,
+            "model_name": TEXT_MODEL,
+            "project_id": project,
+            "messages": [{ "role": "user", "content": "Plan a budget", "files": [] }]
+        }),
+        conversation,
+    )
+    .await
+}
+
+async fn send_chat(fixture: &Fixture, body: serde_json::Value, conversation: Option<Uuid>) -> bool {
     use axum::{Json, extract::State};
-    let input = serde_json::from_value(json!({
-        "provider": provider,
-        "model_name": model,
-        "messages": [{ "role": "user", "content": "Plan a budget", "files": [] }]
-    }))
-    .expect("chat input");
+    let input = serde_json::from_value(body).expect("chat input");
     let result = crate::handlers::chat_stream::handle_chat_stream(
         crate::auth::claims::Claims {
             sub: "spend@example.invalid".into(),
@@ -990,14 +1217,21 @@ async fn project_retrieval_reuses_one_billed_query_and_keeps_source_names_privat
     .unwrap()
     .expect("shared query");
     let private =
-        build_project_retrieval_prompt(&fixture.state, source.project_id, &query, 3, false)
+        build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, false)
             .await
             .unwrap()
-            .expect("private project context");
-    let named = build_project_retrieval_prompt(&fixture.state, source.project_id, &query, 3, true)
-        .await
-        .unwrap()
-        .expect("named project context");
+            .expect("private project context")
+            .fit(usize::MAX)
+            .unwrap()
+            .text;
+    let named =
+        build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, true)
+            .await
+            .unwrap()
+            .expect("named project context")
+            .fit(usize::MAX)
+            .unwrap()
+            .text;
     let ledger = fixture.ledger().await;
     fixture.cleanup().await;
     assert!(private.contains("Fixture notes"));
@@ -1662,5 +1896,130 @@ async fn title_charge_failure_keeps_the_message_and_only_the_fallback_title() {
             .iter()
             .any(|message| message.conversation_id == conversations[0].id
                 && message.message_content == "Plan a budget")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn project_sources_reach_both_turns_without_conversation_memory() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    let source = fixture.source_status(fixture.project_source().await).await;
+    assert_eq!(source.processing_status, "ready");
+    fixture.calls.chat_requests.lock().unwrap().clear();
+
+    let first = chat_in_project(&fixture, source.project_id, None).await;
+    let conversation = user_conversations(&fixture).await[0].id;
+    let follow_up = chat_in_project(&fixture, source.project_id, Some(conversation)).await;
+    let requests = fixture.calls.chat_requests.lock().unwrap().clone();
+    let ledger = fixture.ledger().await;
+    fixture.cleanup().await;
+    assert!(first && follow_up);
+    let with_sources = requests
+        .iter()
+        .filter(|request| {
+            request.contains("Relevant project documents") && request.contains("Fixture notes")
+        })
+        .count();
+    assert_eq!(
+        with_sources, 2,
+        "both answers must carry the project source"
+    );
+    assert_eq!(charges_for(&ledger, "query_embedding").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_project_without_searchable_sources_costs_no_embedding_call() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    let (project, source) = (Uuid::new_v4(), Uuid::new_v4());
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Instructions only', 'general', 'private', '{}', now(), now());
+               INSERT INTO project_sources (id, "projectId", "fileName", "fileType", "fileSize", origin, "uploadedAt", "processingStatus")
+                 VALUES ('{source}', '{project}', 'broken.pdf', 'application/pdf', 10, 'upload', now(), 'error')"#,
+            fixture.user
+        ))
+        .await
+        .expect("project with a failed source");
+
+    let first = chat_in_project(&fixture, project, None).await;
+    let conversation = user_conversations(&fixture).await[0].id;
+    let follow_up = chat_in_project(&fixture, project, Some(conversation)).await;
+    let embeds = fixture.calls.embed.load(Ordering::SeqCst);
+    let ledger = fixture.ledger().await;
+    fixture.cleanup().await;
+    assert!(first && follow_up);
+    assert_eq!(embeds, 0);
+    assert!(charges_for(&ledger, "query_embedding").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn more_linked_projects_never_add_more_than_top_k_chunks() {
+    use crate::services::rag::{build_project_retrieval_prompt, embed_retrieval_query};
+
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    let first = fixture.source_status(fixture.project_source().await).await;
+    let second = fixture.source_status(fixture.project_source().await).await;
+    let conversation = fixture.conversation().await;
+    let query = embed_retrieval_query(&fixture.state, fixture.user, conversation, "budgets")
+        .await
+        .unwrap()
+        .expect("query");
+    let both = [first.project_id, second.project_id];
+    let one = build_project_retrieval_prompt(&fixture.state, &both, &query, 1, true)
+        .await
+        .unwrap()
+        .expect("context")
+        .fit(usize::MAX)
+        .unwrap()
+        .text;
+    let two = build_project_retrieval_prompt(&fixture.state, &both, &query, 2, true)
+        .await
+        .unwrap()
+        .expect("context")
+        .fit(usize::MAX)
+        .unwrap()
+        .text;
+    fixture.cleanup().await;
+    assert_eq!(one.matches("— scan.png").count(), 1);
+    assert_eq!(two.matches("— scan.png").count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_nearly_full_context_leaves_out_project_sources_not_the_conversation() {
+    // The message (4 estimated tokens) and the project instructions (about 37) leave 9 of 50:
+    // too few for the project block (about 23), which would fit if the instructions went uncounted.
+    let fixture = Fixture::with_memory(false, false, 50).await;
+    let source = fixture.source_status(fixture.project_source().await).await;
+    assert_eq!(source.processing_status, "ready");
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "UPDATE projects SET instructions = 'Answer in French.' WHERE id = '{}'",
+            source.project_id
+        ))
+        .await
+        .expect("project instructions");
+    fixture.calls.chat_requests.lock().unwrap().clear();
+
+    let started = chat_in_project(&fixture, source.project_id, None).await;
+    let requests = fixture.calls.chat_requests.lock().unwrap().clone();
+    fixture.cleanup().await;
+    assert!(started);
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.contains("Plan a budget")
+                && request.contains("Answer in French.")),
+        "the answer keeps the message and the project instructions"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("Relevant project documents"))
     );
 }
