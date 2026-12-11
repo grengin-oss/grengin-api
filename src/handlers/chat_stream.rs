@@ -72,7 +72,7 @@ use crate::{
         rag::{
             EmbeddingTarget, assemble_prompts_with_budget, begin_history_snapshot,
             build_retrieval_prompt, embed_messages, embed_retrieval_query, end_history_snapshot,
-            load_recent_prompts, load_summary, project_sources_prompt, summary_usable_with_cutoff,
+            has_searchable_project_sources, load_recent_prompts, load_summary, project_sources_prompt, summary_usable_with_cutoff,
             update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
@@ -771,7 +771,8 @@ pub async fn handle_chat_stream(
         // Project sources need only an embedding model; RAG_ENABLED is conversation memory.
         let mut retrieval_embedding = None;
         let rag = &app_state.settings.rag;
-        if (rag.enabled && rag.retrieval_enabled) || !linked_projects.is_empty() {
+        let search_projects = has_searchable_project_sources(&app_state, &linked_projects).await;
+        if (rag.enabled && rag.retrieval_enabled) || search_projects {
             retrieval_embedding = embed_retrieval_query(
                 &app_state,
                 claims.user_id,
@@ -780,7 +781,7 @@ pub async fn handle_chat_stream(
             )
             .await?;
         }
-        if let Some(query) = retrieval_embedding.as_ref() {
+        if let Some(query) = retrieval_embedding.as_ref().filter(|_| search_projects) {
             project_retrieval_prompt = project_sources_prompt(
                 &app_state,
                 &linked_projects,
@@ -892,20 +893,22 @@ pub async fn handle_chat_stream(
         .await?;
         if let Some(project) = requested_project {
             link_project(&app_state.database, created.0, project.id).await?;
-            if let Some(query) =
-                embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
-                    .await?
+            let project = std::slice::from_ref(&project);
+            if has_searchable_project_sources(&app_state, project).await
+                && let Some(query) =
+                    embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
+                        .await?
             {
                 project_retrieval_prompt = project_sources_prompt(
                     &app_state,
-                    std::slice::from_ref(&project),
+                    project,
                     &query,
                     app_state.settings.rag.retrieval_top_k,
                     !via_gateway,
                 )
                 .await;
             }
-            linked_projects = vec![project];
+            linked_projects = project.to_vec();
         }
         created
     };
