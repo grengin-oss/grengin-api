@@ -171,10 +171,8 @@ pub async fn embed_retrieval_query(
     conversation_id: Uuid,
     query_text: &str,
 ) -> Result<Option<RetrievalQuery>, AppError> {
+    // Callers gate conversation retrieval on RAG_ENABLED; project sources only need embeddings.
     if query_text.trim().is_empty() {
-        return Ok(None);
-    }
-    if !app_state.settings.rag.enabled {
         return Ok(None);
     }
     if app_state.settings.rag.retrieval_top_k == 0 {
@@ -847,9 +845,6 @@ pub async fn build_project_retrieval_prompt(
     top_k: usize,
     include_source_names: bool,
 ) -> Result<Option<String>, AppError> {
-    if !app_state.settings.rag.enabled {
-        return Ok(None);
-    }
     // <=> cosine operator and ::vector cast have no SeaORM integration.
     let distance_expr = Expr::col((
         project_source_chunks::Entity,

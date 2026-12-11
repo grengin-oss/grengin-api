@@ -540,6 +540,41 @@ async fn source_extraction_and_its_embedding_each_write_one_charge() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_source_without_an_enabled_embedding_model_is_an_error_not_ready() {
+    let fixture = Fixture::new(false).await;
+    let mut config = fixture.state.settings.get_embedding_config().await.unwrap();
+    config.is_enabled = false;
+    fixture
+        .state
+        .settings
+        .set_embedding_config_in_state(config)
+        .await;
+    let source = fixture.project_source().await;
+
+    let status = fixture.source_status(source).await;
+    let calls = (
+        fixture.calls.chat.load(Ordering::SeqCst),
+        fixture.calls.embed.load(Ordering::SeqCst),
+    );
+    fixture.cleanup().await;
+    assert_eq!(status.processing_status, "error");
+    assert!(
+        status
+            .processing_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("No embedding model is enabled")),
+        "{:?}",
+        status.processing_error
+    );
+    assert_eq!(
+        calls,
+        (0, 0),
+        "nothing is extracted or embedded without a model"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
 async fn a_blocked_department_cannot_extract_sources() {
     let fixture = Fixture::new(true).await;
     let before = fixture.ledger().await.len();

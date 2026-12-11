@@ -768,28 +768,27 @@ pub async fn handle_chat_stream(
             load_readable_linked_projects(&app_state.database, conversation_id, claims.user_id)
                 .await?;
 
+        // Project sources need only an embedding model; RAG_ENABLED is conversation memory.
         let mut retrieval_embedding = None;
-        if app_state.settings.rag.enabled {
-            let top_k = app_state.settings.rag.retrieval_top_k;
-            if app_state.settings.rag.retrieval_enabled || !linked_projects.is_empty() {
-                retrieval_embedding = embed_retrieval_query(
-                    &app_state,
-                    claims.user_id,
-                    conversation_id,
-                    &retrieval_query,
-                )
-                .await?;
-            }
-            if let Some(query) = retrieval_embedding.as_ref() {
-                project_retrieval_prompt = project_sources_prompt(
-                    &app_state,
-                    &linked_projects,
-                    query,
-                    top_k,
-                    !via_gateway,
-                )
-                .await;
-            }
+        let rag = &app_state.settings.rag;
+        if (rag.enabled && rag.retrieval_enabled) || !linked_projects.is_empty() {
+            retrieval_embedding = embed_retrieval_query(
+                &app_state,
+                claims.user_id,
+                conversation_id,
+                &retrieval_query,
+            )
+            .await?;
+        }
+        if let Some(query) = retrieval_embedding.as_ref() {
+            project_retrieval_prompt = project_sources_prompt(
+                &app_state,
+                &linked_projects,
+                query,
+                rag.retrieval_top_k,
+                !via_gateway,
+            )
+            .await;
         }
 
         let snapshot = begin_history_snapshot(&app_state.database).await?;
@@ -893,10 +892,9 @@ pub async fn handle_chat_stream(
         .await?;
         if let Some(project) = requested_project {
             link_project(&app_state.database, created.0, project.id).await?;
-            if app_state.settings.rag.enabled
-                && let Some(query) =
-                    embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
-                        .await?
+            if let Some(query) =
+                embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
+                    .await?
             {
                 project_retrieval_prompt = project_sources_prompt(
                     &app_state,
@@ -998,7 +996,8 @@ pub async fn handle_chat_stream(
             app_state.settings.rag.max_context_tokens,
         )
     } else {
-        let mut prompts = recent_prompts;
+        let mut prompts = project_retrieval_prompt.into_iter().collect::<Vec<_>>();
+        prompts.extend(recent_prompts);
         prompts.extend(current_prompts.clone());
         prompts
     };

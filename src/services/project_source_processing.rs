@@ -361,6 +361,32 @@ async fn store_chunks(
     Ok(())
 }
 
+// What a project member sees on a source that cannot be searched.
+enum SourceFailure {
+    NoEmbeddingModel,
+    NoText,
+    Failed(AppError),
+}
+
+impl SourceFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::NoEmbeddingModel => {
+                "No embedding model is enabled on this server, so this source can't be searched yet."
+                    .to_string()
+            }
+            Self::NoText => "No text could be read from this file.".to_string(),
+            Self::Failed(error) => format!("{error:?}"),
+        }
+    }
+}
+
+impl From<AppError> for SourceFailure {
+    fn from(error: AppError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 pub async fn process_project_source(
     app_state: SharedState,
     user_id: Uuid,
@@ -375,22 +401,20 @@ pub async fn process_project_source(
         return;
     }
 
-    let result = async {
+    let result: Result<(), SourceFailure> = async {
         let file = files::Entity::find_by_id(file_id)
             .one(db)
             .await
             .map_err(|_| AppError::DbTimeout)?
             .ok_or(AppError::ResourceNotFound)?;
 
+        // A disabled model used to mark the source ready with nothing indexed.
         let embedding_config = app_state
             .settings
             .get_embedding_config()
             .await
-            .ok_or(AppError::ServiceTemporarilyUnavailable)?;
-
-        if !embedding_config.is_enabled {
-            return Ok(());
-        }
+            .filter(|config| config.is_enabled)
+            .ok_or(SourceFailure::NoEmbeddingModel)?;
 
         let bytes = crate::services::file_storage::read_model_bytes(
             &app_state.settings.file_storage_root,
@@ -401,7 +425,7 @@ pub async fn process_project_source(
 
         let chunks = chunk_text(&text);
         if chunks.is_empty() {
-            return Ok(());
+            return Err(SourceFailure::NoText);
         }
 
         let subject = UsageSubject {
@@ -422,7 +446,8 @@ pub async fn process_project_source(
             &embeddings,
             &embedding_config,
         )
-        .await
+        .await?;
+        Ok(())
     }
     .await;
 
@@ -430,9 +455,14 @@ pub async fn process_project_source(
         Ok(()) => {
             let _ = update_source_status(db, source_id, ProcessingStatus::Ready, None).await;
         }
-        Err(e) => {
-            let msg = format!("{e:?}");
-            let _ = update_source_status(db, source_id, ProcessingStatus::Error, Some(&msg)).await;
+        Err(failure) => {
+            let _ = update_source_status(
+                db,
+                source_id,
+                ProcessingStatus::Error,
+                Some(&failure.message()),
+            )
+            .await;
         }
     }
 }
@@ -442,14 +472,23 @@ pub async fn process_project_source(
 /// This intentionally does not use `tokio::spawn`: Lambda may freeze the
 /// execution environment as soon as the response is returned, which could
 /// leave a detached indexing task unfinished.
+// The response carries the final status, so a source that failed indexing is never shown as
+// a successful upload. `source` is returned unchanged if the row cannot be read back.
 pub async fn process_source_before_response(
     app_state: SharedState,
     user_id: Uuid,
-    source_id: Uuid,
-    project_id: Uuid,
+    source: project_sources::Model,
     file_id: Uuid,
-) {
-    process_project_source(app_state, user_id, source_id, project_id, file_id).await;
+) -> project_sources::Model {
+    let db = app_state.database.clone();
+    process_project_source(app_state, user_id, source.id, source.project_id, file_id).await;
+    match project_sources::Entity::find_by_id(source.id)
+        .one(&db)
+        .await
+    {
+        Ok(Some(processed)) => processed,
+        _ => source,
+    }
 }
 
 pub async fn write_artifact_file(
