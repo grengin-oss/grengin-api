@@ -858,7 +858,10 @@ pub async fn project_sources_prompt(
     top_k: usize,
     include_source_names: bool,
 ) -> Option<ProjectContext> {
-    let project_ids = projects.iter().map(|project| project.id).collect::<Vec<_>>();
+    let project_ids = projects
+        .iter()
+        .map(|project| project.id)
+        .collect::<Vec<_>>();
     build_project_retrieval_prompt(app_state, &project_ids, query, top_k, include_source_names)
         .await
         .ok()
@@ -942,7 +945,8 @@ impl ProjectContext {
         let mut added = false;
         for chunk in &self.chunks {
             let candidate = format!("{text}\n\n{chunk}");
-            if usize::try_from(estimate_text_tokens(&candidate)).unwrap_or(usize::MAX) > max_tokens {
+            if usize::try_from(estimate_text_tokens(&candidate)).unwrap_or(usize::MAX) > max_tokens
+            {
                 break;
             }
             text = candidate;
@@ -1024,15 +1028,13 @@ mod tests {
         let history = vec![prompt("h".repeat(7600 * 4))];
         let current = vec![prompt("What do the sources say?".into())];
         let history_tokens = super::estimate_tokens(&history) + super::estimate_tokens(&current);
-        let chunks = (0..4).map(|i| chunk(&format!("{i} {}", "c".repeat(1224)))).collect();
+        let chunks = (0..4)
+            .map(|i| chunk(&format!("{i} {}", "c".repeat(1224))))
+            .collect();
         let context = super::ProjectContext::from_rows(chunks, false).unwrap();
 
-        let prompts = super::prompts_without_memory(
-            Some(&context),
-            history.clone(),
-            current.clone(),
-            8000,
-        );
+        let prompts =
+            super::prompts_without_memory(Some(&context), history.clone(), current.clone(), 8000);
         assert!(super::estimate_tokens(&prompts) <= 8000);
         assert!(history_tokens < 8000);
         assert_eq!(prompts.len(), 3, "some project context still fits");
@@ -1040,7 +1042,11 @@ mod tests {
         assert_eq!(prompts[2].text, current[0].text);
 
         let full = super::prompts_without_memory(Some(&context), history.clone(), current, 7600);
-        assert_eq!(full.len(), 2, "history over budget: no project context, history unchanged");
+        assert_eq!(
+            full.len(),
+            2,
+            "history over budget: no project context, history unchanged"
+        );
         assert_eq!(full[0].text, history[0].text);
     }
 

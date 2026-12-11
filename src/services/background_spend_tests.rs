@@ -276,7 +276,11 @@ impl Fixture {
         Self::with_memory(blocked, true, 8000).await
     }
 
-    async fn with_memory(blocked: bool, conversation_memory: bool, max_context_tokens: usize) -> Self {
+    async fn with_memory(
+        blocked: bool,
+        conversation_memory: bool,
+        max_context_tokens: usize,
+    ) -> Self {
         let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
         assert!(
             url.contains("/grengin_security_test"),
@@ -1061,17 +1065,17 @@ async fn project_retrieval_reuses_one_billed_query_and_keeps_source_names_privat
             .await
             .unwrap()
             .expect("private project context")
-        .fit(usize::MAX)
-        .unwrap()
-        .text;
+            .fit(usize::MAX)
+            .unwrap()
+            .text;
     let named =
         build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, true)
             .await
             .unwrap()
             .expect("named project context")
-        .fit(usize::MAX)
-        .unwrap()
-        .text;
+            .fit(usize::MAX)
+            .unwrap()
+            .text;
     let ledger = fixture.ledger().await;
     fixture.cleanup().await;
     assert!(private.contains("Fixture notes"));
