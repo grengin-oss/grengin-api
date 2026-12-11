@@ -1430,8 +1430,7 @@ mod tests {
     #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
     async fn an_edit_keeps_the_share_notification_choice() {
         use crate::{
-            models::notifications,
-            services::department_helpers::tests::security_test_settings,
+            models::notifications, services::department_helpers::tests::security_test_settings,
             state::AppState,
         };
         use sea_orm::{ConnectionTrait, Database};
@@ -1443,8 +1442,15 @@ mod tests {
         );
         let db = Database::connect(&url).await.expect("test database");
         let state = AppState::for_tests(db.clone(), security_test_settings(url));
-        let [owner, first, second, first_reader, second_reader, chat, assignment] =
-            std::array::from_fn(|_| Uuid::new_v4());
+        let [
+            owner,
+            first,
+            second,
+            first_reader,
+            second_reader,
+            chat,
+            assignment,
+        ] = std::array::from_fn(|_| Uuid::new_v4());
         db.execute_unprepared(&format!(
             r#"INSERT INTO departments (id, name, path, depth, "createdAt", "updatedAt")
                  VALUES ('{first}', 'share-a-{first}', 'd{}', 0, now(), now()),
@@ -1524,7 +1530,11 @@ mod tests {
         .await
         .expect("cleanup");
         assert!(!silent.notify && !silent_edit.notify);
-        assert_eq!((silent_created, silent_edited), (0, 0), "a silent share stays silent");
+        assert_eq!(
+            (silent_created, silent_edited),
+            (0, 0),
+            "a silent share stays silent"
+        );
         assert!(notifying.notify);
         assert_eq!(
             (notifying_created, notifying_edited),
