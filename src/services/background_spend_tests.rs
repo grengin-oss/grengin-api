@@ -273,10 +273,10 @@ impl Fixture {
     // A blocked department's allocation (budgetAllocated keeps two decimals) is already spent by an
     // earlier chat reply.
     async fn new(blocked: bool) -> Self {
-        Self::with_memory(blocked, true).await
+        Self::with_memory(blocked, true, 8000).await
     }
 
-    async fn with_memory(blocked: bool, conversation_memory: bool) -> Self {
+    async fn with_memory(blocked: bool, conversation_memory: bool, max_context_tokens: usize) -> Self {
         let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
         assert!(
             url.contains("/grengin_security_test"),
@@ -333,7 +333,7 @@ impl Fixture {
                 retrieval_enabled: true,
                 recent_message_pairs: 1,
                 retrieval_top_k: 3,
-                max_context_tokens: 8000,
+                max_context_tokens,
                 summary_llm_provider: None,
                 summary_llm_model: None,
             },
@@ -1060,12 +1060,18 @@ async fn project_retrieval_reuses_one_billed_query_and_keeps_source_names_privat
         build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, false)
             .await
             .unwrap()
-            .expect("private project context");
+            .expect("private project context")
+        .fit(usize::MAX)
+        .unwrap()
+        .text;
     let named =
         build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, true)
             .await
             .unwrap()
-            .expect("named project context");
+            .expect("named project context")
+        .fit(usize::MAX)
+        .unwrap()
+        .text;
     let ledger = fixture.ledger().await;
     fixture.cleanup().await;
     assert!(private.contains("Fixture notes"));
@@ -1736,7 +1742,7 @@ async fn title_charge_failure_keeps_the_message_and_only_the_fallback_title() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
 async fn project_sources_reach_both_turns_without_conversation_memory() {
-    let fixture = Fixture::with_memory(false, false).await;
+    let fixture = Fixture::with_memory(false, false, 8000).await;
     let source = fixture.source_status(fixture.project_source().await).await;
     assert_eq!(source.processing_status, "ready");
     fixture.calls.chat_requests.lock().unwrap().clear();
@@ -1764,7 +1770,7 @@ async fn project_sources_reach_both_turns_without_conversation_memory() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
 async fn a_project_without_searchable_sources_costs_no_embedding_call() {
-    let fixture = Fixture::with_memory(false, false).await;
+    let fixture = Fixture::with_memory(false, false, 8000).await;
     let (project, source) = (Uuid::new_v4(), Uuid::new_v4());
     fixture
         .db
@@ -1794,7 +1800,7 @@ async fn a_project_without_searchable_sources_costs_no_embedding_call() {
 async fn more_linked_projects_never_add_more_than_top_k_chunks() {
     use crate::services::rag::{build_project_retrieval_prompt, embed_retrieval_query};
 
-    let fixture = Fixture::with_memory(false, false).await;
+    let fixture = Fixture::with_memory(false, false, 8000).await;
     let first = fixture.source_status(fixture.project_source().await).await;
     let second = fixture.source_status(fixture.project_source().await).await;
     let conversation = fixture.conversation().await;
@@ -1806,12 +1812,43 @@ async fn more_linked_projects_never_add_more_than_top_k_chunks() {
     let one = build_project_retrieval_prompt(&fixture.state, &both, &query, 1, true)
         .await
         .unwrap()
-        .expect("context");
+        .expect("context")
+        .fit(usize::MAX)
+        .unwrap()
+        .text;
     let two = build_project_retrieval_prompt(&fixture.state, &both, &query, 2, true)
         .await
         .unwrap()
-        .expect("context");
+        .expect("context")
+        .fit(usize::MAX)
+        .unwrap()
+        .text;
     fixture.cleanup().await;
     assert_eq!(one.matches("— scan.png").count(), 1);
     assert_eq!(two.matches("— scan.png").count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_nearly_full_context_leaves_out_project_sources_not_the_conversation() {
+    // "Plan a budget" estimates at 4 tokens; the project block needs about 20.
+    let fixture = Fixture::with_memory(false, false, 10).await;
+    let source = fixture.source_status(fixture.project_source().await).await;
+    assert_eq!(source.processing_status, "ready");
+    fixture.calls.chat_requests.lock().unwrap().clear();
+
+    let started = chat_in_project(&fixture, source.project_id, None).await;
+    let requests = fixture.calls.chat_requests.lock().unwrap().clone();
+    fixture.cleanup().await;
+    assert!(started);
+    let answers = requests
+        .iter()
+        .filter(|request| request.contains("Plan a budget"))
+        .collect::<Vec<_>>();
+    assert!(!answers.is_empty());
+    assert!(
+        answers
+            .iter()
+            .all(|request| !request.contains("Relevant project documents"))
+    );
 }

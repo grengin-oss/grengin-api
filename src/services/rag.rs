@@ -857,20 +857,12 @@ pub async fn project_sources_prompt(
     query: &RetrievalQuery,
     top_k: usize,
     include_source_names: bool,
-) -> Option<Prompt> {
-    let project_ids = projects
-        .iter()
-        .map(|project| project.id)
-        .collect::<Vec<_>>();
+) -> Option<ProjectContext> {
+    let project_ids = projects.iter().map(|project| project.id).collect::<Vec<_>>();
     build_project_retrieval_prompt(app_state, &project_ids, query, top_k, include_source_names)
         .await
         .ok()
         .flatten()
-        .map(|text| Prompt {
-            role: ChatRole::System,
-            text,
-            files: Vec::new(),
-        })
 }
 
 // One search across all projects, so linking more projects never adds more than top_k chunks.
@@ -880,7 +872,7 @@ pub async fn build_project_retrieval_prompt(
     query: &RetrievalQuery,
     top_k: usize,
     include_source_names: bool,
-) -> Result<Option<String>, AppError> {
+) -> Result<Option<ProjectContext>, AppError> {
     // <=> cosine operator and ::vector cast have no SeaORM integration.
     let distance_expr = Expr::col((
         project_source_chunks::Entity,
@@ -922,36 +914,61 @@ pub async fn build_project_retrieval_prompt(
             AppError::DbTimeout
         })?;
 
-    Ok(project_context_text(
-        rows,
-        include_source_names,
-        app_state.settings.rag.max_context_tokens,
-    ))
+    Ok(ProjectContext::from_rows(rows, include_source_names))
 }
 
-// Chunks come nearest first; the ones that would push the context past max_tokens are left out.
-fn project_context_text(
-    rows: Vec<ProjectChunkRow>,
-    include_source_names: bool,
-    max_tokens: usize,
-) -> Option<String> {
-    let mut context = String::from("Relevant project documents:\n\n");
-    let mut added = false;
-    for row in rows {
-        let mut chunk = String::new();
-        if include_source_names {
-            chunk.push_str(&format!("— {}\n", row.file_name));
-        }
-        chunk.push_str(&row.content);
-        chunk.push_str("\n\n");
-        let tokens = estimate_text_tokens(&format!("{context}{chunk}"));
-        if usize::try_from(tokens).unwrap_or(usize::MAX) > max_tokens {
-            break;
-        }
-        context.push_str(&chunk);
-        added = true;
+// Chunks nearest first; how many fit depends on the prompts they are sent with.
+pub struct ProjectContext {
+    chunks: Vec<String>,
+}
+
+impl ProjectContext {
+    fn from_rows(rows: Vec<ProjectChunkRow>, include_source_names: bool) -> Option<Self> {
+        let chunks = rows
+            .into_iter()
+            .map(|row| {
+                if include_source_names {
+                    format!("— {}\n{}", row.file_name, row.content)
+                } else {
+                    row.content
+                }
+            })
+            .collect::<Vec<_>>();
+        (!chunks.is_empty()).then_some(Self { chunks })
     }
-    added.then(|| context.trim_end().to_string())
+
+    pub fn fit(&self, max_tokens: usize) -> Option<Prompt> {
+        let mut text = String::from("Relevant project documents:");
+        let mut added = false;
+        for chunk in &self.chunks {
+            let candidate = format!("{text}\n\n{chunk}");
+            if usize::try_from(estimate_text_tokens(&candidate)).unwrap_or(usize::MAX) > max_tokens {
+                break;
+            }
+            text = candidate;
+            added = true;
+        }
+        added.then(|| Prompt {
+            role: ChatRole::System,
+            text,
+            files: Vec::new(),
+        })
+    }
+}
+
+// Without conversation memory the history goes out unchanged; project chunks get what is left.
+pub fn prompts_without_memory(
+    project: Option<&ProjectContext>,
+    recent: Vec<Prompt>,
+    current: Vec<Prompt>,
+    max_tokens: usize,
+) -> Vec<Prompt> {
+    let mut prompts = recent.into_iter().chain(current).collect::<Vec<_>>();
+    let remaining = max_tokens.saturating_sub(estimate_tokens(&prompts));
+    if let Some(prompt) = project.and_then(|context| context.fit(remaining)) {
+        prompts.insert(0, prompt);
+    }
+    prompts
 }
 
 impl ChatRole {
@@ -970,21 +987,61 @@ mod tests {
     use super::summary_usable_with_cutoff;
     use chrono::{Duration, Utc};
 
-    #[test]
-    fn project_context_stops_before_the_token_budget() {
-        let row = |content: &str| super::ProjectChunkRow {
+    fn chunk(content: &str) -> super::ProjectChunkRow {
+        super::ProjectChunkRow {
             content: content.to_string(),
             file_name: "brief.pdf".to_string(),
-        };
+        }
+    }
+
+    fn prompt(text: String) -> crate::dto::prompt::Prompt {
+        crate::dto::prompt::Prompt {
+            role: crate::models::messages::ChatRole::User,
+            text,
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn project_context_stops_before_the_token_budget() {
         let long = "budget ".repeat(400);
-        let text = super::project_context_text(vec![row("Owners: Ana"), row(&long)], true, 100)
-            .expect("the first chunk fits");
-        assert!(text.contains("Owners: Ana"));
-        assert!(text.contains("— brief.pdf"));
+        let context =
+            super::ProjectContext::from_rows(vec![chunk("Owners: Ana"), chunk(&long)], true)
+                .unwrap();
+        let text = context.fit(100).expect("the first chunk fits").text;
+        assert!(text.contains("Owners: Ana") && text.contains("— brief.pdf"));
         assert!(!text.contains(&long));
-        assert!(super::project_context_text(vec![row(&long)], false, 100).is_none());
-        let private = super::project_context_text(vec![row("Owners: Ana")], false, 100).unwrap();
-        assert!(!private.contains("brief.pdf"));
+        assert!(context.fit(5).is_none());
+        let private = super::ProjectContext::from_rows(vec![chunk("Owners: Ana")], false)
+            .unwrap()
+            .fit(100)
+            .unwrap();
+        assert!(!private.text.contains("brief.pdf"));
+    }
+
+    #[test]
+    fn without_memory_history_stays_whole_and_project_chunks_take_only_what_is_left() {
+        let history = vec![prompt("h".repeat(7600 * 4))];
+        let current = vec![prompt("What do the sources say?".into())];
+        let history_tokens = super::estimate_tokens(&history) + super::estimate_tokens(&current);
+        let chunks = (0..4).map(|i| chunk(&format!("{i} {}", "c".repeat(1224)))).collect();
+        let context = super::ProjectContext::from_rows(chunks, false).unwrap();
+
+        let prompts = super::prompts_without_memory(
+            Some(&context),
+            history.clone(),
+            current.clone(),
+            8000,
+        );
+        assert!(super::estimate_tokens(&prompts) <= 8000);
+        assert!(history_tokens < 8000);
+        assert_eq!(prompts.len(), 3, "some project context still fits");
+        assert_eq!(prompts[1].text, history[0].text);
+        assert_eq!(prompts[2].text, current[0].text);
+
+        let full = super::prompts_without_memory(Some(&context), history.clone(), current, 7600);
+        assert_eq!(full.len(), 2, "history over budget: no project context, history unchanged");
+        assert_eq!(full[0].text, history[0].text);
     }
 
     #[test]

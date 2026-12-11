@@ -728,7 +728,7 @@ pub async fn handle_chat_stream(
     let image_prompt = retrieval_query.clone();
     let mut summary_prompt: Option<Prompt> = None;
     let mut retrieval_prompt: Option<Prompt> = None;
-    let mut project_retrieval_prompt: Option<Prompt> = None;
+    let mut project_context: Option<ProjectContext> = None;
     let mut recent_prompts: Vec<Prompt> = Vec::new();
     let mut linked_projects = Vec::new();
     let mut edit_in_progress: Option<EditInProgress> = None;
@@ -782,7 +782,7 @@ pub async fn handle_chat_stream(
             .await?;
         }
         if let Some(query) = retrieval_embedding.as_ref().filter(|_| search_projects) {
-            project_retrieval_prompt = project_sources_prompt(
+            project_context = project_sources_prompt(
                 &app_state,
                 &linked_projects,
                 query,
@@ -899,7 +899,7 @@ pub async fn handle_chat_stream(
                     embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
                         .await?
             {
-                project_retrieval_prompt = project_sources_prompt(
+                project_context = project_sources_prompt(
                     &app_state,
                     project,
                     &query,
@@ -993,16 +993,20 @@ pub async fn handle_chat_stream(
         assemble_prompts_with_budget(
             summary_prompt,
             retrieval_prompt,
-            project_retrieval_prompt,
+            project_context
+                .as_ref()
+                .and_then(|context| context.fit(app_state.settings.rag.max_context_tokens)),
             recent_prompts,
             current_prompts.clone(),
             app_state.settings.rag.max_context_tokens,
         )
     } else {
-        let mut prompts = project_retrieval_prompt.into_iter().collect::<Vec<_>>();
-        prompts.extend(recent_prompts);
-        prompts.extend(current_prompts.clone());
-        prompts
+        prompts_without_memory(
+            project_context.as_ref(),
+            recent_prompts,
+            current_prompts.clone(),
+            app_state.settings.rag.max_context_tokens,
+        )
     };
     if let Ok(Some(system_prompt)) =
         system_prompts::resolve_system_prompt(&app_state.database, claims.user_id).await
