@@ -42,6 +42,7 @@ use crate::{
         mcp_tools,
     },
     services::authorization::{AuthorizationService, PermissionScopeMode},
+    services::mcp_plugin_helpers::SaveOrigin,
     services::connector_console_helpers::*,
     services::mcp_access::{
         ToolAccessChange, build_access_context, ensure_rule_types_allowed, load_server_rules,
@@ -226,7 +227,12 @@ pub async fn create_mcp_server(
         updated_at: Set(now),
     };
     let saved =
-        crate::services::mcp_plugin_helpers::save_server(&state, model, true, Some(claims.user_id))
+        crate::services::mcp_plugin_helpers::save_server(
+            &state,
+            model,
+            true,
+            SaveOrigin::Admin(claims.user_id),
+        )
             .await?;
     Ok((
         StatusCode::CREATED,
@@ -359,7 +365,7 @@ pub async fn update_mcp_server(
         &state,
         active,
         false,
-        Some(claims.user_id),
+        SaveOrigin::Admin(claims.user_id),
     )
     .await?;
     let connected = resolve_server_connected(&state, &saved).await?;
