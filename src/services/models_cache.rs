@@ -149,6 +149,21 @@ pub async fn get_model_info_cached(
     Ok(find_provider_model(&cache.providers, provider_key, model_key).cloned())
 }
 
+pub async fn catalog_default_model(
+    req_client: &reqwest::Client,
+    provider_key: &str,
+) -> Option<String> {
+    let cache = load_models_cache(req_client).await.ok()?;
+    cache
+        .providers
+        .iter()
+        .find(|provider| provider.key.eq_ignore_ascii_case(provider_key))?
+        .models
+        .iter()
+        .find(|model| model.r#default && model.model_type == ModelType::TextGenerator)
+        .map(|model| model.key.clone())
+}
+
 // Engines that come from a provider plugin rather than the catalog lists (the Grengin gateway)
 // still have a catalog entry with their icons; /models uses it instead of sending none.
 pub fn provider_icons(providers: &[ProviderInfo]) -> HashMap<String, (String, String)> {
