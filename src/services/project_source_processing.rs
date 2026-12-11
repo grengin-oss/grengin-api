@@ -337,11 +337,9 @@ async fn store_chunks(
             project_id: Set(project_id),
             chunk_index: Set(i as i32),
             content: Set(chunk.clone()),
-            provider: Set(None),
-            model: Set(None),
-            dimensions: Set(None),
-            embedding: Set(None),
             created_at: Set(now),
+            // Unset, not Set(None): a NULL bound as text is rejected by the pgvector column.
+            ..Default::default()
         });
     project_source_chunks::Entity::insert_many(rows)
         .exec_without_returning(db)
