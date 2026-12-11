@@ -13,7 +13,7 @@ use crate::{
         mcp_servers::{self, McpDefaultAccess, McpTransportType},
         pending_starter_connectors,
     },
-    services::{discovery_catalog::DiscoveryError, mcp_plugin_helpers::save_server},
+    services::mcp_plugin_helpers::save_server,
     state::SharedState,
 };
 
@@ -26,13 +26,15 @@ enum Seeding {
     Retry,
 }
 
-enum InstallError {
+enum Done {
+    Installed,
+    AlreadyInstalled,
     NotInCatalog,
-    Failed(String),
 }
 
-// A new workspace's migration queues the starter connectors; each row is deleted once its connector
-// is installed, so retries survive restarts and the first sign-in, and an admin's later removal sticks.
+// A new workspace's migration queues the starter connectors. save_server deletes a row in the commit
+// that installs its connector, so retries survive restarts and the first sign-in, and an admin's
+// later removal sticks.
 pub fn spawn_starter_connector_seeding(state: SharedState) {
     tokio::spawn(async move {
         let mut delay = FIRST_RETRY;
@@ -63,17 +65,18 @@ async fn seed_pending(state: &SharedState) -> Seeding {
             .iter()
             .any(|server| plugin_id(&server.connection_config) == Some(key.as_str()));
         let result = if installed {
-            Ok(())
+            Ok(Done::AlreadyInstalled)
         } else {
             install(state, &key).await
         };
         match result {
-            Ok(()) | Err(InstallError::NotInCatalog) => {
+            Ok(Done::Installed) => {}
+            Ok(Done::AlreadyInstalled | Done::NotInCatalog) => {
                 if row.delete(&state.database).await.is_err() {
                     outcome = Seeding::Retry;
                 }
             }
-            Err(InstallError::Failed(error)) => {
+            Err(error) => {
                 eprintln!("starter connector {key} was not added yet: {error}");
                 outcome = Seeding::Retry;
             }
@@ -88,31 +91,43 @@ fn plugin_id(connection_config: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-async fn install(state: &SharedState, key: &str) -> Result<(), InstallError> {
+// Only a catalog index that loads and lacks the plugin retires it; any fetch error, a 404 included,
+// is retried.
+async fn install(state: &SharedState, key: &str) -> Result<Done, String> {
     let catalog = &state.discovery_catalog;
+    let Some(listing) = catalog
+        .list_connector_plugins(None)
+        .await
+        .map_err(|error| error.to_string())?
+        .providers
+        .into_iter()
+        .find(|provider| provider.id == key)
+    else {
+        return Ok(Done::NotInCatalog);
+    };
     let plugin = catalog
         .connector_plugin(key, None)
         .await
-        .map_err(|error| match error {
-            DiscoveryError::NotFound => InstallError::NotInCatalog,
-            error => InstallError::Failed(error.to_string()),
-        })?
+        .map_err(|error| error.to_string())?
         .plugin;
-    let listing = catalog
-        .list_connector_plugins(None)
+    let model = starter_server(plugin, listing.description, listing.icon);
+    save_server(state, model, true, None)
         .await
-        .map_err(|error| InstallError::Failed(error.to_string()))?
-        .providers
-        .into_iter()
-        .find(|provider| provider.id == key);
+        .map(|_| Done::Installed)
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn starter_server(
+    plugin: Value,
+    description: Option<String>,
+    icon: Option<String>,
+) -> mcp_servers::ActiveModel {
     let now = Utc::now();
-    let model = mcp_servers::ActiveModel {
+    mcp_servers::ActiveModel {
         id: Set(Uuid::new_v4()),
-        name: Set(plugin["name"].as_str().unwrap_or(key).to_owned()),
-        description: Set(listing.as_ref().and_then(|entry| entry.description.clone())),
-        icon: Set(listing
-            .and_then(|entry| entry.icon)
-            .filter(|icon| !icon.is_empty())),
+        name: Set(plugin["name"].as_str().unwrap_or_default().to_owned()),
+        description: Set(description),
+        icon: Set(icon.filter(|icon| !icon.is_empty())),
         transport_type: Set(McpTransportType::Http),
         url: Set(plugin["base_url"].as_str().map(str::to_owned)),
         connection_config: Set(native_connection_config(plugin)),
@@ -127,11 +142,7 @@ async fn install(state: &SharedState, key: &str) -> Result<(), InstallError> {
         last_synced_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
-    };
-    save_server(state, model, true, None)
-        .await
-        .map(drop)
-        .map_err(|error| InstallError::Failed(format!("{error:?}")))
+    }
 }
 
 fn native_connection_config(manifest: Value) -> Value {
@@ -159,5 +170,98 @@ mod tests {
     fn a_plugin_without_oauth_has_no_broker() {
         let config = native_connection_config(json!({"id": "x", "auth": "none"}));
         assert!(config.get("oauth_broker").is_none());
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    use std::time::Duration;
+
+    use sea_orm::{ConnectionTrait, Database, DatabaseConnection, TransactionTrait};
+
+    use super::*;
+    use crate::{
+        services::department_helpers::tests::security_test_settings, state::AppState,
+    };
+
+    async fn state() -> (DatabaseConnection, SharedState) {
+        let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
+        assert!(
+            url.contains("/grengin_security_test"),
+            "refusing a non-test database"
+        );
+        let db = Database::connect(&url).await.expect("test database");
+        let state = AppState::for_tests(db.clone(), security_test_settings(url));
+        (db, state)
+    }
+
+    fn queued_server(key: &str) -> mcp_servers::ActiveModel {
+        let mut plugin: Value =
+            serde_json::from_str(include_str!("../../connector-plugin/example.json")).unwrap();
+        plugin["id"] = json!(key);
+        plugin["auth"] = json!("none");
+        let mut server = starter_server(plugin, None, None);
+        server.enabled = Set(false);
+        server
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn an_install_commits_only_together_with_its_queue_completion() {
+        let (db, state) = state().await;
+        let key = format!("starter-test-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO pending_starter_connectors ("pluginId") VALUES ('{key}')"#
+        ))
+        .await
+        .expect("queued job");
+        let server = queued_server(&key);
+        let server_id = server.id.clone().unwrap();
+
+        let holder = db.begin().await.expect("holder");
+        holder
+            .execute_unprepared(&format!(
+                r#"SELECT 1 FROM pending_starter_connectors WHERE "pluginId" = '{key}' FOR UPDATE"#
+            ))
+            .await
+            .expect("lock the queued job");
+        let install = tokio::spawn({
+            let state = state.clone();
+            async move { save_server(&state, server, true, None).await.map(drop) }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let visible_while_queued = mcp_servers::Entity::find_by_id(server_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .is_some();
+        holder.rollback().await.expect("release");
+        let installed = install.await.unwrap();
+        let still_queued = pending_starter_connectors::Entity::find_by_id(key.clone())
+            .one(&db)
+            .await
+            .unwrap()
+            .is_some();
+        let installed_now = mcp_servers::Entity::find_by_id(server_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .is_some();
+        db.execute_unprepared(&format!(
+            r#"DELETE FROM mcp_server_tools WHERE "serverId" = '{server_id}';
+               DELETE FROM mcp_tools WHERE "serverId" = '{server_id}';
+               DELETE FROM mcp_servers WHERE id = '{server_id}';
+               DELETE FROM auth_audit_events WHERE payload ->> 'server_id' = '{server_id}';
+               DELETE FROM pending_starter_connectors WHERE "pluginId" = '{key}';"#
+        ))
+        .await
+        .expect("cleanup");
+        assert!(installed.is_ok(), "{installed:?}");
+        assert!(
+            !visible_while_queued,
+            "the install must not commit before its queued job is completed"
+        );
+        assert!(installed_now);
+        assert!(!still_queued);
     }
 }

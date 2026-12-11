@@ -20,7 +20,7 @@ use crate::{
     models::{
         connectors, mcp_access_policies, mcp_connections, mcp_oauth_states, mcp_server_tools,
         mcp_servers::{self, McpTransportType},
-        mcp_tools, project_mcp_servers,
+        mcp_tools, pending_starter_connectors, project_mcp_servers,
     },
     services::{
         auth_audit::record_auth_event, mcp_oauth::OAuthRefreshLocks, mcp_tools::sanitize_tool_name,
@@ -472,6 +472,11 @@ pub async fn save_server(
     }
     if let Some(plugin) = &plugin {
         sync_tools(&transaction, &saved, plugin).await?;
+        // Completing a queued starter connector in this commit means a later admin removal is final.
+        pending_starter_connectors::Entity::delete_by_id(plugin.manifest().id.clone())
+            .exec(&transaction)
+            .await
+            .map_err(database_error)?;
         record_auth_event(&transaction, "mcp.plugin_saved", actor, serde_json::json!({
             "server_id": saved.id, "plugin_id": plugin.manifest().id, "plugin_version": plugin.manifest().version,
         })).await.map_err(|_| AuthError::DbTimeout)?;
