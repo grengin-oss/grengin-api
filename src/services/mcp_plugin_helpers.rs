@@ -20,7 +20,7 @@ use crate::{
     models::{
         connectors, mcp_access_policies, mcp_connections, mcp_oauth_states, mcp_server_tools,
         mcp_servers::{self, McpTransportType},
-        mcp_tools, project_mcp_servers,
+        mcp_tools, pending_starter_connectors, project_mcp_servers,
     },
     services::{
         auth_audit::record_auth_event, mcp_oauth::OAuthRefreshLocks, mcp_tools::sanitize_tool_name,
@@ -254,12 +254,28 @@ fn ensure_server_destination(server: &mcp_servers::Model, plugin: bool) -> Resul
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOrigin {
+    Admin(Uuid),
+    StarterSeed,
+}
+
+impl SaveOrigin {
+    fn actor(self) -> Option<Uuid> {
+        match self {
+            Self::Admin(user) => Some(user),
+            Self::StarterSeed => None,
+        }
+    }
+}
+
 pub async fn save_server(
     state: &SharedState,
     mut model: mcp_servers::ActiveModel,
     create: bool,
-    actor: Uuid,
+    origin: SaveOrigin,
 ) -> Result<mcp_servers::Model, AuthError> {
+    let actor = origin.actor();
     let id = model.clone().try_into_model().map_err(database_error)?.id;
     let client_secret_supplied = model.client_secret.is_set();
     let _guard = tokio::time::timeout(Duration::from_secs(5), CONFIG_LOCKS.lock(Uuid::nil(), id))
@@ -472,7 +488,19 @@ pub async fn save_server(
     }
     if let Some(plugin) = &plugin {
         sync_tools(&transaction, &saved, plugin).await?;
-        record_auth_event(&transaction, "mcp.plugin_saved", Some(actor), serde_json::json!({
+        // Completing a queued starter connector in this commit means a later admin removal is final.
+        // A seed whose job is already gone (an admin installed the connector meanwhile) must not
+        // commit, or it could bring back a connector the admin has since removed.
+        let completed =
+            pending_starter_connectors::Entity::delete_by_id(plugin.manifest().id.clone())
+                .exec(&transaction)
+                .await
+                .map_err(database_error)?
+                .rows_affected;
+        if origin == SaveOrigin::StarterSeed && completed == 0 {
+            return Err(AuthError::DbConflict);
+        }
+        record_auth_event(&transaction, "mcp.plugin_saved", actor, serde_json::json!({
             "server_id": saved.id, "plugin_id": plugin.manifest().id, "plugin_version": plugin.manifest().version,
         })).await.map_err(|_| AuthError::DbTimeout)?;
     } else if previous
@@ -483,7 +511,7 @@ pub async fn save_server(
         record_auth_event(
             &transaction,
             "mcp.plugin_removed",
-            Some(actor),
+            actor,
             serde_json::json!({"server_id":saved.id}),
         )
         .await

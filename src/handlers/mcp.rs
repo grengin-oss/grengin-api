@@ -54,6 +54,7 @@ use crate::{
         encrypt_db_url_in_config, resolve_mcp_oauth_token, set_tool_details, to_server_dto,
         to_tool_dto, upsert_connection,
     },
+    services::mcp_plugin_helpers::SaveOrigin,
     services::mcp_service::{map_mcp_access_error, resolve_server_connected},
     services::mcp_tools::{filter_tools_for_user, sanitize_tool_name},
     state::SharedState,
@@ -225,9 +226,13 @@ pub async fn create_mcp_server(
         created_at: Set(now),
         updated_at: Set(now),
     };
-    let saved =
-        crate::services::mcp_plugin_helpers::save_server(&state, model, true, claims.user_id)
-            .await?;
+    let saved = crate::services::mcp_plugin_helpers::save_server(
+        &state,
+        model,
+        true,
+        SaveOrigin::Admin(claims.user_id),
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
         Json(to_server_dto(&state, saved, false)),
@@ -355,9 +360,13 @@ pub async fn update_mcp_server(
         active.default_access = Set(default_access);
     }
     active.updated_at = Set(Utc::now());
-    let saved =
-        crate::services::mcp_plugin_helpers::save_server(&state, active, false, claims.user_id)
-            .await?;
+    let saved = crate::services::mcp_plugin_helpers::save_server(
+        &state,
+        active,
+        false,
+        SaveOrigin::Admin(claims.user_id),
+    )
+    .await?;
     let connected = resolve_server_connected(&state, &saved).await?;
     Ok(Json(to_server_dto(&state, saved, connected)))
 }
