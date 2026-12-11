@@ -180,9 +180,7 @@ mod db_tests {
     use sea_orm::{ConnectionTrait, Database, DatabaseConnection, TransactionTrait};
 
     use super::*;
-    use crate::{
-        services::department_helpers::tests::security_test_settings, state::AppState,
-    };
+    use crate::{services::department_helpers::tests::security_test_settings, state::AppState};
 
     async fn state() -> (DatabaseConnection, SharedState) {
         let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
