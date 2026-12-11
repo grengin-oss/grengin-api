@@ -696,14 +696,14 @@ async fn files_saved_without_embeddings_become_searchable_once_enabled() {
     let saved_while_off = fixture
         .text_source(project, "owners.txt", "Ana Ruiz owns ZX-41.", "pending")
         .await;
-    // What 1.0.2 left behind: marked ready with no text stored.
+    // A pre-1.0.3 source marked ready with no text stays unread: no automatic re-read.
     let legacy = fixture
         .text_source(project, "legacy.txt", "Legacy note about ZX-42.", "ready")
         .await;
     let embeds_while_off = fixture.calls.embed.load(Ordering::SeqCst);
 
     fixture.set_embeddings_enabled(true).await;
-    crate::services::project_source_processing::recover_project_sources(&fixture.state).await;
+    crate::services::project_source_processing::embed_pending_project_sources(&fixture.state).await;
     let chunks = {
         use crate::models::project_source_chunks::{Column, Entity};
         use sea_orm::{QuerySelect, sea_query::Expr};
@@ -727,17 +727,19 @@ async fn files_saved_without_embeddings_become_searchable_once_enabled() {
     let owner = fixture.owner();
     fixture.cleanup().await;
     assert_eq!(embeds_while_off, 0);
-    for source in [saved_while_off, legacy] {
-        assert!(
-            chunks
-                .iter()
-                .any(|(chunk_source, _)| *chunk_source == source),
-            "every file is read"
-        );
-    }
+    assert!(
+        chunks
+            .iter()
+            .any(|(chunk_source, _)| *chunk_source == saved_while_off),
+        "the file saved while embeddings were off is embedded"
+    );
+    assert!(
+        chunks.iter().all(|(chunk_source, _)| *chunk_source != legacy),
+        "legacy sources are not re-read automatically"
+    );
     assert!(chunks.iter().all(|(_, embedded)| *embedded));
     let charges = charges_for(&ledger, "source_embedding");
-    assert_eq!(charges.len(), 2, "one embedding charge per source");
+    assert_eq!(charges.len(), 1, "one embedding charge for the one stored source");
     assert!(charges.iter().all(|charge| charge.user_id == owner.user));
 }
 

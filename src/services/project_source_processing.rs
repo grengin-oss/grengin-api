@@ -6,7 +6,6 @@ use chrono::Utc;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement,
-    sea_query::Query,
 };
 use uuid::Uuid;
 
@@ -431,66 +430,13 @@ fn not_embedded_by(config: &EmbeddingSettings) -> Condition {
         .add(project_source_chunks::Column::Model.is_null())
 }
 
-// At startup and when embeddings are switched on. Each source is charged to its project's owner.
-pub fn spawn_project_source_recovery(app_state: SharedState) {
-    tokio::spawn(async move { recover_project_sources(&app_state).await });
+// At startup and when embeddings are switched on: text stored while they were off, or embedded
+// by another model, becomes searchable. Each source is charged to its project's owner.
+pub fn spawn_pending_chunk_embedding(app_state: SharedState) {
+    tokio::spawn(async move { embed_pending_project_sources(&app_state).await });
 }
 
-pub(crate) async fn recover_project_sources(app_state: &SharedState) {
-    read_unread_sources(app_state).await;
-    embed_pending_project_sources(app_state).await;
-}
-
-// Before 1.0.3 a file saved with embeddings off was marked ready with no text stored, and one
-// saved with no embedding config failed as unavailable; both are read again once.
-async fn read_unread_sources(app_state: &SharedState) {
-    let unread = Condition::any()
-        .add(project_sources::Column::ProcessingStatus.eq(ProcessingStatus::Ready.to_string()))
-        .add(
-            Condition::all()
-                .add(
-                    project_sources::Column::ProcessingStatus
-                        .eq(ProcessingStatus::Error.to_string()),
-                )
-                .add(project_sources::Column::ProcessingError.eq("ServiceTemporarilyUnavailable")),
-        );
-    let sources = match project_sources::Entity::find()
-        .join(
-            JoinType::InnerJoin,
-            project_sources::Relation::Project.def(),
-        )
-        .filter(unread)
-        .filter(project_sources::Column::FileId.is_not_null())
-        .filter(
-            project_sources::Column::Id.not_in_subquery(
-                Query::select()
-                    .column(project_source_chunks::Column::ProjectSourceId)
-                    .from(project_source_chunks::Entity)
-                    .to_owned(),
-            ),
-        )
-        .select_only()
-        .column(project_sources::Column::Id)
-        .column(project_sources::Column::ProjectId)
-        .column(project_sources::Column::FileId)
-        .column(projects::Column::OwnerId)
-        .into_tuple::<(Uuid, Uuid, Uuid, Uuid)>()
-        .all(&app_state.database)
-        .await
-    {
-        Ok(sources) => sources,
-        Err(e) => {
-            eprintln!("unread project sources query failed: {e}");
-            return;
-        }
-    };
-    for (source_id, project_id, file_id, owner) in sources {
-        process_project_source(app_state.clone(), owner, source_id, project_id, file_id).await;
-    }
-}
-
-// Files saved while embeddings were off, or embedded by another model, become searchable.
-async fn embed_pending_project_sources(app_state: &SharedState) {
+pub(crate) async fn embed_pending_project_sources(app_state: &SharedState) {
     let Some(config) = app_state
         .settings
         .get_embedding_config()

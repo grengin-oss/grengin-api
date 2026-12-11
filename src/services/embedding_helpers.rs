@@ -13,7 +13,7 @@ use crate::{
     config::setting::EmbeddingSettings,
     dto::admin_embedding::{EmbeddingConfigResponse, EmbeddingConfigUpdateRequest},
     models::embedding_configs,
-    services::project_source_processing::spawn_project_source_recovery,
+    services::project_source_processing::spawn_pending_chunk_embedding,
     state::SharedState,
 };
 
@@ -112,7 +112,7 @@ pub async fn apply_embedding_config_update(
         })
         .await;
     if updated.is_enabled {
-        spawn_project_source_recovery(app_state.clone());
+        spawn_pending_chunk_embedding(app_state.clone());
     }
 
     Ok(updated)

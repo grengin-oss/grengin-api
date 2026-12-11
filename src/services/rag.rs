@@ -903,11 +903,30 @@ async fn project_inventory(
             eprintln!("project inventory error: {e}");
             AppError::DbTimeout
         })?;
-    Ok(inventory_text(&sources, include_source_names))
+    let with_text = project_source_chunks::Entity::find()
+        .filter(
+            project_source_chunks::Column::ProjectSourceId
+                .is_in(sources.iter().map(|source| source.id)),
+        )
+        .select_only()
+        .column(project_source_chunks::Column::ProjectSourceId)
+        .distinct()
+        .into_tuple::<Uuid>()
+        .all(&app_state.database)
+        .await
+        .map_err(|e| {
+            eprintln!("project inventory error: {e}");
+            AppError::DbTimeout
+        })?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    Ok(inventory_text(&sources, &with_text, include_source_names))
 }
 
+// A source counts as readable only with stored text: before 1.0.3 one could be ready without any.
 fn inventory_text(
     sources: &[project_sources::Model],
+    with_text: &std::collections::HashSet<Uuid>,
     include_source_names: bool,
 ) -> Option<String> {
     if sources.is_empty() {
@@ -916,7 +935,7 @@ fn inventory_text(
     let shown = &sources[..sources.len().min(INVENTORY_LIMIT as usize)];
     let readable = shown
         .iter()
-        .filter(|source| source.processing_status == ProcessingStatus::Ready.to_string())
+        .filter(|source| with_text.contains(&source.id))
         .count();
     if !include_source_names {
         return Some(format!(
@@ -927,7 +946,8 @@ fn inventory_text(
     let mut text = String::from("Files in this project:");
     for source in shown {
         let state = match ProcessingStatus::try_from(source.processing_status.clone()) {
-            Ok(ProcessingStatus::Ready) => "readable".to_string(),
+            Ok(ProcessingStatus::Ready) if with_text.contains(&source.id) => "readable".to_string(),
+            Ok(ProcessingStatus::Ready) => "no text stored; upload it again to read it".to_string(),
             Ok(ProcessingStatus::Pending | ProcessingStatus::Processing) => {
                 "still being processed".to_string()
             }
@@ -1202,6 +1222,35 @@ mod tests {
         .fit(100)
         .unwrap();
         assert!(!private.text.contains("brief.pdf"));
+    }
+
+    #[test]
+    fn only_files_with_stored_text_are_listed_as_readable() {
+        let source = |name: &str, status: &str| crate::models::project_sources::Model {
+            id: uuid::Uuid::new_v4(),
+            project_id: uuid::Uuid::nil(),
+            file_name: name.to_string(),
+            file_type: "text/plain".to_string(),
+            file_size: 1,
+            origin: "upload".to_string(),
+            uploaded_at: chrono::Utc::now(),
+            file_id: None,
+            processing_status: status.to_string(),
+            processing_error: None,
+        };
+        let sources = vec![
+            source("notes.txt", "ready"),
+            source("legacy.txt", "ready"),
+            source("scan.png", "error"),
+        ];
+        let with_text = std::iter::once(sources[0].id).collect();
+        let named = super::inventory_text(&sources, &with_text, true).unwrap();
+        assert!(named.contains("notes.txt (readable)"));
+        assert!(named.contains("legacy.txt (no text stored; upload it again to read it)"));
+        assert!(named.contains("scan.png (not readable: processing failed)"));
+        let private = super::inventory_text(&sources, &with_text, false).unwrap();
+        assert_eq!(private, "This project has 3 file(s); 1 can be read.");
+        assert!(super::inventory_text(&[], &with_text, true).is_none());
     }
 
     #[test]
