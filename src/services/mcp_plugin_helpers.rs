@@ -258,7 +258,7 @@ pub async fn save_server(
     state: &SharedState,
     mut model: mcp_servers::ActiveModel,
     create: bool,
-    actor: Uuid,
+    actor: Option<Uuid>,
 ) -> Result<mcp_servers::Model, AuthError> {
     let id = model.clone().try_into_model().map_err(database_error)?.id;
     let client_secret_supplied = model.client_secret.is_set();
@@ -472,7 +472,7 @@ pub async fn save_server(
     }
     if let Some(plugin) = &plugin {
         sync_tools(&transaction, &saved, plugin).await?;
-        record_auth_event(&transaction, "mcp.plugin_saved", Some(actor), serde_json::json!({
+        record_auth_event(&transaction, "mcp.plugin_saved", actor, serde_json::json!({
             "server_id": saved.id, "plugin_id": plugin.manifest().id, "plugin_version": plugin.manifest().version,
         })).await.map_err(|_| AuthError::DbTimeout)?;
     } else if previous
@@ -483,7 +483,7 @@ pub async fn save_server(
         record_auth_event(
             &transaction,
             "mcp.plugin_removed",
-            Some(actor),
+            actor,
             serde_json::json!({"server_id":saved.id}),
         )
         .await

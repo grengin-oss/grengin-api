@@ -226,7 +226,7 @@ pub async fn create_mcp_server(
         updated_at: Set(now),
     };
     let saved =
-        crate::services::mcp_plugin_helpers::save_server(&state, model, true, claims.user_id)
+        crate::services::mcp_plugin_helpers::save_server(&state, model, true, Some(claims.user_id))
             .await?;
     Ok((
         StatusCode::CREATED,
@@ -356,7 +356,7 @@ pub async fn update_mcp_server(
     }
     active.updated_at = Set(Utc::now());
     let saved =
-        crate::services::mcp_plugin_helpers::save_server(&state, active, false, claims.user_id)
+        crate::services::mcp_plugin_helpers::save_server(&state, active, false, Some(claims.user_id))
             .await?;
     let connected = resolve_server_connected(&state, &saved).await?;
     Ok(Json(to_server_dto(&state, saved, connected)))
