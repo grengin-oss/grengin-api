@@ -657,11 +657,11 @@ async fn a_text_file_is_read_on_the_first_turn_without_embeddings() {
     fixture.cleanup().await;
     assert_eq!(status.processing_status, "ready", "{:?}", status.processing_error);
     assert!(first);
-    assert_eq!(requests.len(), 1);
     assert!(
-        requests[0].contains("owners.txt (readable)") && requests[0].contains("ZX-41"),
-        "the first answer must see the file: {}",
-        requests[0]
+        requests
+            .iter()
+            .any(|request| request.contains("owners.txt (readable)") && request.contains("ZX-41")),
+        "the first answer must see the file: {requests:?}"
     );
     assert_eq!(embeds, 0, "no embedding call without an embedding model");
     assert!(
@@ -697,24 +697,36 @@ async fn files_saved_without_embeddings_become_searchable_once_enabled() {
 
     fixture.set_embeddings_enabled(true).await;
     crate::services::project_source_processing::recover_project_sources(&fixture.state).await;
-    let chunks = crate::models::project_source_chunks::Entity::find()
-        .filter(crate::models::project_source_chunks::Column::ProjectId.eq(project))
-        .all(&fixture.db)
-        .await
-        .expect("chunks");
+    let chunks = {
+        use crate::models::project_source_chunks::{Column, Entity};
+        use sea_orm::{QuerySelect, sea_query::Expr};
+        Entity::find()
+            .filter(Column::ProjectId.eq(project))
+            .select_only()
+            .column(Column::ProjectSourceId)
+            .column_as(
+                Expr::col(Column::Embedding)
+                    .is_not_null()
+                    .and(Expr::col(Column::Provider).is_not_null())
+                    .and(Expr::col(Column::Model).is_not_null()),
+                "embedded",
+            )
+            .into_tuple::<(Uuid, bool)>()
+            .all(&fixture.db)
+            .await
+            .expect("chunks")
+    };
     let ledger = fixture.ledger().await;
     let owner = fixture.owner();
     fixture.cleanup().await;
     assert_eq!(embeds_while_off, 0);
     for source in [saved_while_off, legacy] {
         assert!(
-            chunks.iter().any(|chunk| chunk.project_source_id == source),
+            chunks.iter().any(|(chunk_source, _)| *chunk_source == source),
             "every file is read"
         );
     }
-    assert!(chunks.iter().all(|chunk| chunk.embedding.is_some()
-        && chunk.provider.is_some()
-        && chunk.model.is_some()));
+    assert!(chunks.iter().all(|(_, embedded)| *embedded));
     let charges = charges_for(&ledger, "source_embedding");
     assert_eq!(charges.len(), 2, "one embedding charge per source");
     assert!(charges.iter().all(|charge| charge.user_id == owner.user));

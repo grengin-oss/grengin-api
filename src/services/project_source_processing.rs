@@ -374,10 +374,15 @@ async fn embed_missing_chunks(
     source_id: Uuid,
 ) -> Result<(), AppError> {
     let db = &app_state.database;
+    // Only id and text: the pgvector column does not decode into the model's String.
     let chunks = project_source_chunks::Entity::find()
         .filter(project_source_chunks::Column::ProjectSourceId.eq(source_id))
         .filter(not_embedded_by(config))
         .order_by_asc(project_source_chunks::Column::ChunkIndex)
+        .select_only()
+        .column(project_source_chunks::Column::Id)
+        .column(project_source_chunks::Column::Content)
+        .into_tuple::<(Uuid, String)>()
         .all(db)
         .await
         .map_err(|_| AppError::DbTimeout)?;
@@ -389,11 +394,11 @@ async fn embed_missing_chunks(
         purpose: UsagePurpose::SourceEmbedding,
         conversation_id: None,
     };
-    let texts = chunks.iter().map(|chunk| chunk.content.clone()).collect();
+    let texts = chunks.iter().map(|(_, content)| content.clone()).collect();
     let embeddings = generate_embeddings(app_state, config, subject, texts)
         .await?
         .ok_or(AppError::ServiceTemporarilyUnavailable)?;
-    for (chunk, embedding) in chunks.iter().zip(embeddings.iter()) {
+    for ((chunk_id, _), embedding) in chunks.iter().zip(embeddings.iter()) {
         // $4::vector cast required — SeaORM has no pgvector type and no crate integration exists.
         db.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -405,7 +410,7 @@ async fn embed_missing_chunks(
                 config.model.clone().into(),
                 config.dimensions.into(),
                 format_pgvector(embedding).into(),
-                chunk.id.into(),
+                (*chunk_id).into(),
             ],
         ))
         .await
