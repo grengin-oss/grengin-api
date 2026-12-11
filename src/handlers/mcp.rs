@@ -355,9 +355,13 @@ pub async fn update_mcp_server(
         active.default_access = Set(default_access);
     }
     active.updated_at = Set(Utc::now());
-    let saved =
-        crate::services::mcp_plugin_helpers::save_server(&state, active, false, Some(claims.user_id))
-            .await?;
+    let saved = crate::services::mcp_plugin_helpers::save_server(
+        &state,
+        active,
+        false,
+        Some(claims.user_id),
+    )
+    .await?;
     let connected = resolve_server_connected(&state, &saved).await?;
     Ok(Json(to_server_dto(&state, saved, connected)))
 }
