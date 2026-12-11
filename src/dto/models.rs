@@ -101,6 +101,9 @@ pub struct ModelInfo {
     pub price_tier: Option<String>,
     pub recommended: bool,
     pub r#default: bool,
+    // The image model a new Grengin gateway workspace starts with; not part of /models.
+    #[serde(skip)]
+    pub starter: bool,
     // Orders the picker newest first; the catalog date, borrowed by plugin and gateway models.
     #[serde(skip)]
     pub launch_date: Option<String>,

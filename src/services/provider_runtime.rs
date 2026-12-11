@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::services::grengin_engine::GrenginEngine;
 use std::{collections::BTreeMap, sync::Arc};
 
 use llm_plugin::{
@@ -216,10 +217,10 @@ pub async fn build_provider(
     state: &AppState,
     engine: &ai_engines::Model,
 ) -> Result<Arc<dyn ProviderPlugin>, ProviderLoadError> {
-    let config = if engine.engine_key == "grengin" && engine.plugin_config.is_none() {
+    let config = if GrenginEngine::is_catalog(engine) {
         let package = state
             .discovery_catalog
-            .ai_provider("grengin", None)
+            .ai_provider(GrenginEngine::KEY, None)
             .await
             .map_err(|_| ProviderLoadError::ManifestUnavailable)?;
         catalog_config(package.plugin)
@@ -262,7 +263,7 @@ pub fn compile_engine(
     catalog: Option<&DiscoveryCatalog>,
 ) -> Result<Arc<dyn ProviderPlugin>, ProviderLoadError> {
     if let Some(catalog) = catalog
-        && engine_key == "grengin"
+        && GrenginEngine::is_key(engine_key)
     {
         let manifest = parse_manifest(&config)?;
         if manifest.id != engine_key || api_key.is_some() {
@@ -320,7 +321,9 @@ pub async fn load_enabled_providers(state: &AppState) -> Result<(), ProviderLoad
         .map_err(|_| ProviderLoadError::Database)?;
     let catalog_keys: Vec<String> = engines
         .iter()
-        .filter(|engine| engine.plugin_config.is_none() && engine.engine_key != "grengin")
+        .filter(|engine| {
+            engine.plugin_config.is_none() && !GrenginEngine::is_key(&engine.engine_key)
+        })
         .map(|engine| engine.engine_key.clone())
         .collect();
     provider_manifests::prefetch(&state.req_client, &catalog_keys).await;

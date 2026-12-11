@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::services::grengin_engine::GrenginEngine;
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
@@ -148,7 +149,7 @@ pub async fn validate_retention_days(
 
 /// Department limits follow the model across direct and workspace funding.
 pub fn model_policy_key(provider: &str, model: &str) -> (String, String) {
-    let (provider, model) = if provider.eq_ignore_ascii_case("grengin") {
+    let (provider, model) = if GrenginEngine::is_key(provider) {
         super::grengin_provider::split_model(model).unwrap_or((provider, model))
     } else {
         (provider, model)

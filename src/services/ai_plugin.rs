@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::services::grengin_engine::GrenginEngine;
 use chrono::Utc;
 use llm_plugin::ProviderError;
 use sea_orm::{
@@ -24,7 +25,7 @@ use crate::{
     },
     models::ai_engines::{self, ApiKeyStatus},
     services::{
-        ai_engine_defaults::{catalog_starter_models, enabled_after_key},
+        ai_engine_defaults::{GatewayStarter, catalog_starter_models, enabled_after_key},
         ai_engine_helpers::save_engine_if_unchanged,
         authorization::{AuthorizationService, PermissionScopeMode},
         provider_chat::provider_error_class,
@@ -39,7 +40,13 @@ use crate::{
     state::SharedState,
 };
 
-pub const RESERVED_ENGINE_KEYS: &[&str] = &["openai", "anthropic", "mistral", "gemini", "grengin"];
+pub const RESERVED_ENGINE_KEYS: &[&str] = &[
+    "openai",
+    "anthropic",
+    "mistral",
+    "gemini",
+    GrenginEngine::KEY,
+];
 
 const BASE_URL_OVERRIDE_FIELD: AuthError = AuthError::InvalidRequest {
     field: "base_url_override",
@@ -48,7 +55,7 @@ const BASE_URL_OVERRIDE_FIELD: AuthError = AuthError::InvalidRequest {
 // Catalog engines such as Azure OpenAI (per-resource host) and Bedrock (per-region host) need
 // the customer's own endpoint; it gets the same destination rules as a custom plugin URL.
 fn catalog_base_url_override(engine_key: &str, raw: &str) -> Result<Option<String>, AuthError> {
-    if engine_key == "grengin" {
+    if GrenginEngine::is_key(engine_key) {
         return Err(BASE_URL_OVERRIDE_FIELD);
     }
     let raw = raw.trim();
@@ -241,7 +248,7 @@ pub async fn test_engine_connection(
     state: &SharedState,
     engine: ai_engines::Model,
 ) -> Result<AIEngineConnectionTest, AuthError> {
-    if is_catalog_grengin(&engine) {
+    if GrenginEngine::is_catalog(&engine) {
         let result = grengin_model_access().await;
         return Ok(AIEngineConnectionTest {
             valid: result
@@ -703,10 +710,6 @@ fn grengin_intent(req: &mut AIEngineUpdate) -> Result<Option<bool>, AuthError> {
     Ok(toggle)
 }
 
-pub fn is_catalog_grengin(engine: &ai_engines::Model) -> bool {
-    engine.engine_key == "grengin" && engine.plugin_config.is_none() && engine.api_key.is_none()
-}
-
 /// Existing unavailable selections may be retained or removed. Removed defaults
 /// are cleared, never substituted. Additions/default changes require the catalog.
 pub fn grengin_model_policy(
@@ -891,7 +894,7 @@ pub async fn create_engine(
     let now = Utc::now();
     let mut grengin_enable = false;
     let (whitelist_models, default_model, default_image_gen_model) =
-        if catalog_install && manifest.id == "grengin" {
+        if catalog_install && manifest.id == GrenginEngine::KEY {
             let identity_ready = super::grengin_grant::GrenginGrant::configured().is_ok();
             let models = if identity_ready
                 && request
@@ -906,12 +909,29 @@ pub async fn create_engine(
             } else {
                 Vec::new()
             };
+            let mut default_model = request.default_model;
+            let mut default_image_gen_model = request.default_image_gen_model;
+            let selected = match request.whitelisted_models {
+                Some(selected) => Some(selected),
+                None => {
+                    let starter = GatewayStarter::load(&state.req_client, |id| {
+                        models.iter().any(|model| model.id.as_str() == id)
+                    })
+                    .await;
+                    default_model = default_model
+                        .or((!starter.default_model.is_empty()).then_some(starter.default_model));
+                    default_image_gen_model =
+                        default_image_gen_model.or(starter.default_image_gen_model);
+                    // An unreachable catalog leaves the selection to the policy's fallback.
+                    (!starter.models.is_empty()).then_some(starter.models)
+                }
+            };
             let policy = grengin_model_policy(
                 &models,
                 None,
-                request.whitelisted_models,
-                request.default_model,
-                request.default_image_gen_model,
+                selected,
+                default_model,
+                default_image_gen_model,
             )?;
             // Installed disabled; an explicit enable runs the consent flow after the insert.
             super::grengin_consent::require_consent(

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::services::grengin_engine::GrenginEngine;
 use axum::{
     Json,
     extract::{Query, State},
@@ -194,7 +195,7 @@ pub async fn get_list_models(
 
     if filtered_providers
         .iter()
-        .any(|provider| provider.key == "grengin")
+        .any(|provider| GrenginEngine::is_key(&provider.key))
     {
         let direct_keys = ai_engines::Entity::find()
             .select_only()
@@ -219,7 +220,7 @@ pub async fn get_list_models(
         }
         for gateway in filtered_providers
             .iter_mut()
-            .filter(|provider| provider.key == "grengin")
+            .filter(|provider| GrenginEngine::is_key(&provider.key))
         {
             gateway.models.retain(|model| !owned.contains(&model.key));
         }

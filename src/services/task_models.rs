@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::services::grengin_engine::GrenginEngine;
 use std::{collections::HashSet, fmt};
 
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
@@ -117,7 +118,7 @@ async fn select_task_model_with_gateway(
     }
     while let Some(choice) = pick_task_model(&offers, capability, allowed.as_ref()) {
         let routed = route_task_model(state, &choice).await?;
-        if allow_gateway || routed.provider_key != "grengin" {
+        if allow_gateway || !GrenginEngine::is_key(&routed.provider_key) {
             return Ok(Some(routed));
         }
         for offer in &mut offers {
@@ -193,12 +194,12 @@ pub async fn select_summary_model(
             && department_allows
         {
             let routed = route_task_model(state, &preferred).await?;
-            if conversation_provider.eq_ignore_ascii_case("grengin")
-                || routed.provider_key != "grengin"
+            if GrenginEngine::is_key(conversation_provider)
+                || !GrenginEngine::is_key(&routed.provider_key)
                 || rag
                     .summary_llm_provider
                     .as_deref()
-                    .is_some_and(|provider| provider.eq_ignore_ascii_case("grengin"))
+                    .is_some_and(GrenginEngine::is_key)
             {
                 return Ok(Some(routed));
             }
@@ -208,7 +209,7 @@ pub async fn select_summary_model(
         state,
         user_id,
         TaskCapability::Text,
-        conversation_provider.eq_ignore_ascii_case("grengin"),
+        GrenginEngine::is_key(conversation_provider),
     )
     .await
 }
@@ -296,6 +297,7 @@ mod tests {
             price_tier: None,
             recommended: false,
             r#default: false,
+            starter: false,
             launch_date: None,
             comment: None,
             input_token_rate: Some(1.0),

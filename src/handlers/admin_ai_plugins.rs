@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::services::grengin_engine::GrenginEngine;
 use axum::{
     Json,
     extract::{Path, State},
@@ -22,7 +23,7 @@ use crate::{
     services::{
         ai_plugin::{
             RESERVED_ENGINE_KEYS, create_engine, ensure_manage, ensure_view, find_engine,
-            invalid_validation, is_catalog_grengin, test_engine_connection,
+            invalid_validation, test_engine_connection,
         },
         grengin_consent::{
             catalog as grengin_catalog, delete_engine as delete_grengin_engine,
@@ -171,7 +172,7 @@ pub async fn delete_ai_engine(
 ) -> Result<StatusCode, AuthError> {
     ensure_manage(&claims, &state).await?;
     let engine = find_engine(&state, &engine_key).await?;
-    if is_catalog_grengin(&engine) {
+    if GrenginEngine::is_catalog(&engine) {
         delete_grengin_engine(&state, engine.id).await?;
     } else {
         ai_engines::Entity::delete_by_id(engine.id)

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A provider plugin composing trusted native serializers with workspace authentication.
+use crate::services::grengin_engine::GrenginEngine;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -36,17 +37,11 @@ impl GrenginProvider {
         catalog: DiscoveryCatalog,
     ) -> Result<Self, ProviderError> {
         let declared: BTreeSet<_> = manifest.native_providers.iter().cloned().collect();
-        // A newer catalog may name an upstream this API version cannot route yet; skipping it
-        // keeps every other Grengin provider working.
-        let upstreams: BTreeSet<_> = declared
-            .iter()
-            .filter(|id| supported_provider(id))
-            .cloned()
-            .collect();
+        let upstreams = routed_upstreams(manifest);
         for skipped in declared.difference(&upstreams) {
             eprintln!("Grengin upstream {skipped} is not supported by this API version; skipped");
         }
-        if manifest.id != "grengin"
+        if manifest.id != GrenginEngine::KEY
             || manifest.base_url != "https://service.grengin.com/v1/infer/"
             || upstreams.is_empty()
             || declared.len() != manifest.native_providers.len()
@@ -304,6 +299,17 @@ fn canonical_provider(provider: &str) -> &str {
     } else {
         provider
     }
+}
+
+// A newer catalog may name an upstream this API version cannot route yet; skipping it keeps every
+// other Grengin provider working.
+pub fn routed_upstreams(manifest: &ProviderManifestV1) -> BTreeSet<String> {
+    manifest
+        .native_providers
+        .iter()
+        .filter(|id| supported_provider(id))
+        .cloned()
+        .collect()
 }
 
 fn supported_provider(provider: &str) -> bool {
