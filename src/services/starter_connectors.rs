@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    auth::error::AuthError,
     models::{
         mcp_servers::{self, McpDefaultAccess, McpTransportType},
         pending_starter_connectors,
     },
-    auth::error::AuthError,
     services::mcp_plugin_helpers::{SaveOrigin, save_server},
     state::SharedState,
 };

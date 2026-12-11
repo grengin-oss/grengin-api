@@ -491,11 +491,12 @@ pub async fn save_server(
         // Completing a queued starter connector in this commit means a later admin removal is final.
         // A seed whose job is already gone (an admin installed the connector meanwhile) must not
         // commit, or it could bring back a connector the admin has since removed.
-        let completed = pending_starter_connectors::Entity::delete_by_id(plugin.manifest().id.clone())
-            .exec(&transaction)
-            .await
-            .map_err(database_error)?
-            .rows_affected;
+        let completed =
+            pending_starter_connectors::Entity::delete_by_id(plugin.manifest().id.clone())
+                .exec(&transaction)
+                .await
+                .map_err(database_error)?
+                .rows_affected;
         if origin == SaveOrigin::StarterSeed && completed == 0 {
             return Err(AuthError::DbConflict);
         }
