@@ -313,6 +313,7 @@ mod tests {
             supports_reasoning: false,
             supports_vision: vision,
             supports_audio: false,
+            supports_video: false,
             supports_pdf_native: pdf,
             supports_web_search: false,
             supports_multiple_images: false,

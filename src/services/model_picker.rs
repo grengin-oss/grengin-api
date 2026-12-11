@@ -135,8 +135,10 @@ impl PickerMetadata {
                 model.specialty = known.specialty;
             }
             model.recommended |= known.recommended;
+            // Video goes through the provider's own file mapping, so a gateway route does not inherit it.
             if model.engine.eq_ignore_ascii_case(&known.engine) {
                 model.r#default |= known.r#default;
+                model.supports_video |= known.supports_video;
             }
             if model.summaries.is_none() {
                 model.summaries = known.summaries;
@@ -408,6 +410,7 @@ mod tests {
             supports_reasoning: false,
             supports_vision: false,
             supports_audio: false,
+            supports_video: false,
             supports_pdf_native: false,
             supports_web_search: false,
             supports_multiple_images: false,
@@ -651,6 +654,39 @@ mod tests {
         gateway.engine = "grengin".into();
         gateway.key = "openai/gpt-test".into();
         assert!(!metadata.enrich_plugin_model(gateway, &catalog).r#default);
+    }
+
+    #[test]
+    fn plugin_models_take_video_support_from_their_own_provider_only() {
+        let metadata = PickerMetadata::built_in();
+        let mut upstream = model(ModelType::TextGenerator, Some(1.0), Some(2.0));
+        upstream.engine = "gemini".into();
+        upstream.key = "gemini-test".into();
+        upstream.supports_video = true;
+        let catalog = vec![ProviderInfo {
+            key: "gemini".into(),
+            name: "Gemini".into(),
+            icon: String::new(),
+            icon_dark: String::new(),
+            status: "active".into(),
+            models: vec![upstream],
+        }];
+        let mut direct = model(ModelType::TextGenerator, None, None);
+        direct.engine = "gemini".into();
+        direct.key = "gemini-test".into();
+        assert!(
+            metadata
+                .enrich_plugin_model(direct, &catalog)
+                .supports_video
+        );
+        let mut gateway = model(ModelType::TextGenerator, None, None);
+        gateway.engine = "grengin".into();
+        gateway.key = "gemini/gemini-test".into();
+        assert!(
+            !metadata
+                .enrich_plugin_model(gateway, &catalog)
+                .supports_video
+        );
     }
 
     #[test]

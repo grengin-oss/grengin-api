@@ -531,6 +531,7 @@ pub(crate) fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
             .unwrap_or(false),
         supports_vision,
         supports_audio: value.get("audio").and_then(Value::as_bool).unwrap_or(false),
+        supports_video: value.get("video").and_then(Value::as_bool).unwrap_or(false),
         supports_pdf_native: value
             .get("pdfNative")
             .and_then(Value::as_bool)
@@ -613,6 +614,7 @@ fn parse_image_model(value: &Value) -> Result<ModelInfo, Error> {
         supports_reasoning: false,
         supports_vision: false,
         supports_audio: false,
+        supports_video: false,
         supports_pdf_native: false,
         supports_web_search: false,
         supports_multiple_images,
@@ -671,6 +673,7 @@ fn parse_embed_model(value: &Value, provider_key: &str) -> Result<ModelInfo, Err
         supports_reasoning: false,
         supports_vision: false,
         supports_audio: false,
+        supports_video: false,
         supports_pdf_native: false,
         supports_web_search: false,
         supports_multiple_images: false,
@@ -793,6 +796,21 @@ mod tests {
         assert!(model.supports_audio);
         assert!(model.supports_web_search);
         assert_eq!(model.comment.as_deref(), Some("Reviewed model"));
+    }
+
+    #[test]
+    fn video_support_comes_from_the_catalog_and_is_always_sent() {
+        let video =
+            parse_text_model(&json!({"key": "v", "name": "V", "engine": "gemini", "video": true}))
+                .unwrap();
+        assert!(video.supports_video);
+        let silent =
+            parse_text_model(&json!({"key": "s", "name": "S", "engine": "example"})).unwrap();
+        assert!(!silent.supports_video);
+        assert_eq!(
+            serde_json::to_value(&silent).unwrap()["supports_video"],
+            false
+        );
     }
 
     #[test]
