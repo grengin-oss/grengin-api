@@ -18,7 +18,7 @@ use crate::{
     error::AppError,
     models::{
         conversation_summaries, conversations, message_embeddings, messages, messages::ChatRole,
-        project_source_chunks, project_sources, projects,
+        project_source_chunks, project_sources::{self, ProcessingStatus}, projects,
     },
     services::{
         embedders_cache::get_model_dimensions,
@@ -833,21 +833,155 @@ pub async fn has_searchable_project_sources(
         .is_ok_and(|chunk| chunk.is_some())
 }
 
-pub async fn project_sources_prompt(
+const INVENTORY_LIMIT: u64 = 50;
+const STORED_CHUNK_LIMIT: u64 = 64;
+
+// A project chat always learns which files the project holds. Their text comes from the embedding
+// search when there is a query, otherwise from the stored text in upload order, so a file is
+// readable without an embedding model.
+pub async fn load_project_context(
     app_state: &SharedState,
     projects: &[projects::Model],
-    query: &RetrievalQuery,
+    query: Option<&RetrievalQuery>,
     top_k: usize,
     include_source_names: bool,
 ) -> Option<ProjectContext> {
+    if projects.is_empty() {
+        return None;
+    }
     let project_ids = projects
         .iter()
         .map(|project| project.id)
         .collect::<Vec<_>>();
-    build_project_retrieval_prompt(app_state, &project_ids, query, top_k, include_source_names)
+    let inventory = project_inventory(app_state, &project_ids, include_source_names)
+        .await
+        .unwrap_or_default();
+    let searched = match query {
+        Some(query) => build_project_retrieval_prompt(
+            app_state,
+            &project_ids,
+            query,
+            top_k,
+            include_source_names,
+        )
         .await
         .ok()
-        .flatten()
+        .flatten(),
+        None => None,
+    };
+    let found = match searched {
+        Some(context) => Some(context),
+        None => stored_project_text(app_state, &project_ids, include_source_names)
+            .await
+            .ok()
+            .flatten(),
+    };
+    let mut context = found.unwrap_or(ProjectContext {
+        inventory: None,
+        heading: "",
+        chunks: Vec::new(),
+    });
+    context.inventory = inventory;
+    (context.inventory.is_some() || !context.chunks.is_empty()).then_some(context)
+}
+
+async fn project_inventory(
+    app_state: &SharedState,
+    project_ids: &[Uuid],
+    include_source_names: bool,
+) -> Result<Option<String>, AppError> {
+    let sources = project_sources::Entity::find()
+        .filter(project_sources::Column::ProjectId.is_in(project_ids.iter().copied()))
+        .order_by_desc(project_sources::Column::UploadedAt)
+        .limit(INVENTORY_LIMIT + 1)
+        .all(&app_state.database)
+        .await
+        .map_err(|e| {
+            eprintln!("project inventory error: {e}");
+            AppError::DbTimeout
+        })?;
+    Ok(inventory_text(&sources, include_source_names))
+}
+
+fn inventory_text(sources: &[project_sources::Model], include_source_names: bool) -> Option<String> {
+    if sources.is_empty() {
+        return None;
+    }
+    let shown = &sources[..sources.len().min(INVENTORY_LIMIT as usize)];
+    let readable = shown
+        .iter()
+        .filter(|source| source.processing_status == ProcessingStatus::Ready.to_string())
+        .count();
+    if !include_source_names {
+        return Some(format!(
+            "This project has {} file(s); {readable} can be read.",
+            shown.len()
+        ));
+    }
+    let mut text = String::from("Files in this project:");
+    for source in shown {
+        let state = match ProcessingStatus::try_from(source.processing_status.clone()) {
+            Ok(ProcessingStatus::Ready) => "readable".to_string(),
+            Ok(ProcessingStatus::Pending | ProcessingStatus::Processing) => {
+                "still being processed".to_string()
+            }
+            Ok(ProcessingStatus::NoFile) => "no file stored".to_string(),
+            Ok(ProcessingStatus::Error) | Err(_) => format!(
+                "not readable: {}",
+                source
+                    .processing_error
+                    .as_deref()
+                    .unwrap_or("processing failed")
+            ),
+        };
+        text.push_str(&format!("\n- {} ({state})", source.file_name));
+    }
+    if sources.len() > shown.len() {
+        text.push_str("\n- and more files not listed");
+    }
+    Some(text)
+}
+
+async fn stored_project_text(
+    app_state: &SharedState,
+    project_ids: &[Uuid],
+    include_source_names: bool,
+) -> Result<Option<ProjectContext>, AppError> {
+    let rows = project_source_chunks::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            project_source_chunks::Relation::ProjectSource.def(),
+        )
+        .filter(project_source_chunks::Column::ProjectId.is_in(project_ids.iter().copied()))
+        .filter(project_sources::Column::ProcessingStatus.eq("ready"))
+        .select_only()
+        .column_as(
+            Expr::col((
+                project_source_chunks::Entity,
+                project_source_chunks::Column::Content,
+            )),
+            "content",
+        )
+        .column_as(
+            Expr::col((project_sources::Entity, project_sources::Column::FileName)),
+            "fileName",
+        )
+        .order_by_asc(project_sources::Column::UploadedAt)
+        .order_by_asc(project_source_chunks::Column::ProjectSourceId)
+        .order_by_asc(project_source_chunks::Column::ChunkIndex)
+        .limit(STORED_CHUNK_LIMIT)
+        .into_model::<ProjectChunkRow>()
+        .all(&app_state.database)
+        .await
+        .map_err(|e| {
+            eprintln!("project text error: {e}");
+            AppError::DbTimeout
+        })?;
+    Ok(ProjectContext::from_rows(
+        rows,
+        include_source_names,
+        "Project file contents, in upload order (may be cut short):",
+    ))
 }
 
 // One search across all projects, so linking more projects never adds more than top_k chunks.
@@ -899,16 +1033,26 @@ pub async fn build_project_retrieval_prompt(
             AppError::DbTimeout
         })?;
 
-    Ok(ProjectContext::from_rows(rows, include_source_names))
+    Ok(ProjectContext::from_rows(
+        rows,
+        include_source_names,
+        "Relevant project documents:",
+    ))
 }
 
-// Chunks nearest first; how many fit depends on the prompts they are sent with.
+// The file list, then chunks in order; how many chunks fit depends on the prompt they join.
 pub struct ProjectContext {
+    inventory: Option<String>,
+    heading: &'static str,
     chunks: Vec<String>,
 }
 
 impl ProjectContext {
-    fn from_rows(rows: Vec<ProjectChunkRow>, include_source_names: bool) -> Option<Self> {
+    fn from_rows(
+        rows: Vec<ProjectChunkRow>,
+        include_source_names: bool,
+        heading: &'static str,
+    ) -> Option<Self> {
         let chunks = rows
             .into_iter()
             .map(|row| {
@@ -919,22 +1063,34 @@ impl ProjectContext {
                 }
             })
             .collect::<Vec<_>>();
-        (!chunks.is_empty()).then_some(Self { chunks })
+        (!chunks.is_empty()).then_some(Self {
+            inventory: None,
+            heading,
+            chunks,
+        })
     }
 
     pub fn fit(&self, max_tokens: usize) -> Option<Prompt> {
-        let mut text = String::from("Relevant project documents:");
+        let tokens = |text: &str| usize::try_from(estimate_text_tokens(text)).unwrap_or(usize::MAX);
+        let mut text = self.inventory.clone().unwrap_or_default();
+        if tokens(&text) > max_tokens {
+            return None;
+        }
+        let mut with_chunks = format!("{text}\n\n{}", self.heading);
         let mut added = false;
         for chunk in &self.chunks {
-            let candidate = format!("{text}\n\n{chunk}");
-            if usize::try_from(estimate_text_tokens(&candidate)).unwrap_or(usize::MAX) > max_tokens
-            {
+            let candidate = format!("{with_chunks}\n\n{chunk}");
+            if tokens(&candidate) > max_tokens {
                 break;
             }
-            text = candidate;
+            with_chunks = candidate;
             added = true;
         }
-        added.then(|| Prompt {
+        if added {
+            text = with_chunks;
+        }
+        let text = text.trim().to_string();
+        (!text.is_empty()).then(|| Prompt {
             role: ChatRole::System,
             text,
             files: Vec::new(),
@@ -1022,13 +1178,13 @@ mod tests {
     fn project_context_stops_before_the_token_budget() {
         let long = "budget ".repeat(400);
         let context =
-            super::ProjectContext::from_rows(vec![chunk("Owners: Ana"), chunk(&long)], true)
+            super::ProjectContext::from_rows(vec![chunk("Owners: Ana"), chunk(&long)], true, "Relevant project documents:")
                 .unwrap();
         let text = context.fit(100).expect("the first chunk fits").text;
         assert!(text.contains("Owners: Ana") && text.contains("— brief.pdf"));
         assert!(!text.contains(&long));
         assert!(context.fit(5).is_none());
-        let private = super::ProjectContext::from_rows(vec![chunk("Owners: Ana")], false)
+        let private = super::ProjectContext::from_rows(vec![chunk("Owners: Ana")], false, "Relevant project documents:")
             .unwrap()
             .fit(100)
             .unwrap();
@@ -1046,7 +1202,7 @@ mod tests {
         let chunks = (0..4)
             .map(|i| chunk(&format!("{i} {}", "c".repeat(1224))))
             .collect();
-        let context = super::ProjectContext::from_rows(chunks, false).unwrap();
+        let context = super::ProjectContext::from_rows(chunks, false, "Relevant project documents:").unwrap();
         let history = prompt("h".repeat(7600 * 4));
         let current = prompt("What do the sources say?".into());
 

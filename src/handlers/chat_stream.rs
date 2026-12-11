@@ -73,7 +73,7 @@ use crate::{
             EmbeddingTarget, ProjectContext, add_project_context, assemble_prompts_with_budget, begin_history_snapshot,
             build_retrieval_prompt, embed_messages, embed_retrieval_query, end_history_snapshot,
             has_searchable_project_sources, load_recent_prompts, load_summary,
-            project_instructions_text, project_sources_prompt, summary_usable_with_cutoff,
+            load_project_context, project_instructions_text, summary_usable_with_cutoff,
             update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
@@ -782,16 +782,14 @@ pub async fn handle_chat_stream(
             )
             .await?;
         }
-        if let Some(query) = retrieval_embedding.as_ref().filter(|_| search_projects) {
-            project_context = project_sources_prompt(
-                &app_state,
-                &linked_projects,
-                query,
-                rag.retrieval_top_k,
-                !via_gateway,
-            )
-            .await;
-        }
+        project_context = load_project_context(
+            &app_state,
+            &linked_projects,
+            retrieval_embedding.as_ref().filter(|_| search_projects),
+            rag.retrieval_top_k,
+            !via_gateway,
+        )
+        .await;
 
         let snapshot = begin_history_snapshot(&app_state.database).await?;
         // A new message continues the thread on screen; an edit's new version takes the edited
@@ -895,20 +893,20 @@ pub async fn handle_chat_stream(
         if let Some(project) = requested_project {
             link_project(&app_state.database, created.0, project.id).await?;
             let project = std::slice::from_ref(&project);
-            if has_searchable_project_sources(&app_state, project).await
-                && let Some(query) =
-                    embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
-                        .await?
-            {
-                project_context = project_sources_prompt(
-                    &app_state,
-                    project,
-                    &query,
-                    app_state.settings.rag.retrieval_top_k,
-                    !via_gateway,
-                )
-                .await;
-            }
+            let query = if has_searchable_project_sources(&app_state, project).await {
+                embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
+                    .await?
+            } else {
+                None
+            };
+            project_context = load_project_context(
+                &app_state,
+                project,
+                query.as_ref(),
+                app_state.settings.rag.retrieval_top_k,
+                !via_gateway,
+            )
+            .await;
             linked_projects = project.to_vec();
         }
         created
@@ -1001,7 +999,6 @@ pub async fn handle_chat_stream(
         assemble_prompts_with_budget(
             summary_prompt,
             retrieval_prompt,
-            None,
             recent_prompts,
             current_prompts.clone(),
             context_budget,

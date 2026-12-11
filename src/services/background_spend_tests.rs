@@ -487,6 +487,45 @@ impl Fixture {
         source
     }
 
+    async fn text_source(&self, project: Uuid, name: &str, text: &str, status: &str) -> Uuid {
+        let (source, file) = (Uuid::new_v4(), Uuid::new_v4());
+        store_file_bytes(
+            &self.db,
+            &self.storage_root,
+            self.user,
+            FileWrite {
+                id: file,
+                category: StorageCategory::File,
+                name,
+                content_type: "text/plain",
+                bytes: text.as_bytes(),
+                content_sha256: None,
+                description: None,
+                metadata: None,
+            },
+        )
+        .await
+        .expect("stored text");
+        self.db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO project_sources (id, "projectId", "fileName", "fileType", "fileSize", origin, "uploadedAt", "fileId", "processingStatus")
+                     VALUES ('{source}', '{project}', '{name}', 'text/plain', {}, 'upload', now(), '{file}', '{status}')"#,
+                text.len()
+            ))
+            .await
+            .expect("project source");
+        if status == "pending" {
+            process_project_source(self.state.clone(), self.user, source, project, file).await;
+        }
+        source
+    }
+
+    async fn set_embeddings_enabled(&self, enabled: bool) {
+        let mut config = self.state.settings.get_embedding_config().await.unwrap();
+        config.is_enabled = enabled;
+        self.state.settings.set_embedding_config_in_state(config).await;
+    }
+
     async fn source_status(&self, source: Uuid) -> project_sources::Model {
         project_sources::Entity::find_by_id(source)
             .one(&self.db)
@@ -554,37 +593,131 @@ async fn source_extraction_and_its_embedding_each_write_one_charge() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
-async fn a_source_without_an_enabled_embedding_model_is_an_error_not_ready() {
-    let fixture = Fixture::new(false).await;
-    let mut config = fixture.state.settings.get_embedding_config().await.unwrap();
-    config.is_enabled = false;
+async fn a_text_file_is_read_on_the_first_turn_without_embeddings() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    fixture.set_embeddings_enabled(false).await;
+    let project = Uuid::new_v4();
+    let (stranger, stranger_project) = (Uuid::new_v4(), Uuid::new_v4());
     fixture
-        .state
-        .settings
-        .set_embedding_config_in_state(config)
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Notes', 'general', 'private', '{}', now(), now());
+               INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt", "departmentId")
+                 VALUES ('{stranger}', 'active', 'stranger-{stranger}@example.invalid', true, false, now(), now(), now(), '{}');
+               INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{stranger_project}', 'Not yours', 'general', 'private', '{stranger}', now(), now())"#,
+            fixture.user, fixture.department
+        ))
+        .await
+        .expect("projects");
+    let source = fixture
+        .text_source(
+            project,
+            "owners.txt",
+            "The budget owner is Ana Ruiz; cost code ZX-41.",
+            "pending",
+        )
         .await;
-    let source = fixture.project_source().await;
-
     let status = fixture.source_status(source).await;
-    let calls = (
-        fixture.calls.chat.load(Ordering::SeqCst),
-        fixture.calls.embed.load(Ordering::SeqCst),
-    );
+
+    let first = chat_in_project(&fixture, project, None).await;
+    let requests = fixture.calls.chat_requests.lock().unwrap().clone();
+    let embeds = fixture.calls.embed.load(Ordering::SeqCst);
+    let denied = crate::handlers::chat_stream::handle_chat_stream(
+        crate::auth::claims::Claims {
+            sub: "spend@example.invalid".into(),
+            name: None,
+            user_id: fixture.user,
+            exp: usize::MAX,
+        },
+        None,
+        axum::extract::State(fixture.state.clone()),
+        None,
+        axum::Json(
+            serde_json::from_value(json!({
+                "provider": fixture.engine_key,
+                "model_name": TEXT_MODEL,
+                "project_id": stranger_project,
+                "messages": [{ "role": "user", "content": "Who owns the budget?", "files": [] }]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .err();
+    let conversations = user_conversations(&fixture).await.len();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"DELETE FROM projects WHERE id = '{stranger_project}'; DELETE FROM users WHERE id = '{stranger}'"#
+        ))
+        .await
+        .expect("stranger cleanup");
     fixture.cleanup().await;
-    assert_eq!(status.processing_status, "error");
+    assert_eq!(status.processing_status, "ready", "{:?}", status.processing_error);
+    assert!(first);
+    assert_eq!(requests.len(), 1);
     assert!(
-        status
-            .processing_error
-            .as_deref()
-            .is_some_and(|error| error.starts_with("No embedding model is enabled")),
-        "{:?}",
-        status.processing_error
+        requests[0].contains("owners.txt (readable)") && requests[0].contains("ZX-41"),
+        "the first answer must see the file: {}",
+        requests[0]
     );
-    assert_eq!(
-        calls,
-        (0, 0),
-        "nothing is extracted or embedded without a model"
+    assert_eq!(embeds, 0, "no embedding call without an embedding model");
+    assert!(
+        matches!(denied, Some(crate::error::AppError::ResourceNotFound)),
+        "{denied:?}"
     );
+    assert_eq!(conversations, 1, "a denied request creates no chat");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn files_saved_without_embeddings_become_searchable_once_enabled() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    fixture.set_embeddings_enabled(false).await;
+    let project = Uuid::new_v4();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Notes', 'general', 'private', '{}', now(), now())"#,
+            fixture.user
+        ))
+        .await
+        .expect("project");
+    let saved_while_off = fixture
+        .text_source(project, "owners.txt", "Ana Ruiz owns ZX-41.", "pending")
+        .await;
+    // What 1.0.2 left behind: marked ready with no text stored.
+    let legacy = fixture
+        .text_source(project, "legacy.txt", "Legacy note about ZX-42.", "ready")
+        .await;
+    let embeds_while_off = fixture.calls.embed.load(Ordering::SeqCst);
+
+    fixture.set_embeddings_enabled(true).await;
+    crate::services::project_source_processing::recover_project_sources(&fixture.state).await;
+    let chunks = crate::models::project_source_chunks::Entity::find()
+        .filter(crate::models::project_source_chunks::Column::ProjectId.eq(project))
+        .all(&fixture.db)
+        .await
+        .expect("chunks");
+    let ledger = fixture.ledger().await;
+    let owner = fixture.owner();
+    fixture.cleanup().await;
+    assert_eq!(embeds_while_off, 0);
+    for source in [saved_while_off, legacy] {
+        assert!(
+            chunks.iter().any(|chunk| chunk.project_source_id == source),
+            "every file is read"
+        );
+    }
+    assert!(chunks.iter().all(|chunk| chunk.embedding.is_some()
+        && chunk.provider.is_some()
+        && chunk.model.is_some()));
+    let charges = charges_for(&ledger, "source_embedding");
+    assert_eq!(charges.len(), 2, "one embedding charge per source");
+    assert!(charges.iter().all(|charge| charge.user_id == owner.user));
 }
 
 #[tokio::test(flavor = "multi_thread")]

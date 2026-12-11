@@ -13,12 +13,13 @@ pub struct Model {
     pub project_id: Uuid,
     pub chunk_index: i32,
     pub content: String,
-    pub provider: String,
-    pub model: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
     pub dimensions: Option<i32>,
     // Stored as pgvector text format "[f1,f2,...]"; String used because SeaORM
     // has no pgvector type — the ::vector cast requires raw SQL on insert/query.
-    pub embedding: String,
+    // None until an embedding model has embedded the chunk; the text is readable either way.
+    pub embedding: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
