@@ -31,6 +31,7 @@ pub struct Model {
     pub snapshot: Json,
     pub expires_at: Option<DateTimeUtc>,
     pub revoked_at: Option<DateTimeUtc>,
+    pub notify: bool,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

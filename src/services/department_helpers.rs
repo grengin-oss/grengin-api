@@ -891,7 +891,7 @@ pub async fn department_budget_snapshot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         auth::permissions::ROLE_SUPER_ADMIN,
@@ -1097,7 +1097,7 @@ mod tests {
         ));
     }
 
-    fn security_test_settings(url: String) -> crate::config::setting::Settings {
+    pub(crate) fn security_test_settings(url: String) -> crate::config::setting::Settings {
         use crate::{
             config::setting::{AttachmentSettings, AuthSettings, RagSettings, ServerSettings},
             services::client_ip::TrustedProxies,
