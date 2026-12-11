@@ -455,7 +455,10 @@ async fn read_unread_sources(app_state: &SharedState) {
                 .add(project_sources::Column::ProcessingError.eq("ServiceTemporarilyUnavailable")),
         );
     let sources = match project_sources::Entity::find()
-        .join(JoinType::InnerJoin, project_sources::Relation::Project.def())
+        .join(
+            JoinType::InnerJoin,
+            project_sources::Relation::Project.def(),
+        )
         .filter(unread)
         .filter(project_sources::Column::FileId.is_not_null())
         .filter(

@@ -70,11 +70,11 @@ use crate::{
         },
         provider_resolver::{ResolveProviderError, model_route, resolve_provider},
         rag::{
-            EmbeddingTarget, ProjectContext, add_project_context, assemble_prompts_with_budget, begin_history_snapshot,
-            build_retrieval_prompt, embed_messages, embed_retrieval_query, end_history_snapshot,
-            has_searchable_project_sources, load_recent_prompts, load_summary,
-            load_project_context, project_instructions_text, summary_usable_with_cutoff,
-            update_conversation_summary,
+            EmbeddingTarget, ProjectContext, add_project_context, assemble_prompts_with_budget,
+            begin_history_snapshot, build_retrieval_prompt, embed_messages, embed_retrieval_query,
+            end_history_snapshot, has_searchable_project_sources, load_project_context,
+            load_recent_prompts, load_summary, project_instructions_text,
+            summary_usable_with_cutoff, update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
         reply_ledger::{charge_unsaved_reply, save_reply},
@@ -1179,7 +1179,11 @@ pub async fn handle_chat_stream(
             },
         );
     }
-    add_project_context(&mut previous_prompts, project_context.as_ref(), context_budget);
+    add_project_context(
+        &mut previous_prompts,
+        project_context.as_ref(),
+        context_budget,
+    );
     if !is_image_gen {
         hydrate_prompt_files(&mut previous_prompts, claims.user_id, &app_state).await?;
     }

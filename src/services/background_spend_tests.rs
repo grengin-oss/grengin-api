@@ -523,7 +523,10 @@ impl Fixture {
     async fn set_embeddings_enabled(&self, enabled: bool) {
         let mut config = self.state.settings.get_embedding_config().await.unwrap();
         config.is_enabled = enabled;
-        self.state.settings.set_embedding_config_in_state(config).await;
+        self.state
+            .settings
+            .set_embedding_config_in_state(config)
+            .await;
     }
 
     async fn source_status(&self, source: Uuid) -> project_sources::Model {
@@ -655,7 +658,11 @@ async fn a_text_file_is_read_on_the_first_turn_without_embeddings() {
         .await
         .expect("stranger cleanup");
     fixture.cleanup().await;
-    assert_eq!(status.processing_status, "ready", "{:?}", status.processing_error);
+    assert_eq!(
+        status.processing_status, "ready",
+        "{:?}",
+        status.processing_error
+    );
     assert!(first);
     assert!(
         requests
@@ -722,7 +729,9 @@ async fn files_saved_without_embeddings_become_searchable_once_enabled() {
     assert_eq!(embeds_while_off, 0);
     for source in [saved_while_off, legacy] {
         assert!(
-            chunks.iter().any(|(chunk_source, _)| *chunk_source == source),
+            chunks
+                .iter()
+                .any(|(chunk_source, _)| *chunk_source == source),
             "every file is read"
         );
     }

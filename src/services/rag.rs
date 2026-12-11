@@ -17,8 +17,11 @@ use crate::{
     dto::prompt::Prompt,
     error::AppError,
     models::{
-        conversation_summaries, conversations, message_embeddings, messages, messages::ChatRole,
-        project_source_chunks, project_sources::{self, ProcessingStatus}, projects,
+        conversation_summaries, conversations, message_embeddings, messages,
+        messages::ChatRole,
+        project_source_chunks,
+        project_sources::{self, ProcessingStatus},
+        projects,
     },
     services::{
         embedders_cache::get_model_dimensions,
@@ -903,7 +906,10 @@ async fn project_inventory(
     Ok(inventory_text(&sources, include_source_names))
 }
 
-fn inventory_text(sources: &[project_sources::Model], include_source_names: bool) -> Option<String> {
+fn inventory_text(
+    sources: &[project_sources::Model],
+    include_source_names: bool,
+) -> Option<String> {
     if sources.is_empty() {
         return None;
     }
@@ -1177,17 +1183,24 @@ mod tests {
     #[test]
     fn project_context_stops_before_the_token_budget() {
         let long = "budget ".repeat(400);
-        let context =
-            super::ProjectContext::from_rows(vec![chunk("Owners: Ana"), chunk(&long)], true, "Relevant project documents:")
-                .unwrap();
+        let context = super::ProjectContext::from_rows(
+            vec![chunk("Owners: Ana"), chunk(&long)],
+            true,
+            "Relevant project documents:",
+        )
+        .unwrap();
         let text = context.fit(100).expect("the first chunk fits").text;
         assert!(text.contains("Owners: Ana") && text.contains("— brief.pdf"));
         assert!(!text.contains(&long));
         assert!(context.fit(5).is_none());
-        let private = super::ProjectContext::from_rows(vec![chunk("Owners: Ana")], false, "Relevant project documents:")
-            .unwrap()
-            .fit(100)
-            .unwrap();
+        let private = super::ProjectContext::from_rows(
+            vec![chunk("Owners: Ana")],
+            false,
+            "Relevant project documents:",
+        )
+        .unwrap()
+        .fit(100)
+        .unwrap();
         assert!(!private.text.contains("brief.pdf"));
     }
 
@@ -1202,7 +1215,8 @@ mod tests {
         let chunks = (0..4)
             .map(|i| chunk(&format!("{i} {}", "c".repeat(1224))))
             .collect();
-        let context = super::ProjectContext::from_rows(chunks, false, "Relevant project documents:").unwrap();
+        let context =
+            super::ProjectContext::from_rows(chunks, false, "Relevant project documents:").unwrap();
         let history = prompt("h".repeat(7600 * 4));
         let current = prompt("What do the sources say?".into());
 
