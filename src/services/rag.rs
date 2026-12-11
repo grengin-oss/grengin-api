@@ -858,7 +858,10 @@ pub async fn project_sources_prompt(
     top_k: usize,
     include_source_names: bool,
 ) -> Option<Prompt> {
-    let project_ids = projects.iter().map(|project| project.id).collect::<Vec<_>>();
+    let project_ids = projects
+        .iter()
+        .map(|project| project.id)
+        .collect::<Vec<_>>();
     build_project_retrieval_prompt(app_state, &project_ids, query, top_k, include_source_names)
         .await
         .ok()

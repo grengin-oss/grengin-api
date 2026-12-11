@@ -1061,10 +1061,11 @@ async fn project_retrieval_reuses_one_billed_query_and_keeps_source_names_privat
             .await
             .unwrap()
             .expect("private project context");
-    let named = build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, true)
-        .await
-        .unwrap()
-        .expect("named project context");
+    let named =
+        build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, true)
+            .await
+            .unwrap()
+            .expect("named project context");
     let ledger = fixture.ledger().await;
     fixture.cleanup().await;
     assert!(private.contains("Fixture notes"));
@@ -1753,7 +1754,10 @@ async fn project_sources_reach_both_turns_without_conversation_memory() {
             request.contains("Relevant project documents") && request.contains("Fixture notes")
         })
         .count();
-    assert_eq!(with_sources, 2, "both answers must carry the project source");
+    assert_eq!(
+        with_sources, 2,
+        "both answers must carry the project source"
+    );
     assert_eq!(charges_for(&ledger, "query_embedding").len(), 2);
 }
 
