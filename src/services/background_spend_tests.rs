@@ -1835,23 +1835,33 @@ async fn more_linked_projects_never_add_more_than_top_k_chunks() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
 async fn a_nearly_full_context_leaves_out_project_sources_not_the_conversation() {
-    // "Plan a budget" estimates at 4 tokens; the project block needs about 20.
-    let fixture = Fixture::with_memory(false, false, 10).await;
+    // The message (4 estimated tokens) and the project instructions (about 37) leave 9 of 50:
+    // too few for the project block (about 23), which would fit if the instructions went uncounted.
+    let fixture = Fixture::with_memory(false, false, 50).await;
     let source = fixture.source_status(fixture.project_source().await).await;
     assert_eq!(source.processing_status, "ready");
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "UPDATE projects SET instructions = 'Answer in French.' WHERE id = '{}'",
+            source.project_id
+        ))
+        .await
+        .expect("project instructions");
     fixture.calls.chat_requests.lock().unwrap().clear();
 
     let started = chat_in_project(&fixture, source.project_id, None).await;
     let requests = fixture.calls.chat_requests.lock().unwrap().clone();
     fixture.cleanup().await;
     assert!(started);
-    let answers = requests
-        .iter()
-        .filter(|request| request.contains("Plan a budget"))
-        .collect::<Vec<_>>();
-    assert!(!answers.is_empty());
     assert!(
-        answers
+        requests
+            .iter()
+            .any(|request| request.contains("Plan a budget") && request.contains("Answer in French.")),
+        "the answer keeps the message and the project instructions"
+    );
+    assert!(
+        requests
             .iter()
             .all(|request| !request.contains("Relevant project documents"))
     );

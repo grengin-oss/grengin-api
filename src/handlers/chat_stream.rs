@@ -73,8 +73,8 @@ use crate::{
             EmbeddingTarget, ProjectContext, assemble_prompts_with_budget, begin_history_snapshot,
             build_retrieval_prompt, embed_messages, embed_retrieval_query, end_history_snapshot,
             has_searchable_project_sources, load_recent_prompts, load_summary,
-            project_sources_prompt, prompts_without_memory, summary_usable_with_cutoff,
-            update_conversation_summary,
+            project_instructions_text, project_sources_prompt, prompts_without_memory,
+            summary_usable_with_cutoff, text_tokens, update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
         reply_ledger::{charge_unsaved_reply, save_reply},
@@ -990,76 +990,62 @@ pub async fn handle_chat_stream(
             files: message.files,
         })
         .collect();
+    let system_prompt_text =
+        match system_prompts::resolve_system_prompt(&app_state.database, claims.user_id).await {
+            Ok(Some(prompt)) if !prompt.prompt_text.trim().is_empty() => Some(prompt.prompt_text),
+            _ => None,
+        };
+    let project_instructions = project_instructions_text(&linked_projects, via_gateway);
+    let instruction_tokens = [system_prompt_text.as_deref(), project_instructions.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(text_tokens)
+        .sum::<usize>();
+    let context_budget = app_state.settings.rag.max_context_tokens;
     let mut previous_prompts = if app_state.settings.rag.enabled {
         assemble_prompts_with_budget(
             summary_prompt,
             retrieval_prompt,
             project_context
                 .as_ref()
-                .and_then(|context| context.fit(app_state.settings.rag.max_context_tokens)),
+                .and_then(|context| context.fit(context_budget.saturating_sub(instruction_tokens))),
             recent_prompts,
             current_prompts.clone(),
-            app_state.settings.rag.max_context_tokens,
+            context_budget,
         )
     } else {
         prompts_without_memory(
             project_context.as_ref(),
             recent_prompts,
             current_prompts.clone(),
-            app_state.settings.rag.max_context_tokens,
+            context_budget.saturating_sub(instruction_tokens),
         )
     };
-    if let Ok(Some(system_prompt)) =
-        system_prompts::resolve_system_prompt(&app_state.database, claims.user_id).await
-    {
-        if !system_prompt.prompt_text.trim().is_empty() {
+    if let Some(text) = system_prompt_text {
+        previous_prompts.insert(
+            0,
+            Prompt {
+                role: ChatRole::System,
+                text,
+                files: Vec::new(),
+            },
+        );
+    }
+    if let Some(project_text) = project_instructions {
+        if let Some(existing) = previous_prompts
+            .iter_mut()
+            .find(|p| p.role == ChatRole::System)
+        {
+            existing.text = format!("{}\n\n---\n\n{}", project_text, existing.text);
+        } else {
             previous_prompts.insert(
                 0,
                 Prompt {
                     role: ChatRole::System,
-                    text: system_prompt.prompt_text,
+                    text: project_text,
                     files: Vec::new(),
                 },
             );
-        }
-    }
-    if !linked_projects.is_empty() {
-        let mut project_blocks: Vec<String> = linked_projects
-            .into_iter()
-            .filter_map(|p| {
-                let instr = p.instructions?;
-                let trimmed = instr.trim().to_string();
-                if trimmed.is_empty() {
-                    return None;
-                }
-                Some(if via_gateway {
-                    trimmed
-                } else {
-                    format!("## Project: {}\n{}", p.name, trimmed)
-                })
-            })
-            .collect();
-        if !project_blocks.is_empty() {
-            project_blocks.sort();
-            let project_text = format!(
-                "You are working within the context of the following project(s). Follow their instructions carefully.\n\n{}",
-                project_blocks.join("\n\n---\n\n")
-            );
-            if let Some(existing) = previous_prompts
-                .iter_mut()
-                .find(|p| p.role == ChatRole::System)
-            {
-                existing.text = format!("{}\n\n---\n\n{}", project_text, existing.text);
-            } else {
-                previous_prompts.insert(
-                    0,
-                    Prompt {
-                        role: ChatRole::System,
-                        text: project_text,
-                        files: Vec::new(),
-                    },
-                );
-            }
         }
     }
     let active_skills = if is_image_gen {

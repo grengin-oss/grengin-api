@@ -960,6 +960,38 @@ impl ProjectContext {
     }
 }
 
+pub fn project_instructions_text(
+    projects: &[projects::Model],
+    via_gateway: bool,
+) -> Option<String> {
+    let mut blocks = projects
+        .iter()
+        .filter_map(|project| {
+            let instructions = project.instructions.as_deref()?.trim();
+            if instructions.is_empty() {
+                return None;
+            }
+            Some(if via_gateway {
+                instructions.to_string()
+            } else {
+                format!("## Project: {}\n{}", project.name, instructions)
+            })
+        })
+        .collect::<Vec<_>>();
+    if blocks.is_empty() {
+        return None;
+    }
+    blocks.sort();
+    Some(format!(
+        "You are working within the context of the following project(s). Follow their instructions carefully.\n\n{}",
+        blocks.join("\n\n---\n\n")
+    ))
+}
+
+pub fn text_tokens(text: &str) -> usize {
+    usize::try_from(estimate_text_tokens(text)).unwrap_or(usize::MAX)
+}
+
 // Without conversation memory the history goes out unchanged; project chunks get what is left.
 pub fn prompts_without_memory(
     project: Option<&ProjectContext>,
@@ -1041,13 +1073,21 @@ mod tests {
         assert_eq!(prompts[1].text, history[0].text);
         assert_eq!(prompts[2].text, current[0].text);
 
-        let full = super::prompts_without_memory(Some(&context), history.clone(), current, 7600);
+        let full =
+            super::prompts_without_memory(Some(&context), history.clone(), current.clone(), 7600);
         assert_eq!(
             full.len(),
             2,
             "history over budget: no project context, history unchanged"
         );
         assert_eq!(full[0].text, history[0].text);
+
+        // 7,600 history tokens plus a 200-token system prompt and project instructions: 7,806.
+        let instructions = super::text_tokens(&"i".repeat(200 * 4));
+        let with_instructions =
+            super::prompts_without_memory(Some(&context), history, current, 8000 - instructions);
+        assert_eq!(with_instructions.len(), 2, "no chunk fits in the last 194 tokens");
+        assert!(super::estimate_tokens(&with_instructions) + instructions <= 8000);
     }
 
     #[test]
