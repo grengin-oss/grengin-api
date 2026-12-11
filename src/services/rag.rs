@@ -18,7 +18,7 @@ use crate::{
     error::AppError,
     models::{
         conversation_summaries, conversations, message_embeddings, messages, messages::ChatRole,
-        project_source_chunks, project_sources,
+        project_source_chunks, project_sources, projects,
     },
     services::{
         embedders_cache::get_model_dimensions,
@@ -814,6 +814,30 @@ pub fn format_pgvector(values: &[f32]) -> String {
     }
     out.push(']');
     out
+}
+
+// One system prompt with what every linked project's sources say about the query.
+pub async fn project_sources_prompt(
+    app_state: &SharedState,
+    projects: &[projects::Model],
+    query: &RetrievalQuery,
+    top_k: usize,
+    include_source_names: bool,
+) -> Option<Prompt> {
+    let results = futures_util::future::join_all(projects.iter().map(|project| {
+        build_project_retrieval_prompt(app_state, project.id, query, top_k, include_source_names)
+    }))
+    .await;
+    let text = results
+        .into_iter()
+        .filter_map(|result| result.ok().flatten())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.is_empty()).then(|| Prompt {
+        role: ChatRole::System,
+        text,
+        files: Vec::new(),
+    })
 }
 
 pub async fn build_project_retrieval_prompt(
