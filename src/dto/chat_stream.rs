@@ -314,6 +314,9 @@ pub struct ChatInput {
     pub selected_mcp_servers: Option<Vec<Uuid>>,
     pub selected_skills: Option<Vec<Uuid>>,
     pub conversation_id: Option<Uuid>,
+    // Links a readable project to the conversation (once) before the turn, so even a new chat's
+    // first message gets the project's instructions and sources.
+    pub project_id: Option<Uuid>,
     pub messages: Vec<MessageRequest>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
@@ -335,8 +338,31 @@ pub struct MessageRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::ChatStream;
+    use super::{ChatInput, ChatStream};
     use uuid::Uuid;
+
+    #[test]
+    fn project_id_is_optional_on_the_stream_request() {
+        let input = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "provider": "openai", "model_name": "gpt-test", "messages": []
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ChatInput>(body).unwrap()
+        };
+        assert_eq!(input(serde_json::json!({})).project_id, None);
+        assert_eq!(
+            input(serde_json::json!({"project_id": null})).project_id,
+            None
+        );
+        let project = Uuid::new_v4();
+        assert_eq!(
+            input(serde_json::json!({"project_id": project})).project_id,
+            Some(project)
+        );
+    }
 
     fn event(message_id: Option<Uuid>, user_message_id: Option<Uuid>) -> ChatStream {
         ChatStream {

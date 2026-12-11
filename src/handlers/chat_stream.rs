@@ -50,8 +50,8 @@ use crate::{
             ToolFailure, connector_call_summary, result_summary, stored_tool_call, tool_details,
         },
         conversation_access::{
-            can_access_conversation, find_active_conversation_for_user,
-            load_readable_linked_projects,
+            can_access_conversation, find_active_conversation_for_user, link_project,
+            load_readable_linked_projects, readable_project,
         },
         department_policies::check_model_allowed,
         file_storage::{FileWrite, StorageCategory, safe_file_name, store_file_bytes},
@@ -69,9 +69,9 @@ use crate::{
         provider_resolver::{ResolveProviderError, model_route, resolve_provider},
         rag::{
             EmbeddingTarget, assemble_prompts_with_budget, begin_history_snapshot,
-            build_project_retrieval_prompt, build_retrieval_prompt, embed_messages,
-            embed_retrieval_query, end_history_snapshot, load_recent_prompts, load_summary,
-            summary_usable_with_cutoff, update_conversation_summary,
+            build_retrieval_prompt, embed_messages, embed_retrieval_query, end_history_snapshot,
+            load_recent_prompts, load_summary, project_sources_prompt, summary_usable_with_cutoff,
+            update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
         reply_ledger::{charge_unsaved_reply, save_reply},
@@ -696,6 +696,12 @@ pub async fn handle_chat_stream(
     if let Some(conversation_id) = req.conversation_id {
         chat_id = Some(Path(conversation_id));
     }
+    let requested_project = match req.project_id {
+        Some(project_id) => {
+            Some(readable_project(&app_state.database, project_id, claims.user_id).await?)
+        }
+        None => None,
+    };
     let mut metadata = json!({
        "webSearch":req.web_search,
        "selectedTools":selected_tools.clone()
@@ -749,6 +755,9 @@ pub async fn handle_chat_stream(
                 eprintln!("Db update one error {:?}", e);
                 AppError::DbTimeout
             })?;
+        if let Some(project) = &requested_project {
+            link_project(&app_state.database, conversation_id, project.id).await?;
+        }
         linked_projects =
             load_readable_linked_projects(&app_state.database, conversation_id, claims.user_id)
                 .await?;
@@ -765,31 +774,15 @@ pub async fn handle_chat_stream(
                 )
                 .await?;
             }
-            let project_retrieval_results = if let Some(query) = retrieval_embedding.as_ref() {
-                futures_util::future::join_all(linked_projects.iter().map(|project| {
-                    build_project_retrieval_prompt(
-                        &app_state,
-                        project.id,
-                        query,
-                        top_k,
-                        !via_gateway,
-                    )
-                }))
-                .await
-            } else {
-                Vec::new()
-            };
-            let combined_project_text: String = project_retrieval_results
-                .into_iter()
-                .filter_map(|r| r.ok().flatten())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if !combined_project_text.is_empty() {
-                project_retrieval_prompt = Some(Prompt {
-                    role: ChatRole::System,
-                    text: combined_project_text,
-                    files: Vec::new(),
-                });
+            if let Some(query) = retrieval_embedding.as_ref() {
+                project_retrieval_prompt = project_sources_prompt(
+                    &app_state,
+                    &linked_projects,
+                    query,
+                    top_k,
+                    !via_gateway,
+                )
+                .await;
             }
         }
 
@@ -874,7 +867,7 @@ pub async fn handle_chat_stream(
             .messages
             .first()
             .ok_or(AppError::ValidationEmptyField { field: "messages" })?;
-        crate::services::conversation_titles::create_conversation(
+        let created = crate::services::conversation_titles::create_conversation(
             &app_state,
             provider_config.as_ref(),
             crate::dto::conversation_titles::NewConversation {
@@ -891,7 +884,26 @@ pub async fn handle_chat_stream(
                 output_rate,
             },
         )
-        .await?
+        .await?;
+        if let Some(project) = requested_project {
+            link_project(&app_state.database, created.0, project.id).await?;
+            if app_state.settings.rag.enabled
+                && let Some(query) =
+                    embed_retrieval_query(&app_state, claims.user_id, created.0, &retrieval_query)
+                        .await?
+            {
+                project_retrieval_prompt = project_sources_prompt(
+                    &app_state,
+                    std::slice::from_ref(&project),
+                    &query,
+                    app_state.settings.rag.retrieval_top_k,
+                    !via_gateway,
+                )
+                .await;
+            }
+            linked_projects = vec![project];
+        }
+        created
     };
     let mut previous_message_id = thread_parent;
     // Sent back on message_start, so a client can edit the message it just sent.
