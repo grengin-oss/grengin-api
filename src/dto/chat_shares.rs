@@ -37,6 +37,7 @@ pub struct ChatShareLink {
     pub share_url: String,
     pub access: ShareAccess,
     pub department_ids: Vec<Uuid>,
+    pub notify: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]

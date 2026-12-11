@@ -15,6 +15,7 @@ mod m20261204_000001_add_bootstrapped_at_to_sso_providers;
 mod m20261208_000001_grant_chats_share_to_all_roles;
 mod m20261211_000001_starter_connectors_for_everyone;
 mod m20261211_000002_create_pending_starter_connectors;
+mod m20261211_000003_add_notify_to_chat_shares;
 
 mod m20250102_000001_add_redirect_url_to_sso_providers;
 mod m20250107_000001_create_usage_logs;
@@ -224,6 +225,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261208_000001_grant_chats_share_to_all_roles::Migration),
             Box::new(m20261211_000001_starter_connectors_for_everyone::Migration),
             Box::new(m20261211_000002_create_pending_starter_connectors::Migration),
+            Box::new(m20261211_000003_add_notify_to_chat_shares::Migration),
         ]
     }
 }

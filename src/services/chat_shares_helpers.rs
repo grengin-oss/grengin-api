@@ -140,15 +140,21 @@ async fn notification_permission(
     notify: Option<bool>,
 ) -> Result<bool, AuthError> {
     let notify = notify.unwrap_or(access == ShareAccess::Department);
-    if notify
-        && access == ShareAccess::Organization
-        && !AuthorizationService::new(&state.database)
-            .user_has_role_name(owner, crate::auth::permissions::ROLE_SUPER_ADMIN)
-            .await?
-    {
+    if notify && !may_notify(state, owner, access).await? {
         return Err(AuthError::PermissionDenied);
     }
     Ok(notify)
+}
+
+async fn may_notify(
+    state: &SharedState,
+    owner: Uuid,
+    access: ShareAccess,
+) -> Result<bool, AuthError> {
+    Ok(access != ShareAccess::Organization
+        || AuthorizationService::new(&state.database)
+            .user_has_role_name(owner, crate::auth::permissions::ROLE_SUPER_ADMIN)
+            .await?)
 }
 
 fn share_url(base: &str, token: &str) -> Result<String, AuthError> {
@@ -179,6 +185,7 @@ fn link_response(
         share_url: share_url(&state.settings.auth.redirect_url, &token)?,
         access: share.access,
         department_ids,
+        notify: share.notify,
         created_at: share.created_at,
         updated_at: share.updated_at,
         expires_at: share.expires_at,
@@ -578,6 +585,7 @@ pub async fn create_share(
         snapshot: Set(snapshot),
         expires_at: Set(request.expires_at),
         revoked_at: Set(None),
+        notify: Set(notify),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -657,7 +665,11 @@ pub async fn update_share(
         return Err(AuthError::ResourceNotFound);
     }
     let access = request.access.unwrap_or(share.access);
-    let notify = notification_permission(state, owner, access, request.notify).await?;
+    // An edit keeps the owner's choice unless it says otherwise, so a silent share stays silent.
+    let notify = match request.notify {
+        Some(requested) => notification_permission(state, owner, access, Some(requested)).await?,
+        None => share.notify && may_notify(state, owner, access).await?,
+    };
     let ids = match request.department_ids {
         Some(ids) => ids,
         None if access == ShareAccess::Organization => Vec::new(),
@@ -668,6 +680,9 @@ pub async fn update_share(
     let mut active: chat_shares::ActiveModel = share.into();
     if let Some(access) = request.access {
         active.access = Set(access);
+    }
+    if request.notify.is_some() {
+        active.notify = Set(notify);
     }
     if request.clear_expiry || request.expires_at.is_some() {
         active.expires_at = Set(request.expires_at);
@@ -1390,6 +1405,7 @@ mod tests {
             updated_at: now,
             expires_at: None,
             revoked_at: None,
+            notify: false,
         };
         assert!(link_is_live(&row, now));
         row.expires_at = Some(now);
@@ -1408,5 +1424,122 @@ mod tests {
         );
         assert!(share_url("https://user:secret@app.example.com", "token").is_err());
         assert!(share_url("javascript:alert(1)", "token").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn an_edit_keeps_the_share_notification_choice() {
+        use crate::{
+            models::notifications, services::department_helpers::tests::security_test_settings,
+            state::AppState,
+        };
+        use sea_orm::{ConnectionTrait, Database};
+
+        let url = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
+        assert!(
+            url.contains("/grengin_security_test"),
+            "refusing a non-test database"
+        );
+        let db = Database::connect(&url).await.expect("test database");
+        let state = AppState::for_tests(db.clone(), security_test_settings(url));
+        let [
+            owner,
+            first,
+            second,
+            first_reader,
+            second_reader,
+            chat,
+            assignment,
+        ] = std::array::from_fn(|_| Uuid::new_v4());
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO departments (id, name, path, depth, "createdAt", "updatedAt")
+                 VALUES ('{first}', 'share-a-{first}', 'd{}', 0, now(), now()),
+                        ('{second}', 'share-b-{second}', 'd{}', 0, now(), now());
+               INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt", "departmentId")
+                 VALUES ('{owner}', 'active', 'owner-{owner}@example.invalid', true, false, now(), now(), now(), NULL),
+                        ('{first_reader}', 'active', 'a-{first_reader}@example.invalid', true, false, now(), now(), now(), '{first}'),
+                        ('{second_reader}', 'active', 'b-{second_reader}@example.invalid', true, false, now(), now(), now(), '{second}');
+               INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                 SELECT '{assignment}', '{owner}', id, NULL, '{owner}', now(), now() FROM roles WHERE name = 'User';
+               INSERT INTO conversations (id, "userId", "modelProvider", "modelName", "createdAt", "updatedAt", "messageCount", "totalTokens", "totalCost")
+                 VALUES ('{chat}', '{owner}', 'openai', 'gpt', now(), now(), 1, 0, 0);
+               INSERT INTO messages (id, "conversationId", role, "messageContent", "modelProvider", "modelName", "requestTokens", "responseTokens", "toolsCalls", "toolsResults", "createdAt", "updatedAt", "totalTokens", latency, cost)
+                 VALUES ('{}', '{chat}', 'user', 'Quarterly plan', 'openai', 'gpt', 0, 0, '{{}}', '{{}}', now(), now(), 0, 0, 0);"#,
+            first.simple(),
+            second.simple(),
+            Uuid::new_v4()
+        ))
+        .await
+        .expect("fixture rows");
+
+        let create = |notify| ShareCreateRequest {
+            access: Some(ShareAccess::Department),
+            department_ids: Some(vec![first]),
+            expires_at: None,
+            notify,
+        };
+        let widen = || ShareUpdateRequest {
+            access: None,
+            department_ids: Some(vec![first, second]),
+            expires_at: None,
+            clear_expiry: false,
+            refresh_snapshot: false,
+            notify: None,
+        };
+        let sent = |share: Uuid| {
+            let db = db.clone();
+            async move {
+                notifications::Entity::find()
+                    .filter(notifications::Column::ShareId.eq(share))
+                    .count(&db)
+                    .await
+                    .expect("notifications")
+            }
+        };
+
+        let silent = create_share(&state, owner, chat, create(Some(false)))
+            .await
+            .expect("silent share");
+        let silent_created = sent(silent.id).await;
+        let silent_edit = update_share(&state, owner, chat, silent.id, widen())
+            .await
+            .expect("edit silent share");
+        let silent_edited = sent(silent.id).await;
+
+        let notifying = create_share(&state, owner, chat, create(None))
+            .await
+            .expect("notifying share");
+        let notifying_created = sent(notifying.id).await;
+        update_share(&state, owner, chat, notifying.id, widen())
+            .await
+            .expect("edit notifying share");
+        let notifying_edited = sent(notifying.id).await;
+
+        db.execute_unprepared(&format!(
+            r#"DELETE FROM notifications WHERE "shareId" IN ('{0}', '{1}');
+               DELETE FROM chat_share_departments WHERE "shareId" IN ('{0}', '{1}');
+               DELETE FROM chat_shares WHERE id IN ('{0}', '{1}');
+               DELETE FROM auth_audit_events WHERE "actorId" = '{owner}';
+               DELETE FROM messages WHERE "conversationId" = '{chat}';
+               DELETE FROM conversations WHERE id = '{chat}';
+               DELETE FROM user_role_assignments WHERE id = '{assignment}';
+               DELETE FROM users WHERE id IN ('{owner}', '{first_reader}', '{second_reader}');
+               DELETE FROM departments WHERE id IN ('{first}', '{second}');"#,
+            silent.id, notifying.id
+        ))
+        .await
+        .expect("cleanup");
+        assert!(!silent.notify && !silent_edit.notify);
+        assert_eq!(
+            (silent_created, silent_edited),
+            (0, 0),
+            "a silent share stays silent"
+        );
+        assert!(notifying.notify);
+        assert_eq!(
+            (notifying_created, notifying_edited),
+            (1, 2),
+            "a notifying share also tells the department it adds"
+        );
     }
 }
