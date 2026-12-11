@@ -996,11 +996,14 @@ pub async fn handle_chat_stream(
             _ => None,
         };
     let project_instructions = project_instructions_text(&linked_projects, via_gateway);
-    let instruction_tokens = [system_prompt_text.as_deref(), project_instructions.as_deref()]
-        .into_iter()
-        .flatten()
-        .map(text_tokens)
-        .sum::<usize>();
+    let instruction_tokens = [
+        system_prompt_text.as_deref(),
+        project_instructions.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(text_tokens)
+    .sum::<usize>();
     let context_budget = app_state.settings.rag.max_context_tokens;
     let mut previous_prompts = if app_state.settings.rag.enabled {
         assemble_prompts_with_budget(

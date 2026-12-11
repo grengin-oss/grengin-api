@@ -1086,7 +1086,11 @@ mod tests {
         let instructions = super::text_tokens(&"i".repeat(200 * 4));
         let with_instructions =
             super::prompts_without_memory(Some(&context), history, current, 8000 - instructions);
-        assert_eq!(with_instructions.len(), 2, "no chunk fits in the last 194 tokens");
+        assert_eq!(
+            with_instructions.len(),
+            2,
+            "no chunk fits in the last 194 tokens"
+        );
         assert!(super::estimate_tokens(&with_instructions) + instructions <= 8000);
     }
 

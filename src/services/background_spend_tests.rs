@@ -1857,7 +1857,8 @@ async fn a_nearly_full_context_leaves_out_project_sources_not_the_conversation()
     assert!(
         requests
             .iter()
-            .any(|request| request.contains("Plan a budget") && request.contains("Answer in French.")),
+            .any(|request| request.contains("Plan a budget")
+                && request.contains("Answer in French.")),
         "the answer keeps the message and the project instructions"
     );
     assert!(
