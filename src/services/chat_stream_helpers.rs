@@ -835,6 +835,7 @@ mod tests {
 
     fn model(engine: &str, key: &str, name: &str) -> ModelInfo {
         ModelInfo {
+            starter: false,
             launch_date: None,
             key: key.to_string(),
             name: name.to_string(),

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::services::grengin_engine::GrenginEngine;
 use crate::{
     auth::{
         claims::Claims,
@@ -18,7 +19,7 @@ use crate::{
         ai_engine_defaults::{catalog_starter_models, enabled_after_key},
         ai_plugin::{
             apply_base_url_override, apply_grengin_update, check_replacement_connection,
-            discover_custom_engine_models, ensure_key_follows_destination, is_catalog_grengin,
+            discover_custom_engine_models, ensure_key_follows_destination,
             key_status_after_listing, require_enable_preconditions, validate_custom_engine,
             validate_grengin_connection, validation_outcome,
         },
@@ -248,7 +249,7 @@ pub async fn get_ai_engine_models_by_key(
         models: Vec::new(),
         discovery: None,
     };
-    if ai_engine_key == "grengin" {
+    if GrenginEngine::is_catalog(&ai_engine) {
         let provider = build_provider(&app_state, &ai_engine)
             .await
             .map_err(|_| AuthError::ServiceTemporarilyUnavailable)?;
@@ -325,7 +326,7 @@ pub async fn update_ai_engines_by_key(
         .await?;
     let ai_engine = find_engine(&app_state.database, &ai_engine_key).await?;
     let mut active_model = ai_engine.clone().into_active_model();
-    let catalog_grengin = is_catalog_grengin(&ai_engine);
+    let catalog_grengin = GrenginEngine::is_catalog(&ai_engine);
     let (icon, icon_dark) = if catalog_grengin || ai_engine.plugin_config.is_some() {
         (None, None)
     } else {
@@ -597,7 +598,7 @@ pub async fn delete_ai_engines_api_key_key(
             AuthError::DbTimeout
         })?
         .ok_or(AuthError::ResourceNotFound)?;
-    if is_catalog_grengin(&ai_engine) {
+    if GrenginEngine::is_catalog(&ai_engine) {
         return Err(AuthError::InvalidRequest { field: "api_key" });
     }
     let ai_models = load_models_response(&app_state).await?;
@@ -702,7 +703,7 @@ pub async fn validate_ai_engines_by_key(
             AuthError::DbTimeout
         })?
         .ok_or(AuthError::ResourceNotFound)?;
-    if is_catalog_grengin(&ai_engine) {
+    if GrenginEngine::is_catalog(&ai_engine) {
         return Ok((StatusCode::OK, Json(validate_grengin_connection().await)));
     }
     if ai_engine.plugin_config.is_some() {

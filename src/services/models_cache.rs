@@ -507,6 +507,7 @@ pub(crate) fn parse_text_model(value: &Value) -> Result<ModelInfo, Error> {
         summary: None,
         recommended: catalog_recommended(value),
         r#default: crate::services::model_picker::catalog_default(value),
+        starter: false,
         launch_date: crate::services::model_picker::catalog_launch_date(value),
         price_tier: None,
         comment: value
@@ -592,6 +593,10 @@ fn parse_image_model(value: &Value) -> Result<ModelInfo, Error> {
         summary: None,
         recommended: catalog_recommended(value),
         r#default: crate::services::model_picker::catalog_default(value),
+        starter: value
+            .get("starter")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         launch_date: crate::services::model_picker::catalog_launch_date(value),
         price_tier: None,
         comment: value
@@ -650,6 +655,7 @@ fn parse_embed_model(value: &Value, provider_key: &str) -> Result<ModelInfo, Err
         summary: None,
         recommended: catalog_recommended(value),
         r#default: crate::services::model_picker::catalog_default(value),
+        starter: false,
         launch_date: crate::services::model_picker::catalog_launch_date(value),
         price_tier: None,
         comment: value
@@ -900,7 +906,8 @@ mod tests {
                 "image_cached_input": 0.25,
                 "image_output": 8.0
             },
-            "supportsMultipleImages": true
+            "supportsMultipleImages": true,
+            "starter": true
         }))
         .unwrap();
 
@@ -913,6 +920,13 @@ mod tests {
         assert_eq!(image.image_cached_input_token_rate, Some(0.25));
         assert_eq!(image.image_output_token_rate, Some(8.0));
         assert!(image.supports_multiple_images);
+        assert!(image.starter && !image.r#default);
+        assert!(
+            serde_json::to_value(&image)
+                .unwrap()
+                .get("starter")
+                .is_none()
+        );
     }
 
     #[test]

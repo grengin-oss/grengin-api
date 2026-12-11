@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::services::grengin_engine::GrenginEngine;
 use std::sync::Arc;
 
 use llm_plugin::ProviderPlugin;
@@ -40,11 +41,11 @@ async fn route_model(
     embedding: bool,
 ) -> Result<(String, String, Option<uuid::Uuid>), AppError> {
     let requested = (provider.to_owned(), model.to_owned(), None);
-    if !provider.eq_ignore_ascii_case("grengin") {
+    if !GrenginEngine::is_key(provider) {
         return Ok(requested);
     }
     let engine = ai_engines::Entity::find()
-        .filter(ai_engines::Column::EngineKey.eq("grengin"))
+        .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
         .one(&state.database)
         .await
         .map_err(|_| AppError::DbTimeout)?
@@ -76,7 +77,7 @@ async fn route_model(
     if own_key {
         return Ok((upstream.into(), native.into(), Some(engine.id)));
     }
-    Ok(("grengin".into(), model.into(), Some(engine.id)))
+    Ok((GrenginEngine::KEY.into(), model.into(), Some(engine.id)))
 }
 
 /// Whether an enabled direct engine with its own key allows `upstream/native`. Such a model is

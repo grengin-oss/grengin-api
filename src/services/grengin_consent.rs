@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Managed creator installation and administrator consent changes for the Grengin engine.
+use crate::services::grengin_engine::GrenginEngine;
 use chrono::Utc;
 use llm_plugin::ProviderError;
 use sea_orm::{
@@ -24,31 +25,19 @@ use crate::{
         grengin_engine_operations::{self as operations, OperationState},
     },
     services::{
+        ai_engine_defaults::GatewayStarter,
         grengin_grant::{GRENGIN_CONSENT_VERSION, GrenginGrant},
-        grengin_provider::split_model,
+        grengin_provider::{routed_upstreams, split_model},
         provider_models::model_type,
         provider_resolver::own_key_covers_engine,
         provider_runtime::{
-            catalog_config, compile_engine, register_provider, unregister_provider,
+            catalog_config, compile_engine, parse_manifest, register_provider, unregister_provider,
         },
     },
     state::SharedState,
 };
 
-const ENGINE_KEY: &str = "grengin";
 const LIFECYCLE_ROW: i16 = 1;
-// What a new managed workspace starts with; administrators can change all of it.
-const STARTER_TEXT_DEFAULT: &str = "anthropic/claude-sonnet-5-5";
-const STARTER_IMAGE_DEFAULT: &str = "gemini/gemini-nano-banana-2.1";
-const STARTER_MODELS: [&str; 7] = [
-    "openai/gpt-6-luna",
-    "openai/gpt-6.2-sol",
-    "openai/gpt-image-2.6-sunburst",
-    STARTER_TEXT_DEFAULT,
-    "anthropic/claude-opus-5-5",
-    "gemini/gemini-4-hydrogen",
-    STARTER_IMAGE_DEFAULT,
-];
 
 pub fn require_consent(enable: bool, consent_version: Option<&str>) -> Result<(), AuthError> {
     if enable && consent_version != Some(GRENGIN_CONSENT_VERSION) {
@@ -83,26 +72,59 @@ async fn lock_lifecycle(txn: &DatabaseTransaction) -> Result<lifecycle::Model, A
         .ok_or(AuthError::DbTimeout)
 }
 
+/// What a new managed workspace starts with; administrators can change all of it. Read before the
+/// sign-in transaction: that holds the first-user lock, and the catalog may need a fetch.
+pub(super) async fn managed_creator_starter(
+    state: &SharedState,
+    proxy_assertion: bool,
+) -> GatewayStarter {
+    if !proxy_assertion || !GrenginGrant::has_managed_attachment().unwrap_or(false) {
+        return GatewayStarter::default();
+    }
+    let manifest = match state
+        .discovery_catalog
+        .ai_provider(GrenginEngine::KEY, None)
+        .await
+    {
+        Ok(package) => parse_manifest(&catalog_config(package.plugin)).ok(),
+        Err(_) => None,
+    };
+    let Some(manifest) = manifest else {
+        eprintln!("Grengin starter models unavailable, gateway manifest not loaded");
+        return GatewayStarter::default();
+    };
+    let upstreams = routed_upstreams(&manifest);
+    GatewayStarter::load(&state.req_client, |id| {
+        split_model(id).is_ok_and(|(provider, _)| upstreams.contains(provider))
+    })
+    .await
+}
+
 // Keep this in the creator transaction; prior installs and deletions must remain authoritative.
 pub(super) async fn preinstall_for_managed_creator(
     txn: &DatabaseTransaction,
+    starter: &GatewayStarter,
 ) -> Result<(), AuthError> {
-    super::ai_plugin::lock_engine_installation(txn, ENGINE_KEY).await?;
+    super::ai_plugin::lock_engine_installation(txn, GrenginEngine::KEY).await?;
     let life = lock_lifecycle(txn).await?;
     if life.generation == 0
         && life.revision == 0
         && ai_engines::Entity::find()
-            .filter(ai_engines::Column::EngineKey.eq(ENGINE_KEY))
+            .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
             .one(txn)
             .await
             .map_err(|_| AuthError::DbTimeout)?
             .is_none()
     {
-        let mut engine =
-            ai_engines::ActiveModel::native(ENGINE_KEY.into(), "Grengin".into(), true, Utc::now());
-        engine.whitelist_models = Set(STARTER_MODELS.map(String::from).to_vec());
-        engine.default_model = Set(STARTER_TEXT_DEFAULT.into());
-        engine.default_image_gen_model = Set(Some(STARTER_IMAGE_DEFAULT.into()));
+        let mut engine = ai_engines::ActiveModel::native(
+            GrenginEngine::KEY.into(),
+            GrenginEngine::NAME.into(),
+            true,
+            Utc::now(),
+        );
+        engine.whitelist_models = Set(starter.models.clone());
+        engine.default_model = Set(starter.default_model.clone());
+        engine.default_image_gen_model = Set(starter.default_image_gen_model.clone());
         engine.insert(txn).await.map_err(|_| AuthError::DbTimeout)?;
     }
     Ok(())
@@ -112,7 +134,7 @@ async fn set_local_enabled<C: ConnectionTrait>(db: &C, enabled: bool) -> Result<
     ai_engines::Entity::update_many()
         .col_expr(ai_engines::Column::IsEnabled, Expr::value(enabled))
         .col_expr(ai_engines::Column::UpdatedAt, Expr::value(Utc::now()))
-        .filter(ai_engines::Column::EngineKey.eq(ENGINE_KEY))
+        .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
         .filter(ai_engines::Column::PluginConfig.is_null())
         .exec(db)
         .await
@@ -486,20 +508,23 @@ async fn close_installation(db: &DatabaseConnection, engine_id: Uuid) -> Result<
 
 async fn refresh_local_engine(state: &SharedState) -> Result<bool, AuthError> {
     let engine = ai_engines::Entity::find()
-        .filter(ai_engines::Column::EngineKey.eq(ENGINE_KEY))
+        .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
         .one(&state.database)
         .await
         .map_err(|_| AuthError::DbTimeout)?;
-    state.live_models_cache.invalidate(ENGINE_KEY).await;
+    state.live_models_cache.invalidate(GrenginEngine::KEY).await;
     let Some(engine) = engine else {
-        unregister_provider(state, ENGINE_KEY).await;
-        state.settings.remove_ai_engine_from_state(ENGINE_KEY).await;
+        unregister_provider(state, GrenginEngine::KEY).await;
+        state
+            .settings
+            .remove_ai_engine_from_state(GrenginEngine::KEY)
+            .await;
         return Ok(false);
     };
     state
         .settings
         .load_ai_engine_in_state(
-            ENGINE_KEY,
+            GrenginEngine::KEY,
             None,
             engine.is_enabled,
             engine.whitelist_models.clone(),
@@ -511,7 +536,7 @@ async fn refresh_local_engine(state: &SharedState) -> Result<bool, AuthError> {
             .await
             .map_err(|_| AuthError::ServiceTemporarilyUnavailable)?;
     } else {
-        unregister_provider(state, ENGINE_KEY).await;
+        unregister_provider(state, GrenginEngine::KEY).await;
     }
     Ok(engine.is_enabled)
 }
@@ -545,19 +570,19 @@ async fn latest_unapplied(
 /// The service catalog with local policy and own-key precedence applied. Fresh on every call.
 pub async fn catalog(state: &SharedState) -> Result<GrenginCatalog, AuthError> {
     let engine = ai_engines::Entity::find()
-        .filter(ai_engines::Column::EngineKey.eq(ENGINE_KEY))
+        .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
         .filter(ai_engines::Column::PluginConfig.is_null())
         .one(&state.database)
         .await
         .map_err(|_| AuthError::DbTimeout)?;
     let package = state
         .discovery_catalog
-        .ai_provider(ENGINE_KEY, None)
+        .ai_provider(GrenginEngine::KEY, None)
         .await
         .map_err(|_| AuthError::ServiceTemporarilyUnavailable)?;
     let provider = compile_engine(
         catalog_config(package.plugin),
-        ENGINE_KEY,
+        GrenginEngine::KEY,
         None,
         Some(&state.discovery_catalog),
     )
@@ -627,7 +652,7 @@ fn catalog_entry(
         effective_engine: if own_key {
             provider_id.to_owned()
         } else {
-            ENGINE_KEY.into()
+            GrenginEngine::KEY.into()
         },
         funding_source: if own_key {
             GrenginFundingSource::OwnKey
@@ -644,7 +669,7 @@ pub async fn status(state: &SharedState) -> Result<GrenginStatus, AuthError> {
         eprintln!("Grengin intent reconciliation failed: {error:?}");
     }
     let engine = ai_engines::Entity::find()
-        .filter(ai_engines::Column::EngineKey.eq(ENGINE_KEY))
+        .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
         .filter(ai_engines::Column::PluginConfig.is_null())
         .one(&state.database)
         .await
@@ -763,7 +788,7 @@ mod tests {
             .await
             .expect("test database");
         ai_engines::Entity::delete_many()
-            .filter(ai_engines::Column::EngineKey.eq(ENGINE_KEY))
+            .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
             .exec(&db)
             .await
             .unwrap();
@@ -774,9 +799,9 @@ mod tests {
         let now = Utc::now();
         ai_engines::ActiveModel {
             id: Set(Uuid::new_v4()),
-            display_name: Set("Grengin".into()),
+            display_name: Set(GrenginEngine::NAME.into()),
             is_enabled: Set(false),
-            engine_key: Set(ENGINE_KEY.into()),
+            engine_key: Set(GrenginEngine::KEY.into()),
             api_key_status: Set(ApiKeyStatus::NotConfigured),
             api_key: Set(None),
             api_key_validated_at: Set(None),
@@ -796,7 +821,7 @@ mod tests {
 
     async fn enabled(db: &DatabaseConnection) -> Option<bool> {
         ai_engines::Entity::find()
-            .filter(ai_engines::Column::EngineKey.eq(ENGINE_KEY))
+            .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
             .one(db)
             .await
             .unwrap()
@@ -822,9 +847,19 @@ mod tests {
         db
     }
 
+    fn starter() -> GatewayStarter {
+        GatewayStarter {
+            models: vec!["anthropic/mid".into(), "gemini/image".into()],
+            default_model: "anthropic/mid".into(),
+            default_image_gen_model: Some("gemini/image".into()),
+        }
+    }
+
     async fn managed_creator(db: &DatabaseConnection) -> ai_engines::Model {
         let txn = db.begin().await.unwrap();
-        preinstall_for_managed_creator(&txn).await.unwrap();
+        preinstall_for_managed_creator(&txn, &starter())
+            .await
+            .unwrap();
         let initial = ai_engines::Entity::find().one(&txn).await.unwrap().unwrap();
         txn.commit().await.unwrap();
         initial
@@ -902,10 +937,15 @@ mod tests {
         for remote in ["unauthorized", "forbidden", "mismatch"] {
             let db = managed_database().await;
             let txn = db.begin().await.unwrap();
-            ai_engines::ActiveModel::native(ENGINE_KEY.into(), "Grengin".into(), false, Utc::now())
-                .insert(&txn)
-                .await
-                .unwrap();
+            ai_engines::ActiveModel::native(
+                GrenginEngine::KEY.into(),
+                GrenginEngine::NAME.into(),
+                false,
+                Utc::now(),
+            )
+            .insert(&txn)
+            .await
+            .unwrap();
             let life = lock_lifecycle(&txn).await.unwrap();
             record_locked(&txn, life, true, OperationState::Confirming)
                 .await
@@ -942,8 +982,8 @@ mod tests {
             let db = managed_database().await;
             let txn = db.begin().await.unwrap();
             let initial = ai_engines::ActiveModel::native(
-                ENGINE_KEY.into(),
-                "Grengin".into(),
+                GrenginEngine::KEY.into(),
+                GrenginEngine::NAME.into(),
                 false,
                 Utc::now(),
             )
@@ -1006,16 +1046,16 @@ mod tests {
     async fn managed_creator_starts_enabled_and_preserves_policy_disable_and_deletion() {
         let db = managed_database().await;
         let initial = managed_creator(&db).await;
-        assert!(crate::services::ai_plugin::is_catalog_grengin(&initial));
+        assert!(GrenginEngine::is_catalog(&initial));
         assert_eq!(initial.display_name, "Grengin");
         assert_eq!(initial.api_key_status, ApiKeyStatus::NotConfigured);
         assert!(initial.is_enabled);
-        assert_eq!(initial.default_model, STARTER_TEXT_DEFAULT);
+        assert_eq!(initial.default_model, starter().default_model);
         assert_eq!(
-            initial.default_image_gen_model.as_deref(),
-            Some(STARTER_IMAGE_DEFAULT)
+            initial.default_image_gen_model,
+            starter().default_image_gen_model
         );
-        assert_eq!(initial.whitelist_models, STARTER_MODELS);
+        assert_eq!(initial.whitelist_models, starter().models);
         assert!(
             initial.base_url_override.is_none()
                 && initial.api_key.is_none()
@@ -1025,7 +1065,7 @@ mod tests {
 
         let custom_db = managed_database().await;
         let mut custom = ai_engines::ActiveModel::native(
-            ENGINE_KEY.into(),
+            GrenginEngine::KEY.into(),
             "Existing provider".into(),
             false,
             Utc::now(),
@@ -1061,7 +1101,9 @@ mod tests {
         .await
         .unwrap();
         let txn = db.begin().await.unwrap();
-        preinstall_for_managed_creator(&txn).await.unwrap();
+        preinstall_for_managed_creator(&txn, &starter())
+            .await
+            .unwrap();
         assert!(
             ai_engines::Entity::find()
                 .one(&txn)
@@ -1492,7 +1534,7 @@ mod tests {
         let second = ai_engines::ActiveModel {
             id: Set(Uuid::new_v4()),
             ..ai_engines::Entity::find()
-                .filter(ai_engines::Column::EngineKey.eq(ENGINE_KEY))
+                .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
                 .one(&db)
                 .await
                 .unwrap()

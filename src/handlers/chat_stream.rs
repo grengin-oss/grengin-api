@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::dto::admin_ai::GrenginFundingSource;
+use crate::services::grengin_engine::GrenginEngine;
 use crate::{
     auth::{claims::Claims, error::Error},
     dto::models::ModelType,
@@ -526,7 +528,7 @@ pub async fn handle_chat_stream(
     let start = Instant::now();
     let (provider, model_name, gateway_installation) =
         model_route(&app_state, &req.provider, &req.model_name).await?;
-    let via_gateway = gateway_installation.is_some() && provider == "grengin";
+    let via_gateway = gateway_installation.is_some() && GrenginEngine::is_key(&provider);
     let selected_tools = req.selected_tools.clone().unwrap_or_default();
     let request_selected_mcp_servers = req.selected_mcp_servers.clone().unwrap_or_default();
     let selected_mcp_servers = request_selected_mcp_servers.clone();
@@ -702,7 +704,11 @@ pub async fn handle_chat_stream(
     });
     if gateway_installation.is_some() {
         metadata["requestedModel"] = json!(&req.model_name);
-        metadata["fundingSource"] = json!(if via_gateway { "grengin" } else { "own_key" });
+        metadata["fundingSource"] = json!(if via_gateway {
+            GrenginFundingSource::Grengin
+        } else {
+            GrenginFundingSource::OwnKey
+        });
     }
     let last_message = req.messages.last();
     let retrieval_query = last_message.map(|m| m.content.clone()).unwrap_or_default();
@@ -1214,9 +1220,9 @@ pub async fn handle_chat_stream(
     let sse_stream = async_stream::try_stream! {
        let check_access = || async {
            if let Some(installation) = gateway_installation {
-               let route = model_route(&app_state, "grengin", &req.model_name).await?;
+               let route = model_route(&app_state, GrenginEngine::KEY, &req.model_name).await?;
                if route.2 != Some(installation) || route.0 != provider || route.1 != model_name {
-                   return Err(AppError::LlmProviderDisabledByAdmin { provider: "grengin".into() });
+                   return Err(AppError::LlmProviderDisabledByAdmin { provider: GrenginEngine::KEY.into() });
                }
                crate::services::llm_usage_gate::ensure_user_llm_allowed(&app_state, claims.user_id, &provider, &model_name).await?;
            }

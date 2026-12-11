@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::services::grengin_engine::GrenginEngine;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::LazyLock,
@@ -117,7 +118,7 @@ impl PickerMetadata {
     pub fn enrich_plugin_model(&self, mut model: ModelInfo, catalog: &[ProviderInfo]) -> ModelInfo {
         self.annotate(&mut model);
         let (provider, key) = match model.key.split_once('/') {
-            Some((upstream, native)) if model.engine == "grengin" => (upstream, native),
+            Some((upstream, native)) if GrenginEngine::is_key(&model.engine) => (upstream, native),
             _ => (model.engine.as_str(), model.key.as_str()),
         };
         let known = catalog
@@ -390,6 +391,7 @@ mod tests {
             summary: None,
             recommended: false,
             r#default: false,
+            starter: false,
             launch_date: None,
             price_tier: None,
             comment: None,

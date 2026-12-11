@@ -214,6 +214,7 @@ pub fn to_model_info(provider_key: &str, model: ProviderModel) -> ModelInfo {
         summary: None,
         recommended: catalog_recommended(&model.metadata),
         r#default: crate::services::model_picker::catalog_default(&model.metadata),
+        starter: false,
         launch_date: crate::services::model_picker::catalog_launch_date(&model.metadata),
         price_tier: None,
         comment,
@@ -323,6 +324,7 @@ mod tests {
 
     fn model_info(model_type: ModelType) -> ModelInfo {
         ModelInfo {
+            starter: false,
             launch_date: None,
             key: "model-1".to_string(),
             name: "Model 1".to_string(),
@@ -462,6 +464,7 @@ mod tests {
     fn live_models_join_their_catalog_entry_and_every_list_is_newest_first() {
         let model = |key: &str, date: Option<&str>| ModelInfo {
             key: key.to_string(),
+            starter: false,
             launch_date: date.map(str::to_string),
             ..model_info(ModelType::TextGenerator)
         };

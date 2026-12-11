@@ -25,8 +25,8 @@ use crate::{
         users::{self, TourGuideMetadata, UserStatus},
     },
     services::{
-        authorization::AuthorizationService, oidc_proxy::verify_proxy_assertion,
-        owner_bootstrap::lock_first_user_bootstrap,
+        ai_engine_defaults::GatewayStarter, authorization::AuthorizationService,
+        oidc_proxy::verify_proxy_assertion, owner_bootstrap::lock_first_user_bootstrap,
     },
     state::{AuthProtocolClient, SharedState},
     utils::uri::{is_azure_mobile_redirect_uri, origin_from_url},
@@ -414,6 +414,7 @@ struct SsoLogin<'a> {
     proxy_assertion: bool,
     // Claiming an account by email needs the proxy's explicit `true`; older proxies omit the claim.
     email_link_verified: bool,
+    managed_starter: &'a GatewayStarter,
 }
 
 impl SsoLogin<'_> {
@@ -693,7 +694,7 @@ async fn provision_sso_user(
         && login.proxy_assertion
         && attachment().map_err(|_| AuthError::ServiceTemporarilyUnavailable)?
     {
-        super::grengin_consent::preinstall_for_managed_creator(txn).await?;
+        super::grengin_consent::preinstall_for_managed_creator(txn, login.managed_starter).await?;
     }
     Ok(inserted_user)
 }
@@ -1013,6 +1014,8 @@ pub async fn oidc_oauth_callback(
     } = identity;
 
     ensure_email_domain_allowed(email.as_deref(), email_verified, &runtime.allowed_domains)?;
+    let managed_starter =
+        super::grengin_consent::managed_creator_starter(&app_state, cb.assertion.is_some()).await;
     let login = SsoLogin {
         provider: &provider,
         subject: &sub,
@@ -1026,6 +1029,7 @@ pub async fn oidc_oauth_callback(
         proxy_assertion: cb.assertion.is_some(),
         email_link_verified: proxy_email_verified_claim
             .map_or(email_verified, proxy_assertion_email_link_verified),
+        managed_starter: &managed_starter,
     };
     let user = resolve_sso_user(&app_state.database, &login).await?;
 
@@ -1679,6 +1683,12 @@ mod tests {
         assert!(apple_callback_display_name(Some("not-json")).is_none());
     }
 
+    static NO_STARTER: GatewayStarter = GatewayStarter {
+        models: Vec::new(),
+        default_model: String::new(),
+        default_image_gen_model: None,
+    };
+
     fn keycloak_login<'a>(
         subject: &'a str,
         email: &'a str,
@@ -1696,6 +1706,7 @@ mod tests {
             jit_provisioning: true,
             proxy_assertion: false,
             email_link_verified: true,
+            managed_starter: &NO_STARTER,
         }
     }
 
@@ -1704,8 +1715,14 @@ mod tests {
     async fn managed_first_login_installs_atomically_and_retries_preserve_deletion() {
         let fresh = FreshDatabase::create().await;
         let linking = EmailLinkingMode::VerifiedEmail;
+        let starter = GatewayStarter {
+            models: vec!["anthropic/mid".into(), "gemini/image".into()],
+            default_model: "anthropic/mid".into(),
+            default_image_gen_model: Some("gemini/image".into()),
+        };
         let mut login = keycloak_login("managed-creator", "creator@example.com", &linking);
         login.proxy_assertion = true;
+        login.managed_starter = &starter;
         assert!(
             resolve_sso_user_with_attachment(&fresh.db, &login, || {
                 Err(llm_plugin::ProviderError::Configuration(
@@ -1734,11 +1751,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(engine.is_enabled);
-        assert_eq!(engine.whitelist_models.len(), 7);
-        assert_eq!(engine.default_model, "anthropic/claude-sonnet-5-5");
+        assert_eq!(engine.whitelist_models, starter.models);
+        assert_eq!(engine.default_model, starter.default_model);
         assert_eq!(
-            engine.default_image_gen_model.as_deref(),
-            Some("gemini/gemini-nano-banana-2.1")
+            engine.default_image_gen_model,
+            starter.default_image_gen_model
         );
         assert!(engine.api_key.is_none() && engine.plugin_config.is_none());
 
