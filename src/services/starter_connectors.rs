@@ -4,22 +4,21 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use sea_orm::{ActiveValue::Set, EntityTrait, PaginatorTrait};
+use sea_orm::{ActiveValue::Set, EntityTrait, ModelTrait};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     models::{
         mcp_servers::{self, McpDefaultAccess, McpTransportType},
-        users,
+        pending_starter_connectors,
     },
-    services::mcp_plugin_helpers::save_server,
+    services::{discovery_catalog::DiscoveryError, mcp_plugin_helpers::save_server},
     state::SharedState,
 };
 
-const STARTER_CONNECTORS: [&str; 2] = ["google-basic", "microsoft-365"];
-const ATTEMPTS: u32 = 10;
-const RETRY_DELAY: Duration = Duration::from_secs(60);
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+const LONGEST_RETRY: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Seeding {
@@ -27,39 +26,57 @@ enum Seeding {
     Retry,
 }
 
-pub fn spawn_new_workspace_seeding(state: SharedState) {
+enum InstallError {
+    NotInCatalog,
+    Failed(String),
+}
+
+// A new workspace's migration queues the starter connectors; each row is deleted once its connector
+// is installed, so retries survive restarts and the first sign-in, and an admin's later removal sticks.
+pub fn spawn_starter_connector_seeding(state: SharedState) {
     tokio::spawn(async move {
-        for _ in 0..ATTEMPTS {
-            if seed_new_workspace(&state).await == Seeding::Finished {
-                return;
-            }
-            tokio::time::sleep(RETRY_DELAY).await;
+        let mut delay = FIRST_RETRY;
+        while seed_pending(&state).await == Seeding::Retry {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(LONGEST_RETRY);
         }
-        eprintln!("starter connectors were not added; they are retried on the next start");
     });
 }
 
-// A workspace counts as new until its first user exists, so an admin's later removal sticks.
-async fn seed_new_workspace(state: &SharedState) -> Seeding {
-    match users::Entity::find().count(&state.database).await {
-        Ok(0) => {}
-        Ok(_) => return Seeding::Finished,
-        Err(_) => return Seeding::Retry,
+async fn seed_pending(state: &SharedState) -> Seeding {
+    let Ok(pending) = pending_starter_connectors::Entity::find()
+        .all(&state.database)
+        .await
+    else {
+        return Seeding::Retry;
+    };
+    if pending.is_empty() {
+        return Seeding::Finished;
     }
     let Ok(servers) = mcp_servers::Entity::find().all(&state.database).await else {
         return Seeding::Retry;
     };
     let mut outcome = Seeding::Finished;
-    for key in STARTER_CONNECTORS {
-        if servers
+    for row in pending {
+        let key = row.plugin_id.clone();
+        let installed = servers
             .iter()
-            .any(|server| plugin_id(&server.connection_config) == Some(key))
-        {
-            continue;
-        }
-        if let Err(error) = install(state, key).await {
-            eprintln!("starter connector {key} was not added: {error}");
-            outcome = Seeding::Retry;
+            .any(|server| plugin_id(&server.connection_config) == Some(key.as_str()));
+        let result = if installed {
+            Ok(())
+        } else {
+            install(state, &key).await
+        };
+        match result {
+            Ok(()) | Err(InstallError::NotInCatalog) => {
+                if row.delete(&state.database).await.is_err() {
+                    outcome = Seeding::Retry;
+                }
+            }
+            Err(InstallError::Failed(error)) => {
+                eprintln!("starter connector {key} was not added yet: {error}");
+                outcome = Seeding::Retry;
+            }
         }
     }
     outcome
@@ -71,17 +88,20 @@ fn plugin_id(connection_config: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-async fn install(state: &SharedState, key: &str) -> Result<(), String> {
+async fn install(state: &SharedState, key: &str) -> Result<(), InstallError> {
     let catalog = &state.discovery_catalog;
     let plugin = catalog
         .connector_plugin(key, None)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| match error {
+            DiscoveryError::NotFound => InstallError::NotInCatalog,
+            error => InstallError::Failed(error.to_string()),
+        })?
         .plugin;
     let listing = catalog
         .list_connector_plugins(None)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| InstallError::Failed(error.to_string()))?
         .providers
         .into_iter()
         .find(|provider| provider.id == key);
@@ -111,7 +131,7 @@ async fn install(state: &SharedState, key: &str) -> Result<(), String> {
     save_server(state, model, true, None)
         .await
         .map(drop)
-        .map_err(|error| format!("{error:?}"))
+        .map_err(|error| InstallError::Failed(format!("{error:?}")))
 }
 
 fn native_connection_config(manifest: Value) -> Value {

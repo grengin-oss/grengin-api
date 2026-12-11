@@ -33,6 +33,7 @@ pub mod message_embeddings;
 pub mod messages;
 pub mod notifications;
 pub mod oauth_sessions;
+pub mod pending_starter_connectors;
 pub mod permissions;
 pub mod project_mcp_servers;
 pub mod project_members;
