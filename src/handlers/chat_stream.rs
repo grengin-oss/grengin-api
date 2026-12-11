@@ -70,10 +70,11 @@ use crate::{
         },
         provider_resolver::{ResolveProviderError, model_route, resolve_provider},
         rag::{
-            EmbeddingTarget, assemble_prompts_with_budget, begin_history_snapshot,
+            EmbeddingTarget, ProjectContext, assemble_prompts_with_budget, begin_history_snapshot,
             build_retrieval_prompt, embed_messages, embed_retrieval_query, end_history_snapshot,
             has_searchable_project_sources, load_recent_prompts, load_summary,
-            project_sources_prompt, summary_usable_with_cutoff, update_conversation_summary,
+            project_sources_prompt, prompts_without_memory, summary_usable_with_cutoff,
+            update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
         reply_ledger::{charge_unsaved_reply, save_reply},
