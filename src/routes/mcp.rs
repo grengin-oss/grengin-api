@@ -33,10 +33,6 @@ pub fn mcp_routes() -> Router<SharedState> {
             axum::routing::put(crate::handlers::connector_console::update_topic_group),
         )
         .route(
-            "/admin/connectors/atlassian-site",
-            get(crate::handlers::connector_console::atlassian_site),
-        )
-        .route(
             "/admin/mcp-servers",
             get(list_mcp_servers).post(create_mcp_server),
         )
