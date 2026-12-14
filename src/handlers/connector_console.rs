@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     auth::{claims::Claims, error::AuthError},
     dto::{connector_console::*, mcp::McpTool},
-    services::connector_console_helpers::ConnectorConsoleService,
+    services::{atlassian_site::resolve_atlassian_site, connector_console_helpers::ConnectorConsoleService},
     state::SharedState,
 };
 
@@ -78,5 +78,19 @@ pub async fn update_topic_group(
         ConnectorConsoleService::new(&state)
             .update_topic_group(claims.user_id, server_id, &group_id, request)
             .await?,
+    ))
+}
+
+#[utoipa::path(get, path = "/admin/connectors/atlassian-site", tag = "admin",
+    description = "Find an Atlassian site's cloud ID from its name, for the Jira, Confluence and Atlassian connectors' cloud_id setting. Requires organization-wide mcp_servers:admin. Only https://<name>.atlassian.net/_edge/tenant_info is requested.",
+    params(AtlassianSiteQuery),
+    responses((status = 200, body = AtlassianSite), (status = 400, description = "Not an Atlassian site name"), (status = 401, description = "Sign-in required"), (status = 403, description = "Organization-wide MCP administration permission required"), (status = 404, description = "No Atlassian site has this name"), (status = 503, description = "Atlassian did not answer")))]
+pub async fn atlassian_site(
+    claims: Claims,
+    State(state): State<SharedState>,
+    Query(query): Query<AtlassianSiteQuery>,
+) -> Result<Json<AtlassianSite>, AuthError> {
+    Ok(Json(
+        resolve_atlassian_site(&state, claims.user_id, &query.site).await?,
     ))
 }

@@ -8,6 +8,7 @@ pub mod ai_plugin;
 pub mod analytics;
 pub mod analytics_cache;
 pub mod analytics_scope;
+pub mod atlassian_site;
 pub mod artifacts;
 pub mod artifacts_helpers;
 pub mod audit_logs;
