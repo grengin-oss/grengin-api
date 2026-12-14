@@ -136,3 +136,14 @@ pub struct McpToolResultDetails {
     pub duration_ms: i32,
     pub executed_at: DateTime<Utc>,
 }
+
+#[derive(Deserialize, IntoParams)]
+pub struct AtlassianSiteQuery {
+    pub site: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AtlassianSite {
+    pub site: String,
+    pub cloud_id: String,
+}

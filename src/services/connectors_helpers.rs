@@ -344,6 +344,13 @@ pub async fn start_connection(
         .one(&state.database)
         .await
         .map_err(database_error)?;
+    let existing = match existing {
+        Some(ended) if ended_without_grant(&ended) => {
+            discard_ended_connection(state, user, ended).await?;
+            None
+        }
+        other => other,
+    };
     let mut row = if let Some(existing) = existing {
         if existing.catalog_version != request.version
             || existing.server_id != request.server_id
@@ -410,6 +417,37 @@ pub async fn start_connection(
     let reply: BrokerStatus = broker.post("/v1/connectors/start", &body).await?;
     row = save_status(state, user, row, reply).await?;
     Ok(public(row))
+}
+
+// An ended connection whose grant is gone has nothing left at the broker, so connecting again
+// replaces it instead of failing on the missing grant.
+fn ended_without_grant(row: &connectors::Model) -> bool {
+    row.encrypted_grant.is_none()
+        && matches!(
+            row.status,
+            ConnectorStatus::Expired | ConnectorStatus::Failed | ConnectorStatus::Revoked
+        )
+}
+
+async fn discard_ended_connection(
+    state: &SharedState,
+    user: Uuid,
+    row: connectors::Model,
+) -> Result<(), AppError> {
+    let transaction = state.database.begin().await.map_err(database_error)?;
+    connectors::Entity::delete_by_id(row.id)
+        .exec(&transaction)
+        .await
+        .map_err(database_error)?;
+    record_auth_event(
+        &transaction,
+        "connector.replaced",
+        Some(user),
+        json!({"connection_id":row.id,"connector_key":row.connector_key,"status":row.status}),
+    )
+    .await
+    .map_err(|_| AppError::DbTimeout)?;
+    transaction.commit().await.map_err(database_error)
 }
 
 fn connector_redirect_uri(configured: &str) -> Result<String, AppError> {
@@ -922,6 +960,42 @@ mod tests {
         assert!(!encoded.contains("SECRET"));
         assert!(!encoded.contains("grant"));
         assert!(!encoded.contains("user_id"));
+    }
+
+    #[test]
+    fn only_an_ended_connection_without_a_grant_is_replaced_on_reconnect() {
+        let row = |status: ConnectorStatus, grant: Option<&str>| connectors::Model {
+            id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            connector_key: "atlassian".into(),
+            catalog_version: "1.0.0".into(),
+            server_id: Some(Uuid::new_v4()),
+            status,
+            encrypted_grant: grant.map(str::to_owned),
+            authorization_url: None,
+            mcp_url: None,
+            scopes: json!([]),
+            expires_at: None,
+            connected_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        for status in [
+            ConnectorStatus::Expired,
+            ConnectorStatus::Failed,
+            ConnectorStatus::Revoked,
+        ] {
+            assert!(ended_without_grant(&row(status.clone(), None)));
+            // Still holding a grant means a revocation is pending at the broker.
+            assert!(!ended_without_grant(&row(status, Some("sealed"))));
+        }
+        for status in [
+            ConnectorStatus::Pending,
+            ConnectorStatus::AwaitingConfirmation,
+            ConnectorStatus::Connected,
+        ] {
+            assert!(!ended_without_grant(&row(status, None)));
+        }
     }
 
     #[test]
