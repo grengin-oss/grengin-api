@@ -10,7 +10,9 @@ use uuid::Uuid;
 use crate::{
     auth::{claims::Claims, error::AuthError},
     dto::{connector_console::*, mcp::McpTool},
-    services::{atlassian_site::resolve_atlassian_site, connector_console_helpers::ConnectorConsoleService},
+    services::{
+        atlassian_site::resolve_atlassian_site, connector_console_helpers::ConnectorConsoleService,
+    },
     state::SharedState,
 };
 
