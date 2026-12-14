@@ -776,13 +776,13 @@
     "plugin": "confluence",
     "tool": "list_spaces",
     "args": {},
-    "path": "/ex/confluence/cloud-1/wiki/api/v2/spaces",
+    "path": "/ex/confluence/11223344-a1b2-3c4d-5e6f-1234567890ab/wiki/api/v2/spaces",
     "query": {
       "limit": "25"
     },
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
@@ -791,24 +791,24 @@
     "args": {
       "space_id": "123"
     },
-    "path": "/ex/confluence/cloud-1/wiki/api/v2/spaces/123",
+    "path": "/ex/confluence/11223344-a1b2-3c4d-5e6f-1234567890ab/wiki/api/v2/spaces/123",
     "query": {},
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
     "plugin": "confluence",
     "tool": "list_pages",
     "args": {},
-    "path": "/ex/confluence/cloud-1/wiki/api/v2/pages",
+    "path": "/ex/confluence/11223344-a1b2-3c4d-5e6f-1234567890ab/wiki/api/v2/pages",
     "query": {
       "limit": "25"
     },
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
@@ -817,13 +817,13 @@
     "args": {
       "page_id": "123"
     },
-    "path": "/ex/confluence/cloud-1/wiki/api/v2/pages/123",
+    "path": "/ex/confluence/11223344-a1b2-3c4d-5e6f-1234567890ab/wiki/api/v2/pages/123",
     "query": {
       "body-format": "storage"
     },
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
@@ -832,13 +832,13 @@
     "args": {
       "space_id": "123"
     },
-    "path": "/ex/confluence/cloud-1/wiki/api/v2/spaces/123/pages",
+    "path": "/ex/confluence/11223344-a1b2-3c4d-5e6f-1234567890ab/wiki/api/v2/spaces/123/pages",
     "query": {
       "limit": "25"
     },
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
@@ -1235,25 +1235,25 @@
     "plugin": "jira",
     "tool": "get_me",
     "args": {},
-    "path": "/ex/jira/cloud-1/rest/api/3/myself",
+    "path": "/ex/jira/11223344-a1b2-3c4d-5e6f-1234567890ab/rest/api/3/myself",
     "query": {},
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
     "plugin": "jira",
     "tool": "list_projects",
     "args": {},
-    "path": "/ex/jira/cloud-1/rest/api/3/project/search",
+    "path": "/ex/jira/11223344-a1b2-3c4d-5e6f-1234567890ab/rest/api/3/project/search",
     "query": {
       "maxResults": "25",
       "startAt": "0"
     },
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
@@ -1262,11 +1262,11 @@
     "args": {
       "project_id": "PROJ"
     },
-    "path": "/ex/jira/cloud-1/rest/api/3/project/PROJ",
+    "path": "/ex/jira/11223344-a1b2-3c4d-5e6f-1234567890ab/rest/api/3/project/PROJ",
     "query": {},
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
@@ -1275,14 +1275,14 @@
     "args": {
       "jql": "project = PROJ ORDER BY updated DESC"
     },
-    "path": "/ex/jira/cloud-1/rest/api/3/search/jql",
+    "path": "/ex/jira/11223344-a1b2-3c4d-5e6f-1234567890ab/rest/api/3/search/jql",
     "query": {
       "jql": "project = PROJ ORDER BY updated DESC",
       "maxResults": "25"
     },
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
@@ -1291,11 +1291,11 @@
     "args": {
       "issue_id": "PROJ-1"
     },
-    "path": "/ex/jira/cloud-1/rest/api/3/issue/PROJ-1",
+    "path": "/ex/jira/11223344-a1b2-3c4d-5e6f-1234567890ab/rest/api/3/issue/PROJ-1",
     "query": {},
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
@@ -1304,14 +1304,14 @@
     "args": {
       "issue_id": "PROJ-1"
     },
-    "path": "/ex/jira/cloud-1/rest/api/3/issue/PROJ-1/comment",
+    "path": "/ex/jira/11223344-a1b2-3c4d-5e6f-1234567890ab/rest/api/3/issue/PROJ-1/comment",
     "query": {
       "maxResults": "25",
       "startAt": "0"
     },
     "method": "GET",
     "configuration": {
-      "cloud_id": "cloud-1"
+      "cloud_id": "11223344-a1b2-3c4d-5e6f-1234567890ab"
     }
   },
   {
