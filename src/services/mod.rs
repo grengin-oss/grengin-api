@@ -57,6 +57,7 @@ pub mod grengin_grant;
 pub mod grengin_provider;
 pub mod http_client;
 pub mod image_gen_helpers;
+pub mod keyed_locks;
 pub mod live_models_cache;
 pub mod llm_usage_gate;
 pub mod mcp_access;

@@ -9,7 +9,7 @@ use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
 use uuid::Uuid;
@@ -23,6 +23,7 @@ use crate::{
     models::{
         ai_engines, grengin_engine_lifecycle as lifecycle,
         grengin_engine_operations::{self as operations, OperationState},
+        users,
     },
     services::{
         ai_engine_defaults::GatewayStarter,
@@ -78,9 +79,19 @@ pub(super) async fn managed_creator_starter(
     state: &SharedState,
     proxy_assertion: bool,
 ) -> GatewayStarter {
-    if !proxy_assertion || !GrenginGrant::has_managed_attachment().unwrap_or(false) {
+    let first_sign_in = proxy_assertion
+        && GrenginGrant::has_managed_attachment().unwrap_or(false)
+        && users::Entity::find()
+            .count(&state.database)
+            .await
+            .is_ok_and(|users| users == 0);
+    if !first_sign_in {
         return GatewayStarter::default();
     }
+    load_starter(state).await
+}
+
+async fn load_starter(state: &SharedState) -> GatewayStarter {
     let manifest = match state
         .discovery_catalog
         .ai_provider(GrenginEngine::KEY, None)
@@ -122,12 +133,77 @@ pub(super) async fn preinstall_for_managed_creator(
             true,
             Utc::now(),
         );
-        engine.whitelist_models = Set(starter.models.clone());
-        engine.default_model = Set(starter.default_model.clone());
-        engine.default_image_gen_model = Set(starter.default_image_gen_model.clone());
+        set_starter(&mut engine, starter);
         engine.insert(txn).await.map_err(|_| AuthError::DbTimeout)?;
     }
     Ok(())
+}
+
+fn set_starter(engine: &mut ai_engines::ActiveModel, starter: &GatewayStarter) {
+    engine.whitelist_models = Set(starter.models.clone());
+    engine.default_model = Set(starter.default_model.clone());
+    engine.default_image_gen_model = Set(starter.default_image_gen_model.clone());
+}
+
+// The engine the first sign-in installed while the catalog was unreachable: enabled, without
+// models and as it was created. Anything an administrator saved, even an empty list, stays.
+async fn engine_awaiting_starter<C: ConnectionTrait>(
+    db: &C,
+) -> Result<Option<ai_engines::Model>, AuthError> {
+    let untouched = lifecycle::Entity::find_by_id(LIFECYCLE_ROW)
+        .one(db)
+        .await
+        .map_err(|_| AuthError::DbTimeout)?
+        .is_some_and(|life| life.generation == 0 && life.revision == 0);
+    if !untouched {
+        return Ok(None);
+    }
+    let engine = ai_engines::Entity::find()
+        .filter(ai_engines::Column::EngineKey.eq(GrenginEngine::KEY))
+        .one(db)
+        .await
+        .map_err(|_| AuthError::DbTimeout)?;
+    Ok(engine.filter(|engine| {
+        GrenginEngine::is_catalog(engine)
+            && engine.is_enabled
+            && engine.whitelist_models.is_empty()
+            && engine.updated_at == engine.created_at
+    }))
+}
+
+async fn apply_missing_starter(
+    db: &DatabaseConnection,
+    starter: &GatewayStarter,
+) -> Result<(), AuthError> {
+    let txn = db.begin().await.map_err(|_| AuthError::DbTimeout)?;
+    lock_lifecycle(&txn).await?;
+    if let Some(engine) = engine_awaiting_starter(&txn).await? {
+        let mut update: ai_engines::ActiveModel = engine.clone().into();
+        set_starter(&mut update, starter);
+        update.updated_at = Set(Utc::now());
+        // An edit that commits between the read and this write wins.
+        ai_engines::Entity::update_many()
+            .set(update)
+            .filter(ai_engines::Column::Id.eq(engine.id))
+            .filter(ai_engines::Column::UpdatedAt.eq(engine.updated_at))
+            .exec(&txn)
+            .await
+            .map_err(|_| AuthError::DbTimeout)?;
+    }
+    txn.commit().await.map_err(|_| AuthError::DbTimeout)
+}
+
+async fn retry_missing_starter(state: &SharedState) -> Result<(), AuthError> {
+    if !GrenginGrant::has_managed_attachment().unwrap_or(false)
+        || engine_awaiting_starter(&state.database).await?.is_none()
+    {
+        return Ok(());
+    }
+    let starter = load_starter(state).await;
+    if starter.models.is_empty() {
+        return Ok(());
+    }
+    apply_missing_starter(&state.database, &starter).await
 }
 
 async fn set_local_enabled<C: ConnectionTrait>(db: &C, enabled: bool) -> Result<u64, AuthError> {
@@ -470,6 +546,9 @@ async fn reconcile(state: &SharedState, wait: LockWait) -> Result<(), AuthError>
         wait,
     )
     .await?;
+    if let Err(error) = retry_missing_starter(state).await {
+        eprintln!("Grengin starter models still missing: {error:?}");
+    }
     refresh_local_engine(state).await.map(|_| ())
 }
 
@@ -863,6 +942,41 @@ mod tests {
         let initial = ai_engines::Entity::find().one(&txn).await.unwrap().unwrap();
         txn.commit().await.unwrap();
         initial
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable, migrated database)"]
+    async fn starter_models_missed_in_an_outage_arrive_later_unless_an_admin_decided() {
+        let without_catalog = async || {
+            let db = managed_database().await;
+            let txn = db.begin().await.unwrap();
+            preinstall_for_managed_creator(&txn, &GatewayStarter::default())
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            db
+        };
+        let engine = async |db: &DatabaseConnection| {
+            ai_engines::Entity::find().one(db).await.unwrap().unwrap()
+        };
+        let db = without_catalog().await;
+        assert!(engine(&db).await.whitelist_models.is_empty());
+        apply_missing_starter(&db, &starter()).await.unwrap();
+        let filled = engine(&db).await;
+        assert_eq!(filled.whitelist_models, starter().models);
+        assert_eq!(filled.default_model, starter().default_model);
+        assert!(engine_awaiting_starter(&db).await.unwrap().is_none());
+
+        let db = without_catalog().await;
+        let mut emptied: ai_engines::ActiveModel = engine(&db).await.into();
+        emptied.updated_at = Set(Utc::now() + chrono::Duration::seconds(1));
+        emptied.update(&db).await.unwrap();
+        apply_missing_starter(&db, &starter()).await.unwrap();
+        assert!(engine(&db).await.whitelist_models.is_empty());
+
+        let db = without_catalog().await;
+        record(&db, false).await.unwrap();
+        assert!(engine_awaiting_starter(&db).await.unwrap().is_none());
     }
 
     struct RegisteredStatus(&'static str);

@@ -6,6 +6,7 @@ use chrono::Utc;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement,
+    TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -303,8 +304,8 @@ async fn extract_text_from_file(
     Ok(text)
 }
 
-pub async fn delete_source_chunks(
-    db: &DatabaseConnection,
+pub async fn delete_source_chunks<C: ConnectionTrait>(
+    db: &C,
     source_id: Uuid,
 ) -> Result<(), AppError> {
     project_source_chunks::Entity::delete_many()
@@ -318,6 +319,11 @@ pub async fn delete_source_chunks(
     Ok(())
 }
 
+// Postgres takes at most 65,535 values in one statement and a chunk uses six.
+const CHUNKS_PER_INSERT: usize = 1000;
+// Providers also limit how many texts one embedding request may hold.
+const CHUNKS_PER_EMBEDDING: usize = 100;
+
 // Text is stored first and embedded after, so a file is readable without an embedding model.
 async fn store_chunks(
     db: &DatabaseConnection,
@@ -325,29 +331,34 @@ async fn store_chunks(
     project_id: Uuid,
     chunks: &[String],
 ) -> Result<(), AppError> {
-    delete_source_chunks(db, source_id).await?;
+    let failed = |e: sea_orm::DbErr| {
+        eprintln!("chunk insert error: {e}");
+        AppError::DbTimeout
+    };
+    let txn = db.begin().await.map_err(failed)?;
+    delete_source_chunks(&txn, source_id).await?;
     let now = Utc::now();
-    let rows = chunks
-        .iter()
-        .enumerate()
-        .map(|(i, chunk)| project_source_chunks::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            project_source_id: Set(source_id),
-            project_id: Set(project_id),
-            chunk_index: Set(i as i32),
-            content: Set(chunk.clone()),
-            created_at: Set(now),
-            // Unset, not Set(None): a NULL bound as text is rejected by the pgvector column.
-            ..Default::default()
-        });
-    project_source_chunks::Entity::insert_many(rows)
-        .exec_without_returning(db)
-        .await
-        .map_err(|e| {
-            eprintln!("chunk insert error: {e}");
-            AppError::DbTimeout
-        })?;
-    Ok(())
+    for (batch, texts) in chunks.chunks(CHUNKS_PER_INSERT).enumerate() {
+        let first_index = batch * CHUNKS_PER_INSERT;
+        let rows = texts
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| project_source_chunks::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                project_source_id: Set(source_id),
+                project_id: Set(project_id),
+                chunk_index: Set((first_index + i) as i32),
+                content: Set(chunk.clone()),
+                created_at: Set(now),
+                // Unset, not Set(None): a NULL bound as text is rejected by the pgvector column.
+                ..Default::default()
+            });
+        project_source_chunks::Entity::insert_many(rows)
+            .exec_without_returning(&txn)
+            .await
+            .map_err(failed)?;
+    }
+    txn.commit().await.map_err(failed)
 }
 
 // Embeds a source's chunks that the enabled model has not embedded. A failure leaves them
@@ -373,6 +384,13 @@ async fn embed_missing_chunks(
     source_id: Uuid,
 ) -> Result<(), AppError> {
     let db = &app_state.database;
+    // An upload and a backfill can reach the same file. The second one waits, then finds only
+    // what the first one left, so no text is charged twice.
+    let _source = app_state.source_embedding_locks.lock(source_id).await;
+    // The change that replaced these settings started a backfill of its own.
+    if app_state.settings.get_embedding_config().await.as_ref() != Some(config) {
+        return Ok(());
+    }
     // Only id and text: the pgvector column does not decode into the model's String.
     let chunks = project_source_chunks::Entity::find()
         .filter(project_source_chunks::Column::ProjectSourceId.eq(source_id))
@@ -385,9 +403,19 @@ async fn embed_missing_chunks(
         .all(db)
         .await
         .map_err(|_| AppError::DbTimeout)?;
-    if chunks.is_empty() {
-        return Ok(());
+    for batch in chunks.chunks(CHUNKS_PER_EMBEDDING) {
+        embed_chunks(app_state, config, user_id, batch).await?;
     }
+    Ok(())
+}
+
+async fn embed_chunks(
+    app_state: &SharedState,
+    config: &EmbeddingSettings,
+    user_id: Uuid,
+    chunks: &[(Uuid, String)],
+) -> Result<(), AppError> {
+    let db = &app_state.database;
     let subject = UsageSubject {
         user_id,
         purpose: UsagePurpose::SourceEmbedding,
@@ -467,8 +495,7 @@ pub(crate) async fn embed_pending_project_sources(app_state: &SharedState) {
     };
     for (source_id, owner) in pending {
         if let Err(e) = embed_missing_chunks(app_state, &config, owner, source_id).await {
-            eprintln!("embedding backfill stopped at source {source_id}: {e:?}");
-            return;
+            eprintln!("embedding backfill skipped source {source_id}: {e:?}");
         }
     }
 }

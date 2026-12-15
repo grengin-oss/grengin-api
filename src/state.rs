@@ -17,6 +17,7 @@ use crate::{
     models::{mcp_servers, messages::StopReason, sso_providers},
     services::discovery_catalog::DiscoveryCatalog,
     services::http_client::short_call_client,
+    services::keyed_locks::KeyedLocks,
     services::live_models_cache::LiveModelsCache,
     services::mcp_client::McpServerClient,
     services::notifications::NotificationEvent,
@@ -216,6 +217,10 @@ pub struct AppState {
     pub provider_registry: ProviderRegistry,
     pub live_models_cache: LiveModelsCache,
     pub discovery_catalog: DiscoveryCatalog,
+    // Held while an AI engine is saved and put in memory, so a slower edit can't bring back a key
+    // that was deleted in between.
+    pub engine_changes: tokio::sync::Mutex<()>,
+    pub source_embedding_locks: KeyedLocks<Uuid>,
 }
 
 #[derive(Clone)]
@@ -420,6 +425,8 @@ impl AppState {
             stream_cancellations: StreamCancellations::default(),
             provider_registry: ProviderRegistry::new(),
             live_models_cache: LiveModelsCache::new(),
+            engine_changes: Default::default(),
+            source_embedding_locks: Default::default(),
             discovery_catalog,
         };
         if !schema_behind {
@@ -455,6 +462,8 @@ impl AppState {
             stream_cancellations: StreamCancellations::default(),
             provider_registry: ProviderRegistry::new(),
             live_models_cache: LiveModelsCache::new(),
+            engine_changes: Default::default(),
+            source_embedding_locks: Default::default(),
         })
     }
 
