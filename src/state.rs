@@ -217,9 +217,9 @@ pub struct AppState {
     pub provider_registry: ProviderRegistry,
     pub live_models_cache: LiveModelsCache,
     pub discovery_catalog: DiscoveryCatalog,
-    // Held while an AI engine is saved and put in memory, so a slower edit can't bring back a key
-    // that was deleted in between.
-    pub engine_changes: tokio::sync::Mutex<()>,
+    // Written while an AI engine is saved and put in memory, so a slower edit can't bring back a key
+    // that was deleted in between. Read while taking an engine's provider from memory.
+    pub engine_changes: RwLock<()>,
     pub source_embedding_locks: KeyedLocks<Uuid>,
 }
 

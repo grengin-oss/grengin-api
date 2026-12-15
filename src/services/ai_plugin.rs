@@ -984,7 +984,7 @@ pub async fn create_engine(
     if is_enabled {
         require_custom_model_selection(plugin_config.as_ref(), &whitelist_models)?;
     }
-    let change = state.engine_changes.lock().await;
+    let change = state.engine_changes.write().await;
     let txn = state
         .database
         .begin()

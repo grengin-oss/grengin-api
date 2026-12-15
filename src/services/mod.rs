@@ -42,6 +42,7 @@ pub mod deployment_health;
 pub mod discovery_catalog;
 pub mod embedders_cache;
 pub mod embedding_helpers;
+pub mod engine_in_use;
 pub mod file_download;
 pub mod file_storage;
 pub mod grengin_consent;

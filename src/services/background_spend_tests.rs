@@ -18,9 +18,9 @@ use chrono::{Duration, Utc};
 use futures_util::stream;
 use llm_plugin::{
     ChatCapabilities, ChatProvider, ChatRequest, ChatSession, EmbeddingProvider, EmbeddingRequest,
-    EmbeddingResult, ModelId, ModelProvider, ProviderCapabilities, ProviderDescriptor,
-    ProviderError, ProviderEvent, ProviderEventStream, ProviderId, ProviderModel,
-    ProviderModelType, ProviderPlugin, TokenUsage, ToolResult,
+    EmbeddingResult, FinishReason, ModelId, ModelProvider, ProviderCapabilities,
+    ProviderDescriptor, ProviderError, ProviderEvent, ProviderEventStream, ProviderId,
+    ProviderModel, ProviderModelType, ProviderPlugin, TokenUsage, ToolCallId, ToolResult,
 };
 use rust_decimal::Decimal;
 use sea_orm::{
@@ -77,6 +77,9 @@ struct Calls {
     chat_started: tokio::sync::Notify,
     chat_release: tokio::sync::Notify,
     chat_requests: std::sync::Mutex<Vec<String>>,
+    tool_to_call: std::sync::Mutex<Option<String>>,
+    tool_runs: AtomicUsize,
+    continued: AtomicUsize,
 }
 
 struct FakeProvider {
@@ -123,17 +126,37 @@ impl ChatProvider for FakeProvider {
         }
         Ok(Box::new(FakeSession {
             omit_usage: self.calls.omit_usage.load(Ordering::SeqCst),
+            tool_to_call: (!request.tools.is_empty())
+                .then(|| self.calls.tool_to_call.lock().unwrap().take())
+                .flatten(),
+            calls: self.calls.clone(),
         }))
     }
 }
 
 struct FakeSession {
     omit_usage: bool,
+    tool_to_call: Option<String>,
+    calls: Arc<Calls>,
 }
 
 #[async_trait]
 impl ChatSession for FakeSession {
     async fn stream(&mut self) -> Result<ProviderEventStream, ProviderError> {
+        if let Some(name) = self.tool_to_call.take() {
+            let id = ToolCallId::new("call-1");
+            return Ok(Box::pin(stream::iter([
+                Ok(ProviderEvent::ToolCallStart {
+                    id: id.clone(),
+                    name,
+                    index: 0,
+                }),
+                Ok(ProviderEvent::ToolCallEnd { id }),
+                Ok(ProviderEvent::Completed {
+                    finish_reason: Some(FinishReason::ToolCalls),
+                }),
+            ])));
+        }
         let mut events = vec![
             Ok(ProviderEvent::TextDelta {
                 text: "Fixture notes about quarterly budgets and owners.".to_string(),
@@ -159,7 +182,8 @@ impl ChatSession for FakeSession {
         &mut self,
         _results: Vec<ToolResult>,
     ) -> Result<ProviderEventStream, ProviderError> {
-        Err(ProviderError::UnsupportedCapability("tools"))
+        self.calls.continued.fetch_add(1, Ordering::SeqCst);
+        self.stream().await
     }
 }
 
@@ -404,6 +428,28 @@ impl Fixture {
                 .await;
         }
         fixture
+    }
+
+    async fn register_with_tools(&self) {
+        let mut descriptor = self
+            .state
+            .provider_registry
+            .get_by_str(&self.engine_key)
+            .await
+            .expect("registered provider")
+            .descriptor()
+            .clone();
+        if let Some(chat) = descriptor.capabilities.chat.as_mut() {
+            chat.tools = true;
+        }
+        self.state
+            .provider_registry
+            .register(Arc::new(FakeProvider {
+                descriptor,
+                calls: self.calls.clone(),
+                text_model: TEXT_MODEL.to_string(),
+            }))
+            .await;
     }
 
     async fn conversation(&self) -> Uuid {
@@ -1254,38 +1300,198 @@ async fn chat_in_project(fixture: &Fixture, project: Uuid, conversation: Option<
     .await
 }
 
+fn claims(user_id: Uuid) -> crate::auth::claims::Claims {
+    crate::auth::claims::Claims {
+        sub: "spend@example.invalid".into(),
+        name: None,
+        user_id,
+        exp: usize::MAX,
+    }
+}
+
 async fn send_chat(fixture: &Fixture, body: serde_json::Value, conversation: Option<Uuid>) -> bool {
-    use axum::{Json, extract::State};
-    let input = serde_json::from_value(body).expect("chat input");
-    let result = crate::handlers::chat_stream::handle_chat_stream(
-        crate::auth::claims::Claims {
-            sub: "spend@example.invalid".into(),
-            name: None,
-            user_id: fixture.user,
-            exp: usize::MAX,
-        },
-        conversation.map(axum::extract::Path),
-        State(fixture.state.clone()),
-        None,
-        Json(input),
-    )
-    .await;
-    match result {
-        Ok(response) => {
-            use axum::response::IntoResponse;
-            let body = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                axum::body::to_bytes(response.into_response().into_body(), 1024 * 1024),
-            )
-            .await
-            .expect("chat finishes")
-            .expect("chat body");
-            let text = String::from_utf8(body.to_vec()).unwrap();
+    match chat_events(fixture, body, conversation).await {
+        Ok(text) => {
             assert!(!text.contains("ai_error"), "chat failed: {text}");
             true
         }
         Err(crate::error::AppError::DbTimeout) => false,
         Err(error) => panic!("unexpected chat error: {error:?}"),
+    }
+}
+
+async fn chat_events(
+    fixture: &Fixture,
+    body: serde_json::Value,
+    conversation: Option<Uuid>,
+) -> Result<String, crate::error::AppError> {
+    use axum::{Json, extract::State, response::IntoResponse};
+    let input = serde_json::from_value(body).expect("chat input");
+    let response = crate::handlers::chat_stream::handle_chat_stream(
+        claims(fixture.user),
+        conversation.map(axum::extract::Path),
+        State(fixture.state.clone()),
+        None,
+        Json(input),
+    )
+    .await?;
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        axum::body::to_bytes(response.into_response().into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("chat finishes")
+    .expect("chat body");
+    Ok(String::from_utf8(body.to_vec()).unwrap())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DuringTheTool {
+    Nothing,
+    Rename,
+    DeleteKey,
+    DeleteEngine,
+}
+
+impl DuringTheTool {
+    async fn happen(self, state: &SharedState, engine_key: &str, admin: Uuid) {
+        use axum::extract::{Path, State};
+        let edit = match self {
+            Self::Nothing => return,
+            Self::DeleteEngine => {
+                crate::handlers::admin_ai_plugins::delete_ai_engine(
+                    claims(admin),
+                    State(state.clone()),
+                    Path(engine_key.to_string()),
+                )
+                .await
+                .expect("engine deleted");
+                return;
+            }
+            Self::Rename => r#""displayName" = 'Renamed'"#,
+            Self::DeleteKey => r#""apiKey" = NULL, "isEnabled" = false"#,
+        };
+        state
+            .database
+            .execute_unprepared(&format!(
+                r#"UPDATE ai_engines SET {edit}, "updatedAt" = now() WHERE "engineKey" = '{engine_key}'"#
+            ))
+            .await
+            .expect("engine edit");
+    }
+}
+
+// A connector whose tool call returns only after the engine was edited.
+async fn serve_tool(
+    fixture: &Fixture,
+    during: DuringTheTool,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    let (state, calls, engine_key, admin) = (
+        fixture.state.clone(),
+        fixture.calls.clone(),
+        fixture.engine_key.clone(),
+        fixture.user,
+    );
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(message): Json<serde_json::Value>| {
+            let (state, calls, engine_key) = (state.clone(), calls.clone(), engine_key.clone());
+            async move {
+                if message.get("id").is_none() {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                let result = if message["method"] == "initialize" {
+                    json!({"protocolVersion": message["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}}, "serverInfo": {"name": "notes", "version": "1"}})
+                } else {
+                    calls.tool_runs.fetch_add(1, Ordering::SeqCst);
+                    during.happen(&state, &engine_key, admin).await;
+                    json!({"content": [{"type": "text", "text": "found"}]})
+                };
+                Json(json!({"jsonrpc": "2.0", "id": message["id"], "result": result}))
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_key_deleted_during_a_tool_call_is_not_used_for_the_next_round() {
+    for (during, continued) in [
+        (DuringTheTool::Nothing, 1),
+        (DuringTheTool::Rename, 1),
+        (DuringTheTool::DeleteKey, 0),
+        (DuringTheTool::DeleteEngine, 0),
+    ] {
+        let fixture = Fixture::new(false).await;
+        let (url, server) = serve_tool(&fixture, during).await;
+        let connector = Uuid::new_v4();
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"UPDATE ai_engines SET "apiKey" = 'fixture-only' WHERE id = '{}';
+                   INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                     SELECT gen_random_uuid(), '{user}', id, NULL, '{user}', now(), now() FROM roles WHERE name = 'Super Admin';
+                   INSERT INTO mcp_servers (id, name, "transportType", "connectionConfig", url, enabled, "toolCount", "defaultAccess", "createdAt", "updatedAt")
+                     VALUES ('{connector}', 'Notes', 'http', '{{}}', '{url}', true, 1, 'all_users', now(), now());
+                   INSERT INTO mcp_tools (id, "serverId", "serverName", name, "originalName", "inputSchema", parameters, enabled, "isReadOnly", "inheritAccessFromServer", "createdAt", "updatedAt")
+                     VALUES (gen_random_uuid(), '{connector}', 'Notes', 'search', 'search', '{{}}', '{{}}', true, true, true, now(), now());"#,
+                fixture.engine_id,
+                user = fixture.user,
+            ))
+            .await
+            .expect("connector fixture");
+        let server_row = crate::models::mcp_servers::Entity::find_by_id(connector)
+            .one(&fixture.db)
+            .await
+            .expect("connector lookup")
+            .expect("connector row");
+        fixture.state.upsert_mcp_client(&server_row).await;
+        fixture.register_with_tools().await;
+        *fixture.calls.tool_to_call.lock().unwrap() = Some(
+            crate::services::mcp_tools::mcp_tool_name(&connector, "search"),
+        );
+
+        let events = chat_events(
+            &fixture,
+            json!({
+                "provider": fixture.engine_key,
+                "model_name": TEXT_MODEL,
+                "selected_mcp_servers": [connector],
+                "messages": [{ "role": "user", "content": "Search my notes", "files": [] }]
+            }),
+            None,
+        )
+        .await
+        .expect("chat starts");
+        let (ran, sent) = (
+            fixture.calls.tool_runs.load(Ordering::SeqCst),
+            fixture.calls.continued.load(Ordering::SeqCst),
+        );
+        server.abort();
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"DELETE FROM mcp_executions WHERE "serverId" = '{connector}';
+                   DELETE FROM mcp_tools WHERE "serverId" = '{connector}';
+                   DELETE FROM mcp_servers WHERE id = '{connector}';
+                   DELETE FROM user_role_assignments WHERE "userId" = '{}';"#,
+                fixture.user
+            ))
+            .await
+            .expect("connector cleanup");
+        fixture.cleanup().await;
+        assert_eq!(ran, 1, "{during:?}: {events}");
+        assert_eq!(sent, continued, "{during:?}: {events}");
+        assert_eq!(events.contains("ai_error"), continued == 0, "{during:?}");
     }
 }
 
