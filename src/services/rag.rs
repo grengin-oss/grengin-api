@@ -5,15 +5,14 @@ use chrono::{DateTime, Utc};
 use sea_orm::{
     AccessMode, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
     DatabaseConnection, DatabaseTransaction, EntityTrait, IntoActiveModel, IsolationLevel,
-    JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
-    Statement, TransactionTrait,
+    JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement,
+    TransactionTrait,
     sea_query::{Alias, BinOper, Expr, Order},
 };
 use uuid::Uuid;
 
 use crate::{
     config::setting::EmbeddingSettings,
-    dto::files::File,
     dto::prompt::Prompt,
     error::AppError,
     models::{
@@ -24,6 +23,7 @@ use crate::{
         projects,
     },
     services::{
+        chat_history::load_recent_prompts,
         embedders_cache::get_model_dimensions,
         embedding_helpers::storage_embedding_dimensions,
         llm_usage_gate::{
@@ -36,11 +36,6 @@ use crate::{
     },
     state::SharedState,
 };
-
-pub struct RecentMessages {
-    pub prompts: Vec<Prompt>,
-    pub boundary: Option<DateTime<Utc>>,
-}
 
 #[derive(Debug, Clone)]
 pub struct EmbeddingTarget {
@@ -65,50 +60,6 @@ struct ProjectChunkRow {
     content: String,
     #[sea_orm(from_alias = "fileName")]
     file_name: String,
-}
-
-pub async fn load_recent_prompts<C: ConnectionTrait>(
-    db: &C,
-    conversation_id: Uuid,
-    recent_pairs: usize,
-    before: Option<DateTime<Utc>>,
-) -> Result<RecentMessages, AppError> {
-    if recent_pairs == 0 {
-        return Ok(RecentMessages {
-            prompts: Vec::new(),
-            boundary: None,
-        });
-    }
-    let limit = (recent_pairs * 2) as u64;
-    let mut recent_messages = messages::Entity::find()
-        .filter(messages::Column::ConversationId.eq(conversation_id))
-        .filter(messages::Column::Deleted.eq(false))
-        .filter(messages::Column::Role.is_in(vec![ChatRole::User, ChatRole::Assistant]))
-        .apply_if(before, |query, before| {
-            query.filter(messages::Column::CreatedAt.lt(before))
-        })
-        .order_by_desc(messages::Column::CreatedAt)
-        .limit(limit)
-        .all(db)
-        .await
-        .map_err(|e| {
-            eprintln!("rag recent messages query error: {e}");
-            AppError::DbTimeout
-        })?;
-
-    let boundary = if recent_messages.len() < limit as usize {
-        None
-    } else {
-        recent_messages.last().map(|message| message.created_at)
-    };
-
-    recent_messages.reverse();
-    let prompts = recent_messages
-        .into_iter()
-        .map(message_to_prompt)
-        .collect::<Vec<Prompt>>();
-
-    Ok(RecentMessages { prompts, boundary })
 }
 
 // The summary is cumulative; while editing, only a summary that ends before the edited message
@@ -378,7 +329,7 @@ pub async fn update_conversation_summary(
     }
     let recent_pairs = app_state.settings.rag.recent_message_pairs;
     let recent =
-        load_recent_prompts(&app_state.database, conversation_id, recent_pairs, None).await?;
+        load_recent_prompts(&app_state.database, conversation_id, recent_pairs, None, 0).await?;
     let boundary = match recent.boundary {
         Some(boundary) => boundary,
         None => return Ok(()),
@@ -394,9 +345,16 @@ pub async fn update_conversation_summary(
         condition = condition.add(messages::Column::CreatedAt.gt(last_message_at));
     }
 
-    let mut new_messages = messages::Entity::find()
+    // Without the metadata, which can hold the bytes of every attached file.
+    let new_messages: Vec<(Uuid, ChatRole, String, DateTime<Utc>)> = messages::Entity::find()
+        .select_only()
+        .column(messages::Column::Id)
+        .column(messages::Column::Role)
+        .column(messages::Column::MessageContent)
+        .column(messages::Column::CreatedAt)
         .filter(condition)
         .order_by_asc(messages::Column::CreatedAt)
+        .into_tuple()
         .all(&app_state.database)
         .await
         .map_err(|e| {
@@ -408,16 +366,16 @@ pub async fn update_conversation_summary(
         return Ok(());
     }
 
-    let source_ids: Vec<_> = new_messages.iter().map(|message| message.id).collect();
-    let last_message = new_messages.last().cloned();
+    let source_ids: Vec<_> = new_messages.iter().map(|(id, ..)| *id).collect();
+    let last_message = new_messages.last().map(|(id, _, _, at)| (*id, *at));
     let new_chunk = new_messages
-        .drain(..)
-        .map(|message| {
-            let role = match message.role {
+        .iter()
+        .map(|(_, role, content, _)| {
+            let role = match role {
                 ChatRole::Assistant => "Assistant",
                 _ => "User",
             };
-            format!("{role}: {}", truncate_text(&message.message_content, 800))
+            format!("{role}: {}", truncate_text(content, 800))
         })
         .collect::<Vec<String>>()
         .join("\n");
@@ -480,9 +438,9 @@ pub async fn update_conversation_summary(
     if let Some(existing) = existing_summary {
         let mut active = existing.into_active_model();
         active.summary = sea_orm::ActiveValue::Set(summary_text);
-        if let Some(last) = last_message {
-            active.last_message_at = sea_orm::ActiveValue::Set(Some(last.created_at));
-            active.last_message_id = sea_orm::ActiveValue::Set(Some(last.id));
+        if let Some((id, created_at)) = last_message {
+            active.last_message_at = sea_orm::ActiveValue::Set(Some(created_at));
+            active.last_message_id = sea_orm::ActiveValue::Set(Some(id));
         }
         active.updated_at = sea_orm::ActiveValue::Set(now);
         active.update(&txn).await.map_err(|e| {
@@ -490,10 +448,7 @@ pub async fn update_conversation_summary(
             AppError::DbTimeout
         })?;
     } else {
-        let (last_message_at, last_message_id) = last_message
-            .as_ref()
-            .map(|message| (Some(message.created_at), Some(message.id)))
-            .unwrap_or((None, None));
+        let (last_message_id, last_message_at) = last_message.unzip();
         let summary = conversation_summaries::ActiveModel {
             id: sea_orm::ActiveValue::Set(Uuid::new_v4()),
             conversation_id: sea_orm::ActiveValue::Set(conversation_id),
@@ -514,20 +469,6 @@ pub async fn update_conversation_summary(
     })?;
 
     Ok(())
-}
-
-fn message_to_prompt(message: messages::Model) -> Prompt {
-    let files = message
-        .metadata
-        .as_ref()
-        .and_then(|json| json.get("files").cloned())
-        .and_then(|files_val| serde_json::from_value::<Vec<File>>(files_val).ok())
-        .unwrap_or_default();
-    Prompt {
-        text: message.message_content,
-        role: message.role,
-        files,
-    }
 }
 
 fn estimate_tokens(prompts: &[Prompt]) -> usize {

@@ -219,45 +219,80 @@ fn incoming_stored_ids(messages: &[MessageRequest], image_generation: bool) -> V
         .collect()
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Hydrated {
-    Ready,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsendable {
     Missing,
     OverLimit,
 }
 
-// `left` is how many more attachment bytes the model request may carry. Only the encoded copy
-// outlives this call.
-async fn hydrate_file(
+// Also used for attachments left behind while the history is loaded.
+pub fn note_attachment_over_limit(text: &mut String, name: &str) {
+    note_unsendable(text, name, Unsendable::OverLimit);
+}
+
+fn note_unsendable(text: &mut String, name: &str, reason: Unsendable) {
+    let reason = match reason {
+        Unsendable::Missing => "is no longer available",
+        Unsendable::OverLimit => "was left out because the chat's attachments are too large",
+    };
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(&format!("[The attachment \"{name}\" {reason}.]"));
+}
+
+pub fn encoded_size(base64_len: u64) -> u64 {
+    base64_len / 4 * 3
+}
+
+// What the attachments saved inside earlier messages may take, before any of them is read: the
+// request's own inline files are already in memory. Image generation doesn't send the history.
+pub fn history_attachment_budget(messages: &[MessageRequest], image_generation: bool) -> u64 {
+    if image_generation {
+        return 0;
+    }
+    let inline: u64 = messages
+        .iter()
+        .flat_map(|message| &message.files)
+        .filter_map(|file| file.base64.as_ref())
+        .map(|data| encoded_size(data.len() as u64))
+        .sum();
+    MAX_REQUEST_ATTACHMENT_BYTES.saturating_sub(inline)
+}
+
+// `left` is how many more attachment bytes the model request may carry.
+fn reserve(stored: &StoredFiles, file: &File, left: &mut u64) -> Result<(), Unsendable> {
+    let size = match (&file.base64, stored.get(&file.id)) {
+        (Some(data), _) => encoded_size(data.len() as u64),
+        (None, Some(record)) => stored_size(record),
+        (None, None) => return Err(Unsendable::Missing),
+    };
+    *left = left.checked_sub(size).ok_or(Unsendable::OverLimit)?;
+    Ok(())
+}
+
+// False when the bytes are gone from disk.
+async fn read_stored_file(
     root: &Path,
     stored: &StoredFiles,
     file: &mut File,
-    left: &mut u64,
-) -> Result<Hydrated, AppError> {
-    let record = stored.get(&file.id);
-    let size = match (&file.base64, record) {
-        (Some(data), _) => data.len() as u64 / 4 * 3,
-        (None, Some(record)) => stored_size(record),
-        (None, None) => return Ok(Hydrated::Missing),
+) -> Result<bool, AppError> {
+    if file.base64.is_some() {
+        return Ok(true);
+    }
+    let Some(record) = stored.get(&file.id) else {
+        return Ok(false);
     };
-    if size > *left {
-        return Ok(Hydrated::OverLimit);
-    }
-    if file.base64.is_none()
-        && let Some(record) = record
-    {
-        let bytes = match read_model_bytes(root, record).await {
-            Ok(bytes) => bytes,
-            Err(AppError::ResourceNotFound) => return Ok(Hydrated::Missing),
-            Err(error) => return Err(error),
-        };
-        file.base64 = Some(BASE64.encode(bytes));
-        // The stored record, not the request, says what these bytes are.
-        file.content_type = record.content_type.clone();
-        file.name = record.name.clone();
-    }
-    *left -= size;
-    Ok(Hydrated::Ready)
+    let bytes = match read_model_bytes(root, record).await {
+        Ok(bytes) => bytes,
+        Err(AppError::ResourceNotFound) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    file.base64 = Some(BASE64.encode(bytes));
+    // The stored record, not the request, says what these bytes are.
+    file.content_type = record.content_type.clone();
+    file.name = record.name.clone();
+    Ok(true)
 }
 
 fn referenced_ids<'a>(files: impl Iterator<Item = &'a File>) -> Vec<Uuid> {
@@ -275,9 +310,11 @@ pub async fn hydrate_files(
     let ids = referenced_ids(files.iter());
     let stored = uploaded_files_for_user(&state.database, user_id, &ids).await?;
     let mut left = MAX_REQUEST_ATTACHMENT_BYTES;
+    for file in files.iter() {
+        reserve(&stored, file, &mut left).map_err(|_| AppError::ResourceNotFound)?;
+    }
     for file in files {
-        let root = &state.settings.file_storage_root;
-        if hydrate_file(root, &stored, file, &mut left).await? != Hydrated::Ready {
+        if !read_stored_file(&state.settings.file_storage_root, &stored, file).await? {
             return Err(AppError::ResourceNotFound);
         }
     }
@@ -301,7 +338,8 @@ pub async fn hydrate_prompt_files(
 }
 
 // Newest first, so the files of this turn are kept and the oldest ones give way. A file that
-// can't be sent becomes a note: an old attachment must never stop the chat.
+// can't be sent becomes a note: an old attachment must never stop the chat. What doesn't fit is
+// dropped before anything is read, so the files in memory never exceed the limit.
 async fn hydrate_prompts_from(
     root: &Path,
     stored: &StoredFiles,
@@ -309,21 +347,20 @@ async fn hydrate_prompts_from(
     mut left: u64,
 ) -> Result<(), AppError> {
     for prompt in prompts.iter_mut().rev() {
-        for mut file in std::mem::take(&mut prompt.files) {
-            let reason = match hydrate_file(root, stored, &mut file, &mut left).await? {
-                Hydrated::Ready => {
-                    prompt.files.push(file);
-                    continue;
-                }
-                Hydrated::Missing => "is no longer available",
-                Hydrated::OverLimit => "was left out because the chat's attachments are too large",
-            };
-            if !prompt.text.is_empty() {
-                prompt.text.push_str("\n\n");
+        for file in std::mem::take(&mut prompt.files) {
+            match reserve(stored, &file, &mut left) {
+                Ok(()) => prompt.files.push(file),
+                Err(reason) => note_unsendable(&mut prompt.text, &file.name, reason),
             }
-            prompt
-                .text
-                .push_str(&format!("[The attachment \"{}\" {reason}.]", file.name));
+        }
+    }
+    for prompt in prompts {
+        for mut file in std::mem::take(&mut prompt.files) {
+            if read_stored_file(root, stored, &mut file).await? {
+                prompt.files.push(file);
+            } else {
+                note_unsendable(&mut prompt.text, &file.name, Unsendable::Missing);
+            }
         }
     }
     Ok(())
