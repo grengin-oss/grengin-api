@@ -802,6 +802,17 @@ pub(super) async fn lock_engine_installation(
     .map_err(|_| AuthError::DbTimeout)
 }
 
+// A disabled engine is compiled only to check its configuration, and that needs some key. An
+// enabled one serves requests, so it runs with the key it has, or with none.
+pub fn compile_key(
+    manifest: &llm_plugin::ProviderManifestV1,
+    api_key: Option<String>,
+    is_enabled: bool,
+) -> Option<String> {
+    let needs_placeholder = !is_enabled && !manifest.credentials.is_empty();
+    api_key.or_else(|| needs_placeholder.then(|| "validation-placeholder".to_string()))
+}
+
 pub async fn create_engine(
     state: &SharedState,
     request: AIEngineCreate,
@@ -875,12 +886,7 @@ pub async fn create_engine(
     {
         return Err(AuthError::InvalidRequest { field: "api_key" });
     }
-    let compile_key = api_key.clone().or_else(|| {
-        manifest
-            .credentials
-            .first()
-            .map(|_| "validation-placeholder".to_string())
-    });
+    let compile_key = compile_key(&manifest, api_key.clone(), is_enabled);
     let provider = compile_engine(
         config.clone(),
         &manifest.id,
@@ -978,6 +984,7 @@ pub async fn create_engine(
     if is_enabled {
         require_custom_model_selection(plugin_config.as_ref(), &whitelist_models)?;
     }
+    let change = state.engine_changes.lock().await;
     let txn = state
         .database
         .begin()
@@ -1032,6 +1039,7 @@ pub async fn create_engine(
     if engine.is_enabled {
         state.provider_registry.register(provider).await;
     }
+    drop(change);
     let mut detail = engine_detail(state, engine);
     if grengin_enable {
         let (pending, enabled) = super::grengin_consent::set_enabled(state, true).await?;
@@ -1044,6 +1052,22 @@ pub async fn create_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enabled_engine_never_runs_with_a_made_up_key() {
+        let config = crate::services::provider_runtime::embedded_plugin_config("openai")
+            .expect("embedded manifest")
+            .expect("engine is embedded");
+        let mut manifest = parse_manifest(&config).expect("manifest");
+        manifest.credentials[0].required = false;
+        let given = || Some("sk-given".to_string());
+        assert_eq!(compile_key(&manifest, None, true), None);
+        assert!(compile_key(&manifest, None, false).is_some());
+        assert_eq!(compile_key(&manifest, given(), true), given());
+        assert_eq!(compile_key(&manifest, given(), false), given());
+        manifest.credentials.clear();
+        assert_eq!(compile_key(&manifest, None, false), None);
+    }
 
     fn engine(plugin_config: Option<serde_json::Value>) -> ai_engines::Model {
         let now = Utc::now();

@@ -19,7 +19,7 @@ use crate::{
         ai_engine_defaults::{catalog_starter_models, enabled_after_key},
         ai_plugin::{
             apply_base_url_override, apply_grengin_update, check_replacement_connection,
-            discover_custom_engine_models, ensure_key_follows_destination,
+            compile_key, discover_custom_engine_models, ensure_key_follows_destination,
             key_status_after_listing, require_enable_preconditions, validate_custom_engine,
             validate_grengin_connection, validation_outcome,
         },
@@ -474,12 +474,7 @@ pub async fn update_ai_engines_by_key(
         let manifest = parse_manifest(&config).map_err(|_| AuthError::InvalidRequest {
             field: "plugin_config",
         })?;
-        let compile_key = decrypted_api_key.clone().or_else(|| {
-            (!model.is_enabled)
-                .then(|| manifest.credentials.first())
-                .flatten()
-                .map(|_| "validation-placeholder".to_string())
-        });
+        let compile_key = compile_key(&manifest, decrypted_api_key.clone(), model.is_enabled);
         Some(
             compile_engine(config, &model.engine_key, compile_key, None).map_err(|_| {
                 AuthError::InvalidRequest {
@@ -497,6 +492,7 @@ pub async fn update_ai_engines_by_key(
         active_model.api_key_status = Set(status);
         active_model.api_key_validated_at = Set(Some(Utc::now()));
     }
+    let change = app_state.engine_changes.lock().await;
     let model = save_engine_if_unchanged(&app_state.database, &ai_engine, active_model).await?;
     app_state
         .live_models_cache
@@ -522,6 +518,7 @@ pub async fn update_ai_engines_by_key(
     } else {
         unregister_provider(&app_state, &model.engine_key).await;
     }
+    drop(change);
     let plugin_config = model
         .plugin_config
         .as_ref()
@@ -607,6 +604,7 @@ pub async fn delete_ai_engines_api_key_key(
     active_model.updated_at = Set(Utc::now());
     active_model.api_key_status = Set(ApiKeyStatus::NotConfigured);
     active_model.is_enabled = Set(false);
+    let change = app_state.engine_changes.lock().await;
     // Persist first: resolve_provider re-registers from the DB on a registry miss, so evicting
     // before the row is disabled lets a concurrent chat put the deleted key back until restart.
     active_model
@@ -631,6 +629,7 @@ pub async fn delete_ai_engines_api_key_key(
             AuthError::DbTimeout
         })?;
     unregister_provider(&app_state, &ai_engine.engine_key).await;
+    drop(change);
     app_state
         .live_models_cache
         .invalidate(&ai_engine.engine_key)

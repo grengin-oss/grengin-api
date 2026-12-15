@@ -155,27 +155,51 @@ pub enum ResolveProviderError {
     Unknown,
 }
 
+// Building a provider can take a while. If the engine was edited or its key deleted meanwhile,
+// the one just built is thrown away and the engine is read again.
+const RESOLVE_ATTEMPTS: usize = 3;
+
 pub async fn resolve_provider(
     state: &SharedState,
     provider_key: &str,
 ) -> Result<Arc<dyn ProviderPlugin>, ResolveProviderError> {
-    if let Some(provider) = state.provider_registry.get_by_str(provider_key).await {
-        return Ok(provider);
+    for _ in 0..RESOLVE_ATTEMPTS {
+        if let Some(provider) = state.provider_registry.get_by_str(provider_key).await {
+            return Ok(provider);
+        }
+        let engine = ai_engines::Entity::find()
+            .filter(ai_engines::Column::EngineKey.eq(provider_key))
+            .one(&state.database)
+            .await
+            .map_err(|_| ResolveProviderError::NotConfigured)?
+            .ok_or(ResolveProviderError::Unknown)?;
+        if !engine.is_enabled {
+            return Err(ResolveProviderError::Disabled);
+        }
+        let provider = provider_runtime::build_provider(state, &engine)
+            .await
+            .map_err(|_| ResolveProviderError::NotConfigured)?;
+        if register_if_unchanged(state, &engine, provider.clone()).await {
+            return Ok(provider);
+        }
     }
-    let engine = ai_engines::Entity::find()
-        .filter(ai_engines::Column::EngineKey.eq(provider_key))
+    Err(ResolveProviderError::NotConfigured)
+}
+
+async fn register_if_unchanged(
+    state: &SharedState,
+    read: &ai_engines::Model,
+    provider: Arc<dyn ProviderPlugin>,
+) -> bool {
+    let _change = state.engine_changes.lock().await;
+    let current = ai_engines::Entity::find_by_id(read.id)
         .one(&state.database)
-        .await
-        .map_err(|_| ResolveProviderError::NotConfigured)?
-        .ok_or(ResolveProviderError::Unknown)?;
-    if !engine.is_enabled {
-        return Err(ResolveProviderError::Disabled);
+        .await;
+    let unchanged = current.is_ok_and(|current| current.as_ref() == Some(read));
+    if unchanged {
+        state.provider_registry.register(provider).await;
     }
-    let provider = provider_runtime::build_provider(state, &engine)
-        .await
-        .map_err(|_| ResolveProviderError::NotConfigured)?;
-    state.provider_registry.register(provider.clone()).await;
-    Ok(provider)
+    unchanged
 }
 
 #[cfg(test)]
@@ -207,5 +231,117 @@ mod own_key_tests {
             own_key_decision(Some(&direct(&["GPT-5 mini"])), "gpt-5"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use crate::{
+        services::{
+            department_helpers::tests::security_test_settings, test_database::FreshDatabase,
+        },
+        state::AppState,
+    };
+    use chrono::{Duration, Utc};
+    use sea_orm::{ActiveModelTrait, Set};
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_provider_built_before_its_key_was_deleted_is_not_kept() {
+        let fresh = FreshDatabase::create().await;
+        let state = AppState::for_tests(
+            fresh.db.clone(),
+            security_test_settings("postgres://unused".into()),
+        );
+        let now = Utc::now();
+        ai_engines::Entity::delete_many()
+            .filter(ai_engines::Column::EngineKey.eq("openai"))
+            .exec(&fresh.db)
+            .await
+            .expect("no seeded engine");
+        let engine = ai_engines::ActiveModel::native("openai".into(), "OpenAI".into(), true, now)
+            .insert(&fresh.db)
+            .await
+            .expect("engine");
+        let engine = ai_engines::Entity::find_by_id(engine.id)
+            .one(&fresh.db)
+            .await
+            .expect("engine lookup")
+            .expect("engine row");
+        let config = provider_runtime::embedded_plugin_config("openai")
+            .expect("embedded manifest")
+            .expect("engine is embedded");
+        let provider =
+            provider_runtime::compile_engine(config, "openai", Some("sk-deleted".into()), None)
+                .expect("provider");
+
+        let mut deleted: ai_engines::ActiveModel = engine.clone().into();
+        deleted.is_enabled = Set(false);
+        deleted.updated_at = Set(now + Duration::seconds(1));
+        deleted.update(&fresh.db).await.expect("key deleted");
+        register_if_unchanged(&state, &engine, provider.clone()).await;
+        assert!(state.provider_registry.get_by_str("openai").await.is_none());
+
+        let current = ai_engines::Entity::find_by_id(engine.id)
+            .one(&fresh.db)
+            .await
+            .expect("engine lookup")
+            .expect("engine row");
+        register_if_unchanged(&state, &current, provider).await;
+        assert!(state.provider_registry.get_by_str("openai").await.is_some());
+        drop(state);
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_key_deleted_while_its_provider_is_built_is_not_used_even_once() {
+        let fresh = FreshDatabase::create().await;
+        let state = AppState::for_tests(
+            fresh.db.clone(),
+            security_test_settings("postgres://unused".into()),
+        );
+        let now = Utc::now();
+        let manifest = provider_runtime::embedded_plugin_config("openai")
+            .expect("embedded manifest")
+            .expect("engine is embedded");
+        ai_engines::Entity::delete_many()
+            .filter(ai_engines::Column::EngineKey.eq("openai"))
+            .exec(&fresh.db)
+            .await
+            .expect("no seeded engine");
+        let mut engine =
+            ai_engines::ActiveModel::native("openai".into(), "OpenAI".into(), true, now);
+        engine.api_key = Set(Some(
+            crate::auth::encryption::encrypt_key(&state.settings.auth.app_key, b"sk-deleted")
+                .expect("encrypted key"),
+        ));
+        engine.plugin_config = Set(Some(serde_json::to_value(manifest).expect("manifest")));
+        let engine = engine.insert(&fresh.db).await.expect("engine");
+
+        // The deletion holds the lock; the request has read the old key and waits to register.
+        let deletion = state.engine_changes.lock().await;
+        let request = tokio::spawn({
+            let state = state.clone();
+            async move { resolve_provider(&state, "openai").await.map(|_| ()) }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!request.is_finished(), "the provider was built and waits");
+        let mut deleted: ai_engines::ActiveModel = engine.into();
+        deleted.is_enabled = Set(false);
+        deleted.api_key = Set(None);
+        deleted.updated_at = Set(now + Duration::seconds(1));
+        deleted.update(&fresh.db).await.expect("key deleted");
+        drop(deletion);
+
+        let resolved = request.await.expect("request");
+        assert!(
+            matches!(resolved, Err(ResolveProviderError::Disabled)),
+            "{resolved:?}"
+        );
+        assert!(state.provider_registry.get_by_str("openai").await.is_none());
+        drop(state);
+        fresh.remove().await;
     }
 }

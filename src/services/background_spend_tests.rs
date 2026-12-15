@@ -71,6 +71,9 @@ struct Calls {
     invalid_embedding_price: AtomicBool,
     omit_text_price: AtomicBool,
     pause_chat: AtomicBool,
+    pause_embed: AtomicBool,
+    embed_started: tokio::sync::Notify,
+    embed_release: tokio::sync::Notify,
     chat_started: tokio::sync::Notify,
     chat_release: tokio::sync::Notify,
     chat_requests: std::sync::Mutex<Vec<String>>,
@@ -165,6 +168,10 @@ impl EmbeddingProvider for FakeProvider {
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResult, ProviderError> {
         assert_eq!(request.model.as_str(), EMBED_MODEL);
         self.calls.embed.fetch_add(1, Ordering::SeqCst);
+        if self.calls.pause_embed.load(Ordering::SeqCst) {
+            self.calls.embed_started.notify_one();
+            self.calls.embed_release.notified().await;
+        }
         let dimensions = request.dimensions.unwrap_or(1536) as usize;
         Ok(EmbeddingResult {
             vectors: request
@@ -734,13 +741,154 @@ async fn files_saved_without_embeddings_become_searchable_once_enabled() {
         "the file saved while embeddings were off is embedded"
     );
     assert!(
-        chunks.iter().all(|(chunk_source, _)| *chunk_source != legacy),
+        chunks
+            .iter()
+            .all(|(chunk_source, _)| *chunk_source != legacy),
         "legacy sources are not re-read automatically"
     );
     assert!(chunks.iter().all(|(_, embedded)| *embedded));
     let charges = charges_for(&ledger, "source_embedding");
-    assert_eq!(charges.len(), 1, "one embedding charge for the one stored source");
+    assert_eq!(
+        charges.len(),
+        1,
+        "one embedding charge for the one stored source"
+    );
     assert!(charges.iter().all(|charge| charge.user_id == owner.user));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn the_backfill_passes_over_files_it_cannot_embed_and_runs_once_at_a_time() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    fixture.set_embeddings_enabled(false).await;
+    let (project, blocked_project, blocked_owner) =
+        (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                 VALUES ('{blocked_owner}', 'suspended', 'blocked-{blocked_owner}@example.invalid', true, false, now(), now(), now());
+               INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Notes', 'general', 'private', '{}', now(), now()),
+                        ('{blocked_project}', 'Blocked', 'general', 'private', '{blocked_owner}', now(), now())"#,
+            fixture.user
+        ))
+        .await
+        .expect("projects");
+    for index in 0..6 {
+        for project in [project, blocked_project] {
+            fixture
+                .text_source(project, &format!("{index}.txt"), "A short note.", "pending")
+                .await;
+        }
+    }
+    fixture.set_embeddings_enabled(true).await;
+    tokio::join!(
+        crate::services::project_source_processing::embed_pending_project_sources(&fixture.state),
+        crate::services::project_source_processing::embed_pending_project_sources(&fixture.state),
+    );
+    let charges = charges_for(&fixture.ledger().await, "source_embedding");
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"DELETE FROM project_source_chunks WHERE "projectId" = '{blocked_project}';
+               DELETE FROM project_sources WHERE "projectId" = '{blocked_project}';
+               DELETE FROM projects WHERE id = '{blocked_project}';
+               DELETE FROM users WHERE id = '{blocked_owner}'"#
+        ))
+        .await
+        .expect("blocked owner cleanup");
+    fixture.cleanup().await;
+    assert_eq!(charges.len(), 6, "every file that can be embedded, once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_backfill_during_an_upload_does_not_embed_the_same_file_again() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    let project = Uuid::new_v4();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Overlap', 'general', 'private', '{}', now(), now())"#,
+            fixture.user
+        ))
+        .await
+        .expect("project");
+    fixture.calls.pause_embed.store(true, Ordering::SeqCst);
+    let state = fixture.state.clone();
+    let backfill = async {
+        // The upload has sent its text to the provider and has not saved the result yet.
+        fixture.calls.embed_started.notified().await;
+        fixture.calls.pause_embed.store(false, Ordering::SeqCst);
+        let run = tokio::spawn(async move {
+            crate::services::project_source_processing::embed_pending_project_sources(&state).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!run.is_finished(), "the backfill waits for the upload");
+        fixture.calls.embed_release.notify_one();
+        run.await.expect("backfill");
+    };
+    tokio::join!(
+        fixture.text_source(project, "note.txt", "A short note.", "pending"),
+        backfill,
+    );
+    let calls = fixture.calls.embed.load(Ordering::SeqCst);
+    let charges = charges_for(&fixture.ledger().await, "source_embedding");
+    fixture.cleanup().await;
+    assert_eq!((calls, charges.len()), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn very_long_files_are_stored_whole_and_embedded_in_batches() {
+    use crate::models::project_source_chunks::{Column, Entity};
+    use sea_orm::QuerySelect;
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    let project = Uuid::new_v4();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Long', 'general', 'private', '{}', now(), now())"#,
+            fixture.user
+        ))
+        .await
+        .expect("project");
+    // Each chunk after the first adds 1,050 characters.
+    let batched = fixture
+        .text_source(project, "batched.txt", &"a".repeat(1050 * 250), "pending")
+        .await;
+    let embed_calls = fixture.calls.embed.load(Ordering::SeqCst);
+    fixture.set_embeddings_enabled(false).await;
+    let long = fixture
+        .text_source(project, "long.txt", &"a".repeat(1050 * 11_000), "pending")
+        .await;
+    let status = fixture.source_status(long).await;
+    let mut indexes = Vec::new();
+    for source in [batched, long] {
+        indexes.push(
+            Entity::find()
+                .filter(Column::ProjectSourceId.eq(source))
+                .order_by_asc(Column::ChunkIndex)
+                .select_only()
+                .column(Column::ChunkIndex)
+                .into_tuple::<i32>()
+                .all(&fixture.db)
+                .await
+                .expect("chunks"),
+        );
+    }
+    fixture.cleanup().await;
+    assert_eq!(
+        status.processing_status, "ready",
+        "{:?}",
+        status.processing_error
+    );
+    assert_eq!(embed_calls, 3);
+    assert_eq!(indexes[0], (0..250).collect::<Vec<_>>());
+    assert_eq!(indexes[1], (0..11_000).collect::<Vec<_>>());
 }
 
 #[tokio::test(flavor = "multi_thread")]

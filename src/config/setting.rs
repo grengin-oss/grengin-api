@@ -49,7 +49,7 @@ pub struct AuthSettings {
     pub bootstrap_super_admin_email: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct EmbeddingSettings {
     pub provider: String,
     pub model: String,
