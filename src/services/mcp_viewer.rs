@@ -375,4 +375,35 @@ mod tests {
         );
         w.fresh.remove().await;
     }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn department_admin_lists_and_takes_in_unassigned_users_but_not_other_teams() {
+        let w = Workspace::create().await;
+        assert_eq!(
+            w.listed_users(w.admin, None).await,
+            HashSet::from([w.admin, w.colleague, w.viewer, w.unassigned])
+        );
+        assert!(w.listed_users(w.admin, Some("outsider")).await.is_empty());
+        assert!(w.listed_users(w.admin, Some("left")).await.is_empty());
+        assert_eq!(w.listed_users(w.viewer, None).await.len(), 6);
+
+        for (department, user) in [
+            (w.sales, w.outsider),
+            (w.support, w.unassigned),
+            (w.sales, w.viewer),
+        ] {
+            let before = w.department_of(user).await;
+            assert!(matches!(
+                w.add_to(department, vec![user]).await,
+                Err(AuthError::PermissionDenied)
+            ));
+            assert_eq!(w.department_of(user).await, before);
+        }
+        w.add_to(w.sales, vec![w.unassigned])
+            .await
+            .expect("an unassigned user can be taken in");
+        assert_eq!(w.department_of(w.unassigned).await, Some(w.sales));
+        w.fresh.remove().await;
+    }
 }

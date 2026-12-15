@@ -59,10 +59,10 @@ pub fn check_member_move(
     if !grants.holds(PERMISSION_DEPARTMENTS_MANAGE, target) {
         return Err(DepartmentChangeDenial::DepartmentOutsideScope);
     }
-    if sources
-        .iter()
-        .any(|source| !grants.holds(PERMISSION_DEPARTMENTS_MANAGE, *source))
-    {
+    // An unassigned user belongs to no other department, so taking one in removes nobody from a team.
+    if sources.iter().any(|source| {
+        *source != DepartmentScope::OrgWide && !grants.holds(PERMISSION_DEPARTMENTS_MANAGE, *source)
+    }) {
         return Err(DepartmentChangeDenial::MemberOutsideScope);
     }
     Ok(())
@@ -286,13 +286,33 @@ mod tests {
     }
 
     #[test]
-    fn scoped_admin_cannot_pull_unassigned_user() {
+    fn scoped_admin_can_take_in_unassigned_user() {
         let result = check_member_move(
             &department_admin("a.b"),
             DepartmentScope::Department("a.b"),
             &[DepartmentScope::OrgWide],
         );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn unassigned_user_does_not_let_another_departments_member_through() {
+        let result = check_member_move(
+            &department_admin("a.b"),
+            DepartmentScope::Department("a.b"),
+            &[DepartmentScope::OrgWide, DepartmentScope::Department("a.x")],
+        );
         assert_eq!(result, Err(DepartmentChangeDenial::MemberOutsideScope));
+    }
+
+    #[test]
+    fn scoped_admin_cannot_put_unassigned_user_outside_scope() {
+        let result = check_member_move(
+            &department_admin("a.b"),
+            DepartmentScope::Department("a.x"),
+            &[DepartmentScope::OrgWide],
+        );
+        assert_eq!(result, Err(DepartmentChangeDenial::DepartmentOutsideScope));
     }
 
     #[test]
