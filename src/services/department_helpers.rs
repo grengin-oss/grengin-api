@@ -10,15 +10,13 @@ use crate::{
     },
     dto::admin_department::{DepartmentModelKey, DepartmentRow, RoleAssignmentPayload},
     models::{
-        department_allowed_models,
-        departments::{self, BudgetPeriod},
-        roles, user_role_assignments, users,
+        department_allowed_models, departments, roles, usage_logs, user_role_assignments, users,
     },
     services::{
         auth_audit::record_required_auth_event,
         authorization::{AuthorizationService, PermissionScopeMode, is_path_within_scope},
         budget_allocation::{
-            period_bounds, sum_child_allocations, sum_department_cost_in_range,
+            department_funds, period_bounds, sum_child_allocations,
             sum_parent_cost_after_allocation,
         },
         department_access::{ensure_member_release_to_parent_allowed, ensure_members_manageable},
@@ -386,6 +384,35 @@ pub async fn ensure_allocation_covers_children(
     Ok(())
 }
 
+// Otherwise deleting a department would lower what its parent's budget has spent.
+async fn hand_spending_to_parent(
+    txn: &DatabaseTransaction,
+    department_id: Uuid,
+) -> Result<(), AuthError> {
+    let db_error = |e: sea_orm::DbErr| {
+        eprintln!("department spending handover error: {e}");
+        AuthError::DbTimeout
+    };
+    let parent_id = departments::Entity::find_by_id(department_id)
+        .select_only()
+        .column(departments::Column::ParentId)
+        .into_tuple::<Option<Uuid>>()
+        .one(txn)
+        .await
+        .map_err(db_error)?
+        .flatten();
+    usage_logs::Entity::update_many()
+        .filter(usage_logs::Column::Department.eq(department_id.to_string()))
+        .col_expr(
+            usage_logs::Column::Department,
+            Expr::value(parent_id.map(|id| id.to_string())),
+        )
+        .exec(txn)
+        .await
+        .map_err(db_error)?;
+    Ok(())
+}
+
 pub async fn delete_department_with_scoped_assignments(
     db: &DatabaseConnection,
     department_id: Uuid,
@@ -406,6 +433,7 @@ pub async fn delete_department_with_scoped_assignments(
         )
         .await?;
     reassign_members_before_delete(db, &txn, department_id, actor_id).await?;
+    hand_spending_to_parent(&txn, department_id).await?;
     let assignments = user_role_assignments::Entity::find()
         .filter(user_role_assignments::Column::ScopeDepartmentId.eq(department_id))
         .all(&txn)
@@ -862,31 +890,15 @@ pub fn departments_tree_select() -> sea_orm::Select<departments::Entity> {
 pub async fn department_budget_snapshot(
     db: &DatabaseConnection,
     department_id: Uuid,
-    budget_allocated: Decimal,
-    budget_period: BudgetPeriod,
 ) -> Result<(f64, f64, f64), AuthError> {
-    let budget_distributed = sum_child_allocations(db, department_id, None)
-        .await
-        .map_err(|e| {
-            eprintln!("sum_child_allocations error: {e}");
-            AuthError::DbTimeout
-        })?;
-
-    let now = Utc::now();
-    let (period_start, period_end) = period_bounds(&budget_period, now);
-    let budget_used = sum_department_cost_in_range(db, department_id, period_start, period_end)
-        .await
-        .map_err(|e| {
-            eprintln!("sum_department_cost_in_range error: {e}");
-            AuthError::DbTimeout
-        })?;
-
-    let budget_available = (budget_allocated - budget_distributed - budget_used).max(Decimal::ZERO);
-
+    let funds = department_funds(db, department_id).await.map_err(|e| {
+        eprintln!("department funds error: {e}");
+        AuthError::DbTimeout
+    })?;
     Ok((
-        budget_distributed.to_string().parse().unwrap_or(0.0),
-        budget_available.to_string().parse().unwrap_or(0.0),
-        budget_used.to_string().parse().unwrap_or(0.0),
+        funds.distributed.to_string().parse().unwrap_or(0.0),
+        funds.available.to_string().parse().unwrap_or(0.0),
+        funds.used.to_string().parse().unwrap_or(0.0),
     ))
 }
 

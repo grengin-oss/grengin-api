@@ -298,7 +298,7 @@ fn tokens_from_response(token_response: &openidconnect::core::CoreTokenResponse)
     let expires_at = token_response.expires_in().and_then(|duration| {
         Duration::from_std(duration)
             .ok()
-            .map(|delta| Utc::now() + delta)
+            .and_then(|delta| Utc::now().checked_add_signed(delta))
     });
     let token_type = Some(format!("{:?}", token_response.token_type()));
     let scopes = token_response

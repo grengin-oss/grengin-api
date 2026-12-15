@@ -4,13 +4,15 @@
 use crate::{
     auth::error::AuthError,
     handlers::admin_department_budgets::departments_budget_select,
-    models::{departments, usage_logs, users},
+    models::{
+        departments::{self, ActionOnExceed, BudgetPeriod},
+        usage_logs,
+    },
 };
 use chrono::{DateTime, Datelike, TimeZone, Utc, Weekday};
 use rust_decimal::Decimal;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, JoinType, QueryFilter,
-    QuerySelect, RelationTrait, sea_query::Expr,
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, sea_query::Expr,
 };
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -18,10 +20,8 @@ use uuid::Uuid;
 struct BudgetNode {
     parent: Option<Uuid>,
     allocated: Decimal,
-}
-
-pub async fn budget_owner_id(db: &DatabaseConnection, id: Uuid) -> Result<Uuid, sea_orm::DbErr> {
-    effective_budget_owner(&load_budget_nodes(db).await?, id)
+    period: BudgetPeriod,
+    action_on_exceed: ActionOnExceed,
 }
 
 async fn load_budget_nodes(
@@ -32,20 +32,42 @@ async fn load_budget_nodes(
         .column(departments::Column::Id)
         .column(departments::Column::ParentId)
         .column(departments::Column::BudgetAllocated)
-        .into_tuple::<(Uuid, Option<Uuid>, Decimal)>()
+        .column(departments::Column::BudgetPeriod)
+        .column(departments::Column::ActionOnExceed)
+        .into_tuple::<(Uuid, Option<Uuid>, Decimal, BudgetPeriod, ActionOnExceed)>()
         .all(db)
         .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, parent, allocated)| (id, BudgetNode { parent, allocated }))
+        .map(|(id, parent, allocated, period, action_on_exceed)| {
+            (
+                id,
+                BudgetNode {
+                    parent,
+                    allocated,
+                    period,
+                    action_on_exceed,
+                },
+            )
+        })
         .collect())
 }
 
-fn effective_budget_owner(
+// The department whose budget this one spends from, then every funded department above it. Without
+// any budget on the way up, that is the topmost department, whose zero allocation means unlimited.
+pub async fn budget_owner_ids(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<Vec<Uuid>, sea_orm::DbErr> {
+    budget_owners(&load_budget_nodes(db).await?, id)
+}
+
+fn budget_owners(
     nodes: &HashMap<Uuid, BudgetNode>,
     mut id: Uuid,
-) -> Result<Uuid, sea_orm::DbErr> {
+) -> Result<Vec<Uuid>, sea_orm::DbErr> {
     let mut seen = HashSet::new();
+    let mut owners = Vec::new();
     loop {
         if !seen.insert(id) {
             return Err(sea_orm::DbErr::Custom(
@@ -56,28 +78,36 @@ fn effective_budget_owner(
             .get(&id)
             .ok_or_else(|| sea_orm::DbErr::Custom("department budget not found".into()))?;
         if node.allocated > Decimal::ZERO {
-            return Ok(id);
+            owners.push(id);
         }
         match node.parent {
             Some(parent) => id = parent,
-            None => return Ok(id),
+            None if owners.is_empty() => return Ok(vec![id]),
+            None => return Ok(owners),
         }
     }
 }
 
-fn budget_spending_members(nodes: &HashMap<Uuid, BudgetNode>, root: Uuid) -> Vec<Uuid> {
+// A funded child spends its reserved allocation; unfunded children share this budget.
+fn budget_spending_members(nodes: &HashMap<Uuid, BudgetNode>, root: Uuid) -> HashSet<Uuid> {
+    descend(nodes, root, |node| node.allocated <= Decimal::ZERO)
+}
+
+fn descend(
+    nodes: &HashMap<Uuid, BudgetNode>,
+    root: Uuid,
+    follow: impl Fn(&BudgetNode) -> bool,
+) -> HashSet<Uuid> {
     let mut included = HashSet::from([root]);
     let mut pending = vec![root];
     while let Some(parent) = pending.pop() {
         for (&id, node) in nodes {
-            // A funded child spends its reserved allocation; unfunded children share this budget.
-            if node.parent == Some(parent) && node.allocated <= Decimal::ZERO && included.insert(id)
-            {
+            if node.parent == Some(parent) && follow(node) && included.insert(id) {
                 pending.push(id);
             }
         }
     }
-    included.into_iter().collect()
+    included
 }
 
 // A negative allocation would be counted as funds handed back to the parent, raising what the
@@ -216,27 +246,24 @@ fn spending_members_after_allocation(
     parent: Uuid,
     child: Uuid,
     allocated: Decimal,
-) -> Vec<Uuid> {
-    nodes.insert(
-        child,
-        BudgetNode {
-            parent: Some(parent),
-            allocated,
-        },
-    );
+) -> HashSet<Uuid> {
+    if let Some(node) = nodes.get_mut(&child) {
+        node.parent = Some(parent);
+        node.allocated = allocated;
+    }
     budget_spending_members(nodes, parent)
 }
 
 async fn sum_spending_cost(
     db: &DatabaseConnection,
-    members: Vec<Uuid>,
+    members: HashSet<Uuid>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Decimal, sea_orm::DbErr> {
-    // Spend is the append-only usage_logs ledger, so deleting or editing chats cannot lower it.
+    // Spend is the append-only usage_logs ledger, so deleting or editing chats cannot lower it. Each
+    // row keeps the department it was spent in, so moving people cannot either.
     let sum: Option<Decimal> = usage_logs::Entity::find()
-        .join(JoinType::InnerJoin, usage_logs::Relation::Users.def())
-        .filter(users::Column::DepartmentId.is_in(members))
+        .filter(usage_logs::Column::Department.is_in(members.iter().map(Uuid::to_string)))
         .filter(usage_logs::Column::Timestamp.gte(start))
         .filter(usage_logs::Column::Timestamp.lt(end))
         .select_only()
@@ -254,8 +281,7 @@ pub async fn sum_department_cost_total(
     dept_id: Uuid,
 ) -> Result<Decimal, sea_orm::DbErr> {
     let sum: Option<Decimal> = usage_logs::Entity::find()
-        .join(JoinType::InnerJoin, usage_logs::Relation::Users.def())
-        .filter(users::Column::DepartmentId.eq(dept_id))
+        .filter(usage_logs::Column::Department.eq(dept_id.to_string()))
         .select_only()
         .column_as(Expr::col(usage_logs::Column::CostUsd).sum(), "sum_cost")
         .into_tuple::<Option<Decimal>>()
@@ -266,121 +292,181 @@ pub async fn sum_department_cost_total(
     Ok(sum.unwrap_or(Decimal::ZERO))
 }
 
-pub async fn refresh_department_budget_available(
+pub struct DepartmentFunds {
+    pub distributed: Decimal,
+    pub used: Decimal,
+    pub available: Decimal,
+}
+
+pub async fn department_funds(
     db: &DatabaseConnection,
     dept_id: Uuid,
-) -> Result<Decimal, sea_orm::DbErr> {
-    let dept_id = budget_owner_id(db, dept_id).await?;
-    #[derive(Debug, FromQueryResult)]
-    struct DeptBudgetRow {
-        #[sea_orm(from_alias = "budgetAllocated")]
-        budget_allocated: Decimal,
-        #[sea_orm(from_alias = "budgetPeriod")]
-        budget_period: departments::BudgetPeriod,
-    }
+) -> Result<DepartmentFunds, sea_orm::DbErr> {
+    funds_of(db, &load_budget_nodes(db).await?, dept_id, Utc::now()).await
+}
 
-    let Some(dept) = departments::Entity::find()
-        .select_only()
-        .column(departments::Column::BudgetAllocated)
-        .column(departments::Column::BudgetPeriod)
-        .filter(departments::Column::Id.eq(dept_id))
-        .into_model::<DeptBudgetRow>()
-        .one(db)
-        .await?
-    else {
-        return Ok(Decimal::ZERO);
+async fn funds_of(
+    db: &DatabaseConnection,
+    nodes: &HashMap<Uuid, BudgetNode>,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<DepartmentFunds, sea_orm::DbErr> {
+    let node = nodes
+        .get(&id)
+        .ok_or_else(|| sea_orm::DbErr::Custom("department budget not found".into()))?;
+    let (start, end) = period_bounds(&node.period, now);
+    let distributed = nodes
+        .values()
+        .filter(|child| child.parent == Some(id))
+        .map(|child| child.allocated)
+        .sum();
+    let members = budget_spending_members(nodes, id);
+    let everyone = descend(nodes, id, |_| true);
+    let shares_whole_tree = members == everyone;
+    let used = sum_spending_cost(db, members, start, end).await?;
+    let used_by_tree = if shares_whole_tree {
+        used
+    } else {
+        sum_spending_cost(db, everyone, start, end).await?
     };
+    Ok(DepartmentFunds {
+        distributed,
+        used,
+        available: budget_left(node.allocated, distributed, used, used_by_tree),
+    })
+}
 
-    let now = Utc::now();
-    let (period_start, period_end) = period_bounds(&dept.budget_period, now);
-    let budget_distributed = sum_child_allocations(db, dept_id, None).await?;
-    let budget_used = sum_department_cost_in_range(db, dept_id, period_start, period_end).await?;
-    let budget_available =
-        (dept.budget_allocated - budget_distributed - budget_used).max(Decimal::ZERO);
+// What a child spends beyond its reserved share comes out of this department's own share.
+fn budget_left(
+    allocated: Decimal,
+    distributed: Decimal,
+    used: Decimal,
+    used_by_tree: Decimal,
+) -> Decimal {
+    (allocated - distributed - used)
+        .min(allocated - used_by_tree)
+        .max(Decimal::ZERO)
+}
 
+async fn store_available(
+    db: &DatabaseConnection,
+    id: Uuid,
+    available: Decimal,
+) -> Result<(), sea_orm::DbErr> {
     departments::Entity::update_many()
         .col_expr(
             departments::Column::BudgetAvailable,
-            Expr::val(budget_available).into(),
+            Expr::val(available).into(),
         )
-        .filter(departments::Column::Id.eq(dept_id))
+        .filter(departments::Column::Id.eq(id))
         .exec(db)
-        .await?;
+        .await
+        .map(|_| ())
+}
 
-    Ok(budget_available)
+// Spending in a department can also use up the budgets above it, so those are refreshed as well.
+pub async fn refresh_department_budget_available(
+    db: &DatabaseConnection,
+    dept_id: Uuid,
+) -> Result<(), sea_orm::DbErr> {
+    let nodes = load_budget_nodes(db).await?;
+    let now = Utc::now();
+    for owner in budget_owners(&nodes, dept_id)? {
+        let funds = funds_of(db, &nodes, owner, now).await?;
+        store_available(db, owner, funds.available).await?;
+    }
+    Ok(())
 }
 
 pub struct DepartmentBudgetStatus {
     pub allocated: Decimal,
     pub available: Decimal,
-    pub action_on_exceed: departments::ActionOnExceed,
+    pub action_on_exceed: ActionOnExceed,
+    pub blocked_from_above: bool,
 }
 
+// `pending` is spend that is certain but not recorded yet, such as a reply still being written.
+// A department above only blocks once its whole tree has spent its budget: until then a funded
+// child may use its reserved share even when the parent has nothing left for itself.
 pub async fn get_department_budget_status(
     db: &DatabaseConnection,
     dept_id: Uuid,
+    pending: Decimal,
 ) -> Result<DepartmentBudgetStatus, sea_orm::DbErr> {
-    let dept_id = budget_owner_id(db, dept_id).await?;
-    #[derive(Debug, FromQueryResult)]
-    struct DeptBudgetPolicyRow {
-        #[sea_orm(from_alias = "budgetAllocated")]
-        budget_allocated: Decimal,
-        #[sea_orm(from_alias = "budgetPeriod")]
-        budget_period: departments::BudgetPeriod,
-        #[sea_orm(from_alias = "actionOnExceed")]
-        action_on_exceed: departments::ActionOnExceed,
-    }
-
-    let Some(dept) = departments::Entity::find()
-        .select_only()
-        .column(departments::Column::BudgetAllocated)
-        .column(departments::Column::BudgetPeriod)
-        .column(departments::Column::ActionOnExceed)
-        .filter(departments::Column::Id.eq(dept_id))
-        .into_model::<DeptBudgetPolicyRow>()
-        .one(db)
-        .await?
-    else {
-        return Ok(DepartmentBudgetStatus {
-            allocated: Decimal::ZERO,
-            available: Decimal::ZERO,
-            action_on_exceed: departments::ActionOnExceed::Warn,
-        });
-    };
-
+    let nodes = load_budget_nodes(db).await?;
     let now = Utc::now();
-    let (period_start, period_end) = period_bounds(&dept.budget_period, now);
-    let budget_distributed = sum_child_allocations(db, dept_id, None).await?;
-    let budget_used = sum_department_cost_in_range(db, dept_id, period_start, period_end).await?;
-    let budget_available =
-        (dept.budget_allocated - budget_distributed - budget_used).max(Decimal::ZERO);
+    let owners = budget_owners(&nodes, dept_id)?;
+    let (owner, above) = owners
+        .split_first()
+        .ok_or_else(|| sea_orm::DbErr::Custom("department budget not found".into()))?;
+    let funds = funds_of(db, &nodes, *owner, now).await?;
+    store_available(db, *owner, funds.available).await?;
 
-    departments::Entity::update_many()
-        .col_expr(
-            departments::Column::BudgetAvailable,
-            Expr::val(budget_available).into(),
-        )
-        .filter(departments::Column::Id.eq(dept_id))
-        .exec(db)
-        .await?;
-
+    let mut blocked_from_above = false;
+    for id in above {
+        let node = &nodes[id];
+        if node.action_on_exceed != ActionOnExceed::Block {
+            continue;
+        }
+        let (start, end) = period_bounds(&node.period, now);
+        let used = sum_spending_cost(db, descend(&nodes, *id, |_| true), start, end).await?;
+        if used + pending >= node.allocated {
+            blocked_from_above = true;
+            break;
+        }
+    }
+    let node = &nodes[owner];
     Ok(DepartmentBudgetStatus {
-        allocated: dept.budget_allocated,
-        available: budget_available,
-        action_on_exceed: dept.action_on_exceed,
+        allocated: node.allocated,
+        available: (funds.available - pending).max(Decimal::ZERO),
+        action_on_exceed: node.action_on_exceed,
+        blocked_from_above,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BudgetHealth, BudgetNode, budget_spending_members, effective_budget_owner,
+        BudgetHealth, BudgetNode, budget_left, budget_owners, budget_spending_members,
         requested_budget_allocation,
     };
-    use crate::auth::error::AuthError;
+    use crate::{
+        auth::error::AuthError,
+        models::departments::{ActionOnExceed, BudgetPeriod},
+        services::{
+            chat_stream_helpers::{DepartmentBudgetGate, department_budget_status},
+            test_database::FreshDatabase,
+        },
+    };
     use rust_decimal::Decimal;
     use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
+
+    fn node(parent: Option<Uuid>, allocated: Decimal) -> BudgetNode {
+        BudgetNode {
+            parent,
+            allocated,
+            period: BudgetPeriod::Monthly,
+            action_on_exceed: ActionOnExceed::Block,
+        }
+    }
+
+    #[test]
+    fn a_child_spending_past_its_share_leaves_less_for_the_parent() {
+        let left = |distributed: i64, used: i64, used_by_tree: i64| {
+            budget_left(
+                Decimal::from(100),
+                Decimal::from(distributed),
+                Decimal::from(used),
+                Decimal::from(used_by_tree),
+            )
+        };
+        assert_eq!(left(20, 30, 40), Decimal::from(50));
+        assert_eq!(left(20, 30, 50), Decimal::from(50));
+        assert_eq!(left(20, 30, 65), Decimal::from(35));
+        assert_eq!(left(20, 0, 100), Decimal::ZERO);
+        assert_eq!(left(20, 0, 140), Decimal::ZERO);
+    }
 
     #[test]
     fn unfunded_children_inherit_the_nearest_funded_ancestor() {
@@ -389,41 +475,17 @@ mod tests {
         let grandchild = Uuid::new_v4();
         let funded = Uuid::new_v4();
         let nodes = HashMap::from([
-            (
-                root,
-                BudgetNode {
-                    parent: None,
-                    allocated: Decimal::from(100),
-                },
-            ),
-            (
-                child,
-                BudgetNode {
-                    parent: Some(root),
-                    allocated: Decimal::ZERO,
-                },
-            ),
-            (
-                grandchild,
-                BudgetNode {
-                    parent: Some(child),
-                    allocated: Decimal::ZERO,
-                },
-            ),
-            (
-                funded,
-                BudgetNode {
-                    parent: Some(root),
-                    allocated: Decimal::from(20),
-                },
-            ),
+            (root, node(None, Decimal::from(100))),
+            (child, node(Some(root), Decimal::ZERO)),
+            (grandchild, node(Some(child), Decimal::ZERO)),
+            (funded, node(Some(root), Decimal::from(20))),
         ]);
-        assert_eq!(effective_budget_owner(&nodes, grandchild).unwrap(), root);
-        assert_eq!(effective_budget_owner(&nodes, funded).unwrap(), funded);
-        let members = budget_spending_members(&nodes, root)
-            .into_iter()
-            .collect::<HashSet<_>>();
-        assert_eq!(members, HashSet::from([root, child, grandchild]));
+        assert_eq!(budget_owners(&nodes, grandchild).unwrap(), vec![root]);
+        assert_eq!(budget_owners(&nodes, funded).unwrap(), vec![funded, root]);
+        assert_eq!(
+            budget_spending_members(&nodes, root),
+            HashSet::from([root, child, grandchild])
+        );
     }
 
     #[test]
@@ -431,25 +493,13 @@ mod tests {
         let root = Uuid::new_v4();
         let child = Uuid::new_v4();
         let mut nodes = HashMap::from([
-            (
-                root,
-                BudgetNode {
-                    parent: None,
-                    allocated: Decimal::ZERO,
-                },
-            ),
-            (
-                child,
-                BudgetNode {
-                    parent: Some(root),
-                    allocated: Decimal::ZERO,
-                },
-            ),
+            (root, node(None, Decimal::ZERO)),
+            (child, node(Some(root), Decimal::ZERO)),
         ]);
-        assert_eq!(effective_budget_owner(&nodes, child).unwrap(), root);
+        assert_eq!(budget_owners(&nodes, child).unwrap(), vec![root]);
         nodes.get_mut(&root).unwrap().parent = Some(child);
-        assert!(effective_budget_owner(&nodes, child).is_err());
-        assert!(effective_budget_owner(&nodes, Uuid::new_v4()).is_err());
+        assert!(budget_owners(&nodes, child).is_err());
+        assert!(budget_owners(&nodes, Uuid::new_v4()).is_err());
     }
 
     #[test]
@@ -457,25 +507,13 @@ mod tests {
         let parent = Uuid::new_v4();
         let child = Uuid::new_v4();
         let mut nodes = HashMap::from([
-            (
-                parent,
-                BudgetNode {
-                    parent: None,
-                    allocated: Decimal::from(100),
-                },
-            ),
-            (
-                child,
-                BudgetNode {
-                    parent: Some(parent),
-                    allocated: Decimal::ZERO,
-                },
-            ),
+            (parent, node(None, Decimal::from(100))),
+            (child, node(Some(parent), Decimal::ZERO)),
         ]);
         assert_eq!(budget_spending_members(&nodes, parent).len(), 2);
         assert_eq!(
             super::spending_members_after_allocation(&mut nodes, parent, child, Decimal::from(80)),
-            vec![parent]
+            HashSet::from([parent])
         );
         assert_eq!(
             super::spending_members_after_allocation(&mut nodes, parent, child, Decimal::ZERO)
@@ -551,5 +589,138 @@ mod tests {
     fn budget_above_twenty_percent_is_healthy() {
         assert_eq!(health(100, 21), BudgetHealth::Healthy);
         assert_eq!(health(100, 100), BudgetHealth::Healthy);
+    }
+
+    struct Workspace {
+        fresh: FreshDatabase,
+        admin: Uuid,
+        spender: Uuid,
+        sales: Uuid,
+        child: Uuid,
+    }
+
+    impl Workspace {
+        // Sales has 100 a month and blocks; its child department has 20 a day and only warns.
+        async fn create() -> Self {
+            let w = Self {
+                fresh: FreshDatabase::create().await,
+                admin: Uuid::new_v4(),
+                spender: Uuid::new_v4(),
+                sales: Uuid::new_v4(),
+                child: Uuid::new_v4(),
+            };
+            let (sales, child) = (w.sales, w.child);
+            let mut sql = format!(
+                r#"INSERT INTO departments (id, name, description, "parentId", path, depth, "budgetAllocated", "budgetPeriod", "actionOnExceed", "createdAt", "updatedAt")
+                     VALUES ('{sales}', 'Sales', '', NULL, 'sales', 0, 100, 'monthly', 'block', now(), now()),
+                            ('{child}', 'Child', '', '{sales}', 'sales.child', 1, 20, 'daily', 'warn', now(), now());"#
+            );
+            for (id, name, role) in [
+                (w.admin, "admin", "Super Admin"),
+                (w.spender, "spender", "User"),
+            ] {
+                sql.push_str(&format!(
+                    r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                         VALUES ('{id}', 'active', '{name}@example.invalid', true, false, now(), now(), now());
+                       INSERT INTO user_role_assignments (id, "userId", "roleId", "assignedBy", "createdAt", "updatedAt")
+                         SELECT gen_random_uuid(), '{id}', id, '{id}', now(), now() FROM roles WHERE name = '{role}';"#
+                ));
+            }
+            w.run(&sql).await;
+            w.move_spender(sales).await;
+            w
+        }
+
+        async fn run(&self, sql: &str) {
+            use sea_orm::ConnectionTrait;
+            self.fresh.db.execute_unprepared(sql).await.expect(sql);
+        }
+
+        async fn move_spender(&self, department: Uuid) {
+            self.run(&format!(
+                r#"UPDATE users SET "departmentId" = '{department}' WHERE id = '{}'"#,
+                self.spender
+            ))
+            .await;
+        }
+
+        async fn spend(&self, usd: i64) {
+            self.run(&format!(
+                r#"INSERT INTO usage_logs (id, identifier, "userId", "modelProvider", "modelName", "requestTokens", "responseTokens", "totalTokens", "costUsd", "latencyMs", "timestamp", status)
+                     VALUES (gen_random_uuid(), 'x', '{}', 'p', 'm', 0, 0, 0, {usd}, 0, now(), 'charged')"#,
+                self.spender
+            ))
+            .await;
+        }
+
+        async fn gate(&self, department: Uuid, pending: i64) -> DepartmentBudgetGate {
+            department_budget_status(&self.fresh.db, department, Decimal::from(pending))
+                .await
+                .expect("budget status")
+                .0
+        }
+
+        async fn available(&self, department: Uuid) -> Decimal {
+            super::refresh_department_budget_available(&self.fresh.db, self.child)
+                .await
+                .expect("refresh");
+            use sea_orm::{EntityTrait, QuerySelect};
+            crate::models::departments::Entity::find_by_id(department)
+                .select_only()
+                .column(crate::models::departments::Column::BudgetAvailable)
+                .into_tuple()
+                .one(&self.fresh.db)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn moving_the_person_who_spent_a_budget_does_not_reopen_it() {
+        let w = Workspace::create().await;
+        w.spend(80).await;
+        assert_eq!(w.gate(w.sales, 0).await, DepartmentBudgetGate::Block);
+        assert_eq!(
+            w.gate(w.child, 0).await,
+            DepartmentBudgetGate::Open,
+            "a child keeps its reserved share when the parent used up its own"
+        );
+        w.spend(20).await;
+        w.move_spender(w.child).await;
+        assert_eq!(w.gate(w.sales, 0).await, DepartmentBudgetGate::Block);
+        assert_eq!(w.gate(w.child, 0).await, DepartmentBudgetGate::Block);
+        assert_eq!(w.available(w.sales).await, Decimal::ZERO);
+        w.fresh.remove().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_child_that_only_warns_still_stops_at_the_parents_limit() {
+        let w = Workspace::create().await;
+        w.move_spender(w.child).await;
+        w.spend(60).await;
+        assert_eq!(w.gate(w.child, 0).await, DepartmentBudgetGate::Warn);
+        assert_eq!(w.gate(w.child, 39).await, DepartmentBudgetGate::Warn);
+        assert_eq!(w.gate(w.child, 40).await, DepartmentBudgetGate::Block);
+        assert_eq!(w.available(w.sales).await, Decimal::from(40));
+        w.spend(40).await;
+        assert_eq!(w.gate(w.child, 0).await, DepartmentBudgetGate::Block);
+        assert_eq!(w.gate(w.sales, 0).await, DepartmentBudgetGate::Block);
+
+        crate::services::department_helpers::delete_department_with_scoped_assignments(
+            &w.fresh.db,
+            w.child,
+            w.admin,
+        )
+        .await
+        .expect("delete the child");
+        assert_eq!(
+            w.gate(w.sales, 0).await,
+            DepartmentBudgetGate::Block,
+            "deleting the child does not give its spending back"
+        );
+        w.fresh.remove().await;
     }
 }

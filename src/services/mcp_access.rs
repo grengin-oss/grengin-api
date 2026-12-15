@@ -1022,6 +1022,9 @@ pub async fn replace_server_access(
                 },
                 McpAccessType::Department => match rule.department_id {
                     Some(id) => departments::Entity::find_by_id(id)
+                        .select_only()
+                        .column(departments::Column::Id)
+                        .into_tuple::<Uuid>()
                         .one(&txn)
                         .await
                         .map_err(|_| AuthError::DbTimeout)?

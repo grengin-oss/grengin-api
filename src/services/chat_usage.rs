@@ -218,6 +218,11 @@ impl TurnUsage {
         self.charge(self.finished_cost(&cost_of) + floor)
     }
 
+    // Finished rounds that no save has covered yet.
+    pub fn unrecorded_cost(&self, cost_of: impl Fn(&UsageTotals) -> Decimal) -> Decimal {
+        (self.finished_cost(&cost_of) - self.charged).max(Decimal::ZERO)
+    }
+
     pub fn cost_as(&self, end: TurnEnd, cost_of: impl Fn(&UsageTotals) -> Decimal) -> Decimal {
         self.finished_cost(&cost_of) + cost_of(&self.round.totals(end))
     }
@@ -300,6 +305,18 @@ mod tests {
             usage.checkpoint_cost(cost_of),
             Decimal::from(1_700 + 12_000)
         );
+    }
+
+    #[test]
+    fn only_spend_that_was_not_saved_yet_counts_as_unrecorded() {
+        let cost_of = |round: &UsageTotals| Decimal::from(round.input);
+        let mut usage = TurnUsage::new(0);
+        usage.record(Some(800), Some(0), None, None, None);
+        assert_eq!(usage.unrecorded_cost(cost_of), Decimal::ZERO);
+        usage.next_round(&[]);
+        assert_eq!(usage.unrecorded_cost(cost_of), Decimal::from(800));
+        usage.checkpoint_cost(cost_of);
+        assert_eq!(usage.unrecorded_cost(cost_of), Decimal::ZERO);
     }
 
     #[test]

@@ -260,7 +260,7 @@ pub async fn get_project_detail(
         fetch_counts(&[id], &app_state.database).await?;
     let sources = fetch_project_sources(id, &app_state.database).await?;
     let chats = fetch_project_chats(id, claims.user_id, &app_state.database).await?;
-    let mcp_servers = fetch_project_mcp_servers(id, &app_state.database).await?;
+    let mcp_servers = fetch_project_mcp_servers(id, claims.user_id, &app_state.database).await?;
 
     Ok((
         StatusCode::OK,
@@ -1268,7 +1268,7 @@ pub async fn list_project_mcp_servers(
 ) -> Result<(StatusCode, Json<Vec<ProjectMcpServerResponse>>), AuthError> {
     let project = get_project_or_404(id, &app_state.database).await?;
     ensure_project_read_access(claims.user_id, &project, &app_state.database).await?;
-    let result = fetch_project_mcp_servers(id, &app_state.database).await?;
+    let result = fetch_project_mcp_servers(id, claims.user_id, &app_state.database).await?;
     Ok((StatusCode::OK, Json(result)))
 }
 

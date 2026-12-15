@@ -9,7 +9,8 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
+use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -20,7 +21,10 @@ use crate::{
         embedding_configs, mcp_access_policies, mcp_connections, mcp_servers, mcp_tools, messages,
         notifications, role_prompts, roles, user_prompt_preferences, user_role_assignments, users,
     },
-    services::audit_logs::{AuditLogCreate, record_audit_log},
+    services::{
+        audit_logs::{AuditLogCreate, record_audit_log},
+        department_helpers::departments_base_select,
+    },
     state::SharedState,
 };
 
@@ -222,6 +226,16 @@ pub async fn audit_log_middleware(
     response
 }
 
+fn logged<T>(result: Result<T, DbErr>) -> Option<T> {
+    result
+        .inspect_err(|e| eprintln!("audit snapshot error: {e}"))
+        .ok()
+}
+
+fn snapshot<T: Serialize>(result: Result<Option<T>, DbErr>) -> Option<Value> {
+    logged(result)?.and_then(|model| serde_json::to_value(model).ok())
+}
+
 async fn fetch_snapshot(
     app_state: &SharedState,
     target: SnapshotTarget,
@@ -233,29 +247,26 @@ async fn fetch_snapshot(
         SnapshotTarget::None => None,
         SnapshotTarget::User => {
             let id = parse_uuid(resource_id)?;
-            users::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(users::Entity::find_by_id(id).one(db).await)
         }
         SnapshotTarget::Department => {
             let id = parse_uuid(resource_id)?;
-            departments::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(
+                departments_base_select()
+                    .filter(departments::Column::Id.eq(id))
+                    .into_json()
+                    .one(db)
+                    .await,
+            )
         }
         SnapshotTarget::DepartmentMembers => {
             let id = parse_uuid(resource_id)?;
-            let rows = users::Entity::find()
-                .filter(users::Column::DepartmentId.eq(id))
-                .all(db)
-                .await
-                .ok()?;
+            let rows = logged(
+                users::Entity::find()
+                    .filter(users::Column::DepartmentId.eq(id))
+                    .all(db)
+                    .await,
+            )?;
             Some(json!({
                 "count": rows.len(),
                 "items": rows
@@ -263,20 +274,16 @@ async fn fetch_snapshot(
         }
         SnapshotTarget::Role => {
             let id = parse_uuid(resource_id)?;
-            roles::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(roles::Entity::find_by_id(id).one(db).await)
         }
         SnapshotTarget::UserRolesByUser => {
             let id = parse_uuid(resource_id)?;
-            let rows = user_role_assignments::Entity::find()
-                .filter(user_role_assignments::Column::UserId.eq(id))
-                .all(db)
-                .await
-                .ok()?;
+            let rows = logged(
+                user_role_assignments::Entity::find()
+                    .filter(user_role_assignments::Column::UserId.eq(id))
+                    .all(db)
+                    .await,
+            )?;
             Some(json!({
                 "count": rows.len(),
                 "items": rows
@@ -284,98 +291,69 @@ async fn fetch_snapshot(
         }
         SnapshotTarget::SsoProvider => {
             let id = parse_uuid(resource_id)?;
-            crate::models::sso_providers::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(
+                crate::models::sso_providers::Entity::find_by_id(id)
+                    .one(db)
+                    .await,
+            )
         }
-        SnapshotTarget::BrandingSingleton => branding::Entity::find()
-            .order_by_desc(branding::Column::UpdatedAt)
-            .one(db)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|model| serde_json::to_value(model).ok()),
-        SnapshotTarget::EmbeddingConfigSingleton => embedding_configs::Entity::find()
-            .order_by_desc(embedding_configs::Column::UpdatedAt)
-            .one(db)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|model| serde_json::to_value(model).ok()),
+        SnapshotTarget::BrandingSingleton => snapshot(
+            branding::Entity::find()
+                .order_by_desc(branding::Column::UpdatedAt)
+                .one(db)
+                .await,
+        ),
+        SnapshotTarget::EmbeddingConfigSingleton => snapshot(
+            embedding_configs::Entity::find()
+                .order_by_desc(embedding_configs::Column::UpdatedAt)
+                .one(db)
+                .await,
+        ),
         SnapshotTarget::AiEngineByKey => {
             let key = resource_id?;
-            ai_engines::Entity::find()
-                .filter(ai_engines::Column::EngineKey.eq(key.to_string()))
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(
+                ai_engines::Entity::find()
+                    .filter(ai_engines::Column::EngineKey.eq(key.to_string()))
+                    .one(db)
+                    .await,
+            )
         }
         SnapshotTarget::Conversation => {
             let id = parse_uuid(resource_id)?;
-            conversations::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(conversations::Entity::find_by_id(id).one(db).await)
         }
         SnapshotTarget::Message => {
             let id = parse_uuid(resource_id)?;
-            messages::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(messages::Entity::find_by_id(id).one(db).await)
         }
         SnapshotTarget::Notification => {
             let id = parse_uuid(resource_id)?;
-            notifications::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(notifications::Entity::find_by_id(id).one(db).await)
         }
         SnapshotTarget::RolePrompt => {
             let id = parse_uuid(resource_id)?;
-            role_prompts::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(role_prompts::Entity::find_by_id(id).one(db).await)
         }
         SnapshotTarget::DepartmentPromptAssignment => {
             let id = parse_uuid(resource_id)?;
-            department_prompt_assignments::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(
+                department_prompt_assignments::Entity::find_by_id(id)
+                    .one(db)
+                    .await,
+            )
         }
         SnapshotTarget::McpServer => {
             let id = parse_uuid(resource_id)?;
-            mcp_servers::Entity::find_by_id(id)
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(mcp_servers::Entity::find_by_id(id).one(db).await)
         }
         SnapshotTarget::McpServerPolicies => {
             let id = parse_uuid(resource_id)?;
-            let rows = mcp_access_policies::Entity::find()
-                .filter(mcp_access_policies::Column::ServerId.eq(id))
-                .all(db)
-                .await
-                .ok()?;
+            let rows = logged(
+                mcp_access_policies::Entity::find()
+                    .filter(mcp_access_policies::Column::ServerId.eq(id))
+                    .all(db)
+                    .await,
+            )?;
             Some(json!({
                 "count": rows.len(),
                 "items": rows
@@ -383,11 +361,12 @@ async fn fetch_snapshot(
         }
         SnapshotTarget::McpToolPolicies => {
             let id = parse_uuid(resource_id)?;
-            let rows = mcp_access_policies::Entity::find()
-                .filter(mcp_access_policies::Column::ToolId.eq(id))
-                .all(db)
-                .await
-                .ok()?;
+            let rows = logged(
+                mcp_access_policies::Entity::find()
+                    .filter(mcp_access_policies::Column::ToolId.eq(id))
+                    .all(db)
+                    .await,
+            )?;
             Some(json!({
                 "count": rows.len(),
                 "items": rows
@@ -396,32 +375,31 @@ async fn fetch_snapshot(
         SnapshotTarget::McpConnectionByActorServer => {
             let id = parse_uuid(resource_id)?;
             let user_id = actor_user_id?;
-            mcp_connections::Entity::find()
-                .filter(mcp_connections::Column::ServerId.eq(id))
-                .filter(mcp_connections::Column::UserId.eq(user_id))
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(
+                mcp_connections::Entity::find()
+                    .filter(mcp_connections::Column::ServerId.eq(id))
+                    .filter(mcp_connections::Column::UserId.eq(user_id))
+                    .one(db)
+                    .await,
+            )
         }
         SnapshotTarget::UserPromptPreferenceByActor => {
             let user_id = actor_user_id?;
-            user_prompt_preferences::Entity::find()
-                .filter(user_prompt_preferences::Column::UserId.eq(user_id))
-                .one(db)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|model| serde_json::to_value(model).ok())
+            snapshot(
+                user_prompt_preferences::Entity::find()
+                    .filter(user_prompt_preferences::Column::UserId.eq(user_id))
+                    .one(db)
+                    .await,
+            )
         }
         SnapshotTarget::McpToolsByServer => {
             let id = parse_uuid(resource_id)?;
-            let rows = mcp_tools::Entity::find()
-                .filter(mcp_tools::Column::ServerId.eq(id))
-                .all(db)
-                .await
-                .ok()?;
+            let rows = logged(
+                mcp_tools::Entity::find()
+                    .filter(mcp_tools::Column::ServerId.eq(id))
+                    .all(db)
+                    .await,
+            )?;
             Some(json!({
                 "count": rows.len(),
                 "items": rows
@@ -1150,6 +1128,41 @@ mod tests {
         SnapshotContent, SnapshotTarget, redact_path_credentials, redact_query, redact_snapshots,
         resolve_audit_action, sanitize_value,
     };
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_department_snapshot_holds_its_settings() {
+        use crate::services::{
+            department_helpers::tests::security_test_settings, test_database::FreshDatabase,
+        };
+        use sea_orm::ConnectionTrait;
+        let fresh = FreshDatabase::create().await;
+        let id = uuid::Uuid::new_v4();
+        fresh
+            .db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO departments (id, name, description, path, depth, "budgetAllocated", "createdAt", "updatedAt")
+                     VALUES ('{id}', 'Sales', '', 'sales', 0, 25, now(), now())"#
+            ))
+            .await
+            .unwrap();
+        let state = crate::state::AppState::for_tests(
+            fresh.db.clone(),
+            security_test_settings("postgres://unused".into()),
+        );
+        let snapshot = super::fetch_snapshot(
+            &state,
+            SnapshotTarget::Department,
+            Some(&id.to_string()),
+            None,
+        )
+        .await
+        .expect("department snapshot");
+        assert_eq!(snapshot["name"], "Sales");
+        assert_eq!(snapshot["path"], "sales");
+        assert!(!snapshot["budgetAllocated"].is_null());
+        fresh.remove().await;
+    }
 
     #[test]
     fn share_tokens_are_redacted_from_paths_and_never_used_as_resource_ids() {

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     dto::{chat_stream::ResponseStopped, models::ModelInfo},
-    error::{AppError, ErrorDetailVariant, ErrorResponse},
+    error::{AppError, ChatStreamError, ErrorDetailVariant, ErrorResponse},
     models::{
         conversations,
         departments::ActionOnExceed,
@@ -109,18 +109,20 @@ pub fn department_budget_gate(
 pub async fn department_budget_status(
     db: &DatabaseConnection,
     department_id: Uuid,
+    pending: Decimal,
 ) -> Result<(DepartmentBudgetGate, Decimal, bool), AppError> {
-    let status = get_department_budget_status(db, department_id)
+    let status = get_department_budget_status(db, department_id, pending)
         .await
         .map_err(|e| {
             eprintln!("get department budget status error: {e}");
             AppError::DbTimeout
         })?;
-    Ok((
-        department_budget_gate(status.allocated, status.available, &status.action_on_exceed),
-        status.available,
-        status.allocated > Decimal::ZERO,
-    ))
+    let gate = if status.blocked_from_above {
+        DepartmentBudgetGate::Block
+    } else {
+        department_budget_gate(status.allocated, status.available, &status.action_on_exceed)
+    };
+    Ok((gate, status.available, status.allocated > Decimal::ZERO))
 }
 
 pub fn ensure_budget_pricing(
@@ -533,6 +535,22 @@ pub fn stop_reason_for_provider_error(error: &ProviderError) -> StopReason {
     }
 }
 
+pub fn access_refused_event_data(provider: &str, refusal: &AppError) -> String {
+    let response = match refusal {
+        AppError::DepartmentBudgetExceeded | AppError::DepartmentModelNotAllowed { .. } => {
+            ErrorResponse {
+                detail: ErrorDetailVariant::Rich(refusal.to_detail().1),
+            }
+        }
+        _ => ChatStreamError::ProviderError {
+            provider: provider.to_string(),
+            message: "Model access changed".into(),
+        }
+        .to_response(),
+    };
+    serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
+}
+
 pub fn response_stopped_event_data(message_id: Uuid, reason: StopReason) -> String {
     serde_json::to_string(&ResponseStopped {
         message_id,
@@ -542,7 +560,7 @@ pub fn response_stopped_event_data(message_id: Uuid, reason: StopReason) -> Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -833,7 +851,7 @@ mod tests {
         );
     }
 
-    fn model(engine: &str, key: &str, name: &str) -> ModelInfo {
+    pub(crate) fn model(engine: &str, key: &str, name: &str) -> ModelInfo {
         ModelInfo {
             starter: false,
             launch_date: None,

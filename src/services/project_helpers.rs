@@ -13,7 +13,7 @@ use crate::{
         project_sources::ProcessingStatus, projects, projects::ProjectVisibility, users,
         users::UserStatus,
     },
-    services::mcp_helpers::require_server_access,
+    services::{mcp_helpers::require_server_access, mcp_tools::usable_server_ids},
     state::SharedState,
 };
 use migration::extension::postgres::PgExpr;
@@ -463,8 +463,11 @@ pub fn is_valid_category(s: &str) -> bool {
     crate::models::projects::VALID_CATEGORIES.contains(&s)
 }
 
+// Team projects are read by people with different connector access, so each viewer sees only the
+// linked connectors they could use themselves.
 pub async fn fetch_project_mcp_servers(
     project_id: Uuid,
+    viewer_id: Uuid,
     db: &DatabaseConnection,
 ) -> Result<Vec<ProjectMcpServerResponse>, AuthError> {
     let rows = project_mcp_servers::Entity::find()
@@ -490,8 +493,14 @@ pub async fn fetch_project_mcp_servers(
             AuthError::DbTimeout
         })?;
 
-    let server_map: HashMap<Uuid, mcp_servers::Model> =
-        servers.into_iter().map(|s| (s.id, s)).collect();
+    let usable = usable_server_ids(db, viewer_id, &servers)
+        .await
+        .map_err(|_| AuthError::DbTimeout)?;
+    let server_map: HashMap<Uuid, mcp_servers::Model> = servers
+        .into_iter()
+        .filter(|server| usable.contains(&server.id))
+        .map(|server| (server.id, server))
+        .collect();
 
     Ok(rows
         .into_iter()

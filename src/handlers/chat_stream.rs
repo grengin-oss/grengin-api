@@ -41,11 +41,11 @@ use crate::{
             validate_turn_messages,
         },
         chat_stream_helpers::{
-            ContentCheckpoint, DepartmentBudgetGate, ToolRoundOutcome, deliver_reply,
-            department_budget_status, ensure_budget_pricing, ensure_model_whitelisted,
-            model_identifiers, next_tool_round, persistence_error_event_data, record_stop_reason,
-            refresh_spender_budget, response_stopped_event_data, stop_reason_for_provider_error,
-            with_stop_reason,
+            ContentCheckpoint, DepartmentBudgetGate, ToolRoundOutcome, access_refused_event_data,
+            deliver_reply, department_budget_status, ensure_budget_pricing,
+            ensure_model_whitelisted, model_identifiers, next_tool_round,
+            persistence_error_event_data, record_stop_reason, refresh_spender_budget,
+            response_stopped_event_data, stop_reason_for_provider_error, with_stop_reason,
         },
         chat_usage::{TurnEnd, TurnUsage, UsageTotals, with_usage_estimated},
         connector_tool_summary::{
@@ -82,7 +82,11 @@ use crate::{
         system_prompts,
     },
     services::{
-        image_gen_helpers::{ImageTokenRates, charge_failed_image, generate_and_save},
+        image_gen_helpers::{
+            ImageTokenRates, ImageTurn, charge_failed_image, generate_and_save,
+            requested_image_count,
+        },
+        llm_usage_gate::ensure_user_llm_still_allowed,
         model_pricing::ModelPricing,
         models_cache::get_model_info_cached,
     },
@@ -585,7 +589,7 @@ pub async fn handle_chat_stream(
 
         if let Some(department_id) = user.department_id {
             let (budget_gate, budget_available, configured) =
-                department_budget_status(&app_state.database, department_id).await?;
+                department_budget_status(&app_state.database, department_id, Decimal::ZERO).await?;
             budget_configured = configured;
             match budget_gate {
                 DepartmentBudgetGate::Open => {}
@@ -651,19 +655,25 @@ pub async fn handle_chat_stream(
     let catalog_model_supports_web_search = catalog_model
         .as_ref()
         .map(|model| model.supports_web_search);
-    let (input_rate, output_rate, max_output_tokens, is_image_gen, supports_multiple_images) =
+    let (max_output_tokens, is_image_gen) =
         match catalog_model.as_ref().or(plugin_model_info.as_ref()) {
             Some(model) => (
-                model.input_token_rate,
-                model.output_token_rate,
                 model.max_output_tokens,
                 model.model_type == ModelType::ImageGenerator,
-                model.supports_multiple_images,
             ),
-            None => (None, None, None, plugin_is_image_only, false),
+            None => (None, plugin_is_image_only),
         };
+    let image_count = if is_image_gen {
+        requested_image_count(
+            req.image_count,
+            catalog_model.as_ref(),
+            plugin_model_info.as_ref(),
+        )?
+    } else {
+        1
+    };
     let pricing = ModelPricing::of(catalog_model.as_ref().or(plugin_model_info.as_ref()));
-    let image_rates = ImageTokenRates::of(catalog_model.as_ref().or(plugin_model_info.as_ref()));
+    let image_rates = ImageTokenRates::of(catalog_model.as_ref(), plugin_model_info.as_ref());
     ensure_model_whitelisted(
         &app_state,
         &provider,
@@ -885,8 +895,7 @@ pub async fn handle_chat_stream(
                 metadata: metadata.clone(),
                 is_image_gen,
                 via_gateway,
-                input_rate,
-                output_rate,
+                pricing: pricing.clone(),
             },
         )
         .await?;
@@ -1216,19 +1225,17 @@ pub async fn handle_chat_stream(
     let feed = ReplyFeed::new_for_user(claims.user_id);
     let recorded_feed = feed.clone();
     let sse_stream = async_stream::try_stream! {
-       let check_access = || async {
+       let check_access = async |pending: Decimal| {
            if let Some(installation) = gateway_installation {
                let route = model_route(&app_state, GrenginEngine::KEY, &req.model_name).await?;
                if route.2 != Some(installation) || route.0 != provider || route.1 != model_name {
                    return Err(AppError::LlmProviderDisabledByAdmin { provider: GrenginEngine::KEY.into() });
                }
-               crate::services::llm_usage_gate::ensure_user_llm_allowed(&app_state, claims.user_id, &provider, &model_name).await?;
            }
-           Ok::<(), AppError>(())
+           ensure_user_llm_still_allowed(&app_state, claims.user_id, &provider, &model_name, pending).await
        };
-       if check_access().await.is_err() {
-           let error = ChatStreamError::ProviderError { provider: provider.clone(), message: "Model access changed".into() };
-           yield Event::default().event(ChatStreamEvents::AiError.to_string()).data(serde_json::to_string(&error.to_response()).unwrap_or_default());
+       if let Err(refusal) = check_access(Decimal::ZERO).await {
+           yield Event::default().event(ChatStreamEvents::AiError.to_string()).data(access_refused_event_data(&provider, &refusal));
            yield Event::default().event(ChatStreamEvents::Done.to_string()).data("{}");
            return;
        }
@@ -1303,9 +1310,13 @@ pub async fn handle_chat_stream(
         if is_image_gen {
             let img_message_id = Uuid::new_v4();
             let now = Utc::now();
-            let count = if supports_multiple_images { req.image_count.unwrap_or(1).max(1) } else { 1 };
-            match generate_and_save(&app_state, claims.user_id, provider_config.as_ref(), &provider, &model_name, &image_prompt, &input_image_file_ids, count).await {
-                Ok((generated, image_tokens)) => {
+            match generate_and_save(&app_state, claims.user_id, edit_in_progress.as_ref(), provider_config.as_ref(), &provider, &model_name, &image_prompt, &input_image_file_ids, image_count).await {
+                Ok(ImageTurn::Superseded) => {
+                    yield Event::default()
+                        .event(ChatStreamEvents::ResponseStopped.to_string())
+                        .data(response_stopped_event_data(img_message_id, StopReason::UserEdited));
+                }
+                Ok(ImageTurn::Generated(generated, image_tokens)) => {
                     let files_meta: Vec<serde_json::Value> = generated.iter().map(|image| {
                         let ext = if image.content_type == "image/png" { "png" } else { "webp" };
                         let file_id = image.file_id;
@@ -2502,20 +2513,30 @@ pub async fn handle_chat_stream(
                    match results {
                        Some(results) => {
                            usage.next_round(&results);
+                           let unrecorded = usage.unrecorded_cost(cost_of);
                            let continuation = tokio::select! {
                                biased;
                                _ = cancel_handle.cancelled() => continue,
                                next = async {
-                                   check_access().await.map_err(|_| llm_plugin::ProviderError::Configuration("model access changed".into()))?;
-                                   provider_session.continue_with_tools(results).await
+                                   check_access(unrecorded).await?;
+                                   Ok::<_, AppError>(provider_session.continue_with_tools(results).await)
                                } => next,
                            };
                            match continuation {
-                               Ok(stream) => {
+                               Ok(Ok(stream)) => {
                                    event_source = plugin_event_stream(stream);
                                    continue;
                                }
-                               Err(error) => {
+                               Err(refusal) => {
+                                   usage.round_refused();
+                                   yield Event::default()
+                                       .event(ChatStreamEvents::AiError.to_string())
+                                       .data(access_refused_event_data(&provider, &refusal));
+                                   stop_reason = Some(StopReason::ProviderError);
+                                   turn_failed = true;
+                                   stream_finished = true;
+                               }
+                               Ok(Err(error)) => {
                                    usage.round_refused();
                                    eprintln!(
                                        "provider continuation failed: {}",

@@ -164,6 +164,16 @@ impl EditInProgress {
         Ok(conversation.is_some_and(|row| self.holds_claim(row.edit_claim)))
     }
 
+    // Whether a newer edit has already taken over, so this one's reply would never be shown.
+    pub async fn is_superseded(&self, db: &DatabaseConnection) -> Result<bool, AppError> {
+        let latest_claim = conversations::Entity::find_by_id(self.conversation_id)
+            .one(db)
+            .await
+            .map_err(|_| AppError::DbTimeout)?
+            .and_then(|conversation| conversation.edit_claim);
+        Ok(latest_claim.is_some_and(|claim| claim > self.request))
+    }
+
     // The new version shares the edited message's parent, which makes the two siblings.
     pub fn parent_id(&self) -> Option<Uuid> {
         self.parent_id
@@ -315,7 +325,7 @@ async fn find_message_in_conversation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -356,7 +366,7 @@ mod tests {
         update.clone().build(DbBackend::Postgres).to_string()
     }
 
-    fn edit_in_progress(conversation_id: Uuid) -> EditInProgress {
+    pub(crate) fn edit_in_progress(conversation_id: Uuid) -> EditInProgress {
         EditInProgress {
             conversation_id,
             history_cutoff: Utc::now(),
