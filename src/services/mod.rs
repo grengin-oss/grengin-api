@@ -29,6 +29,8 @@ pub mod chat_stream_helpers;
 pub mod chat_usage;
 pub mod client_ip;
 pub mod connector_broker;
+#[cfg(test)]
+mod connector_access_tests;
 pub mod connector_console_helpers;
 pub mod connector_limits;
 pub mod connector_tool_summary;
@@ -62,6 +64,7 @@ pub mod mcp_oauth;
 pub mod mcp_plugin_config;
 pub mod mcp_plugin_helpers;
 pub mod mcp_service;
+pub mod mcp_tool_sync;
 pub mod mcp_tools;
 pub mod me_helpers;
 pub mod me_skills_helpers;

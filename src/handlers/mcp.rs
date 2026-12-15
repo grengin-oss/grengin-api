@@ -9,10 +9,7 @@ use axum::{
 };
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
-};
-use serde_json::json;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -51,12 +48,13 @@ use crate::{
     services::mcp_catalog_helpers::*,
     services::mcp_helpers::{
         authorize_user_mcp_connection, build_access_rule_dtos, complete_oauth_authorization,
-        encrypt_db_url_in_config, resolve_mcp_oauth_token, set_tool_details, to_server_dto,
-        to_tool_dto, upsert_connection,
+        encrypt_db_url_in_config, resolve_mcp_oauth_token, to_server_dto, to_tool_dto,
+        upsert_connection,
     },
     services::mcp_plugin_helpers::SaveOrigin,
     services::mcp_service::{map_mcp_access_error, resolve_server_connected},
-    services::mcp_tools::{filter_tools_for_user, sanitize_tool_name},
+    services::mcp_tool_sync::store_offered_tools,
+    services::mcp_tools::filter_tools_for_user,
     state::SharedState,
 };
 
@@ -510,110 +508,9 @@ pub async fn sync_mcp_server_tools(
             AuthError::ServiceTemporarilyUnavailable
         })?;
 
-    let existing_tools = mcp_tools::Entity::find()
-        .filter(mcp_tools::Column::ServerId.eq(server_id))
-        .all(&state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("mcp tools lookup error: {e}");
-            AuthError::DbTimeout
-        })?;
-
-    let mut existing_by_name: HashMap<String, mcp_tools::Model> = existing_tools
-        .into_iter()
-        .map(|tool| (tool.original_name.clone(), tool))
-        .collect();
-
-    let mut tools_added = 0;
-    let mut tools_updated = 0;
-    let mut tools_removed = 0;
-
-    for tool in tools {
-        let original_name = tool.name.to_string();
-        let sanitized_name = sanitize_tool_name(tool.name.as_ref());
-        let input_schema = serde_json::to_value(&tool.input_schema).unwrap_or_else(|_| json!({}));
-        let parameters = input_schema.clone();
-
-        if let Some(existing) = existing_by_name.remove(&original_name) {
-            let inherit_from_server = existing.inherit_access_from_server;
-            let mut active: mcp_tools::ActiveModel = existing.into();
-            active.name = Set(sanitized_name);
-            active.description = Set(tool.description.as_ref().map(|d| d.to_string()));
-            active.input_schema = Set(input_schema);
-            active.parameters = Set(parameters);
-            active.enabled = Set(true);
-            set_tool_details(&mut active, &tool);
-            active.inherit_access_from_server = Set(inherit_from_server);
-            active.last_synced_at = Set(Some(Utc::now()));
-            active.updated_at = Set(Utc::now());
-            if let Err(e) = active.update(&state.database).await {
-                eprintln!("mcp tool update error: {e}");
-            } else {
-                tools_updated += 1;
-            }
-        } else {
-            let mut model = mcp_tools::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                server_id: Set(server_id),
-                server_name: Set(server.name.clone()),
-                name: Set(sanitized_name),
-                original_name: Set(original_name),
-                description: Set(tool.description.as_ref().map(|d| d.to_string())),
-                input_schema: Set(input_schema),
-                parameters: Set(parameters),
-                enabled: Set(true),
-                inherit_access_from_server: Set(true),
-                last_synced_at: Set(Some(Utc::now())),
-                created_at: Set(Utc::now()),
-                updated_at: Set(Utc::now()),
-                ..Default::default()
-            };
-            set_tool_details(&mut model, &tool);
-            if let Err(e) = model.insert(&state.database).await {
-                eprintln!("mcp tool insert error: {e}");
-            } else {
-                tools_added += 1;
-            }
-        }
-    }
-
-    for (_, tool) in existing_by_name.into_iter() {
-        if tool.enabled {
-            tools_removed += 1;
-        }
-        let mut active: mcp_tools::ActiveModel = tool.into();
-        active.enabled = Set(false);
-        active.last_synced_at = Set(Some(Utc::now()));
-        active.updated_at = Set(Utc::now());
-        if let Err(e) = active.update(&state.database).await {
-            eprintln!("mcp tool disable error: {e}");
-        }
-    }
-
-    let total_tools = mcp_tools::Entity::find()
-        .filter(mcp_tools::Column::ServerId.eq(server_id))
-        .filter(mcp_tools::Column::Enabled.eq(true))
-        .count(&state.database)
-        .await
-        .unwrap_or(0) as i32;
-
-    let mut server_active: mcp_servers::ActiveModel = server.into();
-    server_active.tool_count = Set(total_tools);
-    server_active.last_synced_at = Set(Some(Utc::now()));
-    server_active.status = Set(Some("connected".into()));
-    server_active.status_message = Set(None);
-    server_active.last_connected_at = Set(Some(Utc::now()));
-    let _ = server_active.update(&state.database).await;
-
-    Ok(Json(McpSyncResult {
-        success: true,
-        tools_added: Some(tools_added),
-        tools_updated: Some(tools_updated),
-        tools_removed: Some(tools_removed),
-        total_tools: Some(total_tools),
-        synced_at: Some(Utc::now()),
-        error: None,
-    }))
+    Ok(Json(
+        store_offered_tools(&state.database, server_id, tools).await?,
+    ))
 }
 
 #[utoipa::path(

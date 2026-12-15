@@ -129,6 +129,14 @@ impl ConnectionSummary {
     }
 }
 
+// These sign-ins are stored in `connectors`, not `mcp_connections`. Their expiry is the current
+// access token's: the broker renews it and reports `expired` in the status when it can't.
+fn signs_in_through_broker(server: &mcp_servers::Model) -> bool {
+    ["grengin_connector_key", "oauth_broker"]
+        .iter()
+        .any(|key| server.connection_config.get(key).is_some())
+}
+
 pub fn connection_state(
     connected: bool,
     has_token: bool,
@@ -290,11 +298,7 @@ impl<'a> ConnectorConsoleService<'a> {
         if users.is_empty() {
             return Ok(Vec::new());
         }
-        if server
-            .connection_config
-            .get("grengin_connector_key")
-            .is_some()
-        {
+        if signs_in_through_broker(server) {
             #[derive(FromQueryResult)]
             struct BrokerRow {
                 #[sea_orm(from_alias = "userId")]
@@ -326,7 +330,7 @@ impl<'a> ConnectorConsoleService<'a> {
                     connected_at: row.connected_at,
                     expires_at: row.expires_at,
                     has_token: true,
-                    can_refresh: false,
+                    can_refresh: true,
                 })
                 .collect());
         }
@@ -374,21 +378,12 @@ impl<'a> ConnectorConsoleService<'a> {
             .count(&self.state.database)
             .await
             .map_err(database_error)?;
-        if server
-            .connection_config
-            .get("grengin_connector_key")
-            .is_some()
-        {
+        if signs_in_through_broker(server) {
             let connected_ids = connectors::Entity::find()
                 .select_only()
                 .column(connectors::Column::UserId)
                 .filter(connectors::Column::ServerId.eq(server.id))
                 .filter(connectors::Column::Status.eq(connectors::ConnectorStatus::Connected))
-                .filter(
-                    Condition::any()
-                        .add(connectors::Column::ExpiresAt.is_null())
-                        .add(connectors::Column::ExpiresAt.gt(now)),
-                )
                 .into_query();
             let connected = active
                 .filter(users::Column::Id.in_subquery(connected_ids))
@@ -644,6 +639,7 @@ impl<'a> ConnectorConsoleService<'a> {
             .ok_or(AuthError::ResourceNotFound)?;
         let mut update: mcp_tools::ActiveModel = tool.into();
         update.enabled = Set(request.enabled);
+        update.withdrawn_at = Set(None);
         update.updated_at = Set(Utc::now());
         let saved = update.update(&tx).await.map_err(database_error)?;
         record_auth_event(
@@ -749,6 +745,7 @@ mod tests {
             output_schema: None,
             inherit_access_from_server: true,
             last_synced_at: None,
+            withdrawn_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

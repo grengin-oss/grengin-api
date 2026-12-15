@@ -477,6 +477,31 @@ pub async fn resolve_listing_access(
     })
 }
 
+// A grant on a single tool makes its server usable too: that tool may need the user's own account.
+pub async fn usable_server_ids(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    servers: &[mcp_servers::Model],
+) -> Result<HashSet<Uuid>, AppError> {
+    let tools = mcp_tools::Entity::find()
+        .filter(mcp_tools::Column::ServerId.is_in(servers.iter().map(|server| server.id)))
+        .filter(mcp_tools::Column::Enabled.eq(true))
+        .all(db)
+        .await
+        .map_err(|e| {
+            eprintln!("mcp tools fetch error: {e}");
+            AppError::DbTimeout
+        })?;
+    let access = resolve_listing_access(db, user_id, servers, tools).await?;
+    Ok(access
+        .server_access
+        .iter()
+        .filter(|(_, access)| access.permission != mcp_access_policies::McpPermission::Denied)
+        .map(|(id, _)| *id)
+        .chain(access.tools.iter().map(|tool| tool.server_id))
+        .collect())
+}
+
 pub async fn load_mcp_tools(
     state: &SharedState,
     user_id: Uuid,
@@ -492,6 +517,7 @@ pub async fn load_mcp_tools(
 
     let servers = mcp_servers::Entity::find()
         .filter(mcp_servers::Column::Id.is_in(selected_server_ids.to_vec()))
+        .filter(mcp_servers::Column::Enabled.eq(true))
         .all(&state.database)
         .await
         .map_err(|e| {
