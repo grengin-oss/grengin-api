@@ -63,6 +63,7 @@ pub mod mcp_plugin_config;
 pub mod mcp_plugin_helpers;
 pub mod mcp_service;
 pub mod mcp_tools;
+pub mod mcp_viewer;
 pub mod me_helpers;
 pub mod me_skills_helpers;
 pub mod message_branches;
@@ -111,3 +112,4 @@ pub mod system_prompts;
 pub mod task_models;
 #[cfg(test)]
 pub mod test_database;
+pub mod visible_departments;
