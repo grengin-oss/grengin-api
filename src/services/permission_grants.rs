@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QuerySelect,
-    RelationTrait, sea_query::Expr,
+    ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
+    sea_query::Expr,
 };
 use uuid::Uuid;
 
@@ -93,7 +93,7 @@ impl PermissionGrants {
         }
     }
 
-    pub async fn load(db: &DatabaseConnection, user_id: Uuid) -> Result<Self, AuthError> {
+    pub async fn load<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<Self, AuthError> {
         let roles = user_role_assignments::Entity::find()
             .select_only()
             .column_as(roles::Column::Name, "role_name")
@@ -202,8 +202,8 @@ impl PermissionGrants {
     }
 }
 
-pub async fn load_department_paths(
-    db: &DatabaseConnection,
+pub async fn load_department_paths<C: ConnectionTrait>(
+    db: &C,
     department_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, String>, AuthError> {
     if department_ids.is_empty() {
@@ -225,8 +225,8 @@ pub async fn load_department_paths(
     Ok(rows.into_iter().collect())
 }
 
-pub async fn load_department_path(
-    db: &DatabaseConnection,
+pub async fn load_department_path<C: ConnectionTrait>(
+    db: &C,
     department_id: Option<Uuid>,
 ) -> Result<Option<String>, AuthError> {
     let Some(department_id) = department_id else {
@@ -239,8 +239,8 @@ pub async fn load_department_path(
         .ok_or(AuthError::ResourceNotFound)
 }
 
-pub async fn load_user_department_paths(
-    db: &DatabaseConnection,
+pub async fn load_user_department_paths<C: ConnectionTrait>(
+    db: &C,
     user_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Option<String>>, AuthError> {
     if user_ids.is_empty() {

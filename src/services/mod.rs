@@ -92,6 +92,7 @@ pub mod reconfigure;
 pub mod reply_feed;
 pub mod reply_ledger;
 pub mod role_assignment;
+pub mod role_definitions;
 pub mod safe_egress;
 pub mod search;
 pub mod share_access;

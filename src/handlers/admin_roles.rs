@@ -24,21 +24,20 @@ use crate::{
         },
     },
     dto::admin_roles::{
-        PermissionDto, PermissionsResponse, RoleAssignmentPayload, RoleCreatedPayload,
-        RoleDeletedPayload, RoleDto, RolePermissionRow, RoleRequest, RoleUpdateRequest,
-        RoleUpdatedPayload, RoleUserCountRow, RolesResponse, UserRoleAssignmentDto,
-        UserRoleAssignmentInput, UserRoleAssignmentsResponse,
+        PermissionDto, PermissionsResponse, RoleAssignmentPayload, RoleCreatedPayload, RoleDto,
+        RolePermissionRow, RoleRequest, RoleUpdateRequest, RoleUserCountRow, RolesResponse,
+        UserRoleAssignmentDto, UserRoleAssignmentInput, UserRoleAssignmentsResponse,
     },
     models::{permissions, role_permissions, roles, user_role_assignments},
     services::{
         auth_audit::record_required_auth_event,
         authorization::{AuthorizationService, PermissionScopeMode},
         role_assignment::{
-            SuperAdminLoss, added_permissions, ensure_active_super_admin_remains,
+            SuperAdminLoss, changed_permissions, ensure_active_super_admin_remains,
             ensure_role_assignment_allowed, ensure_role_definition_allowed,
-            ensure_role_grant_allowed, ensure_role_holder_change_allowed,
-            load_role_permission_keys, resolve_permission_ids,
+            ensure_role_grant_allowed, ensure_role_holder_change_allowed, resolve_permission_ids,
         },
+        role_definitions,
     },
     state::SharedState,
 };
@@ -236,7 +235,7 @@ pub async fn create_role(
         &app_state.database,
         claims.user_id,
         None,
-        &added_permissions(&[], &req.permissions),
+        &changed_permissions(&[], &req.permissions),
     )
     .await?;
 
@@ -433,153 +432,9 @@ pub async fn update_role(
         )
         .await?;
 
-    let role = roles::Entity::find_by_id(role_id)
-        .one(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("role lookup error: {e}");
-            AuthError::DbTimeout
-        })?
-        .ok_or(AuthError::ResourceNotFound)?;
-
-    if role.is_system {
-        return Err(AuthError::PermissionDenied);
-    }
-
-    let RoleUpdateRequest { name, permissions } = req;
-    let resolved = match &permissions {
-        Some(permission_keys) => {
-            let existing = load_role_permission_keys(&app_state.database, role_id).await?;
-            ensure_role_definition_allowed(
-                &app_state.database,
-                claims.user_id,
-                Some(role_id),
-                &added_permissions(&existing, permission_keys),
-            )
-            .await?;
-            Some(resolve_permission_ids(&app_state.database, permission_keys).await?)
-        }
-        None => None,
-    };
-    let mut role_active: roles::ActiveModel = role.clone().into();
-    if let Some(name) = &name {
-        role_active.name = Set(name.clone());
-    }
-    role_active.updated_at = Set(Utc::now());
-    let txn = app_state.database.begin().await.map_err(|e| {
-        eprintln!("role update transaction error: {e}");
-        AuthError::DbTimeout
-    })?;
-    role_active.update(&txn).await.map_err(|e| {
-        eprintln!("role update error: {e}");
-        AuthError::DbTimeout
-    })?;
-
-    let permissions_list: Vec<String>;
-    let permissions_changed = resolved.is_some();
-
-    if let Some(resolved) = resolved {
-        role_permissions::Entity::delete_many()
-            .filter(role_permissions::Column::RoleId.eq(role_id))
-            .exec(&txn)
-            .await
-            .map_err(|e| {
-                eprintln!("role permissions delete error: {e}");
-                AuthError::DbTimeout
-            })?;
-
-        let (permission_keys, permission_ids): (Vec<String>, Vec<Uuid>) =
-            resolved.into_iter().unzip();
-        let inserts: Vec<role_permissions::ActiveModel> = permission_ids
-            .into_iter()
-            .map(|permission_id| role_permissions::ActiveModel {
-                role_id: Set(role_id),
-                permission_id: Set(permission_id),
-            })
-            .collect();
-        if !inserts.is_empty() {
-            role_permissions::Entity::insert_many(inserts)
-                .exec(&txn)
-                .await
-                .map_err(|e| {
-                    eprintln!("role permissions insert error: {e}");
-                    AuthError::DbTimeout
-                })?;
-        }
-        permissions_list = permission_keys;
-    } else {
-        let permission_rows = role_permissions::Entity::find()
-            .select_only()
-            .column_as(permissions::Column::Domain, "domain")
-            .column_as(permissions::Column::Action, "action")
-            .join(
-                JoinType::InnerJoin,
-                role_permissions::Relation::Permissions.def(),
-            )
-            .filter(role_permissions::Column::RoleId.eq(role_id))
-            .into_tuple::<(String, String)>()
-            .all(&txn)
-            .await
-            .map_err(|e| {
-                eprintln!("role permissions lookup error: {e}");
-                AuthError::DbTimeout
-            })?;
-
-        permissions_list = permission_rows
-            .into_iter()
-            .map(|(domain, action)| format!("{}:{}", domain, action))
-            .collect();
-    }
-
-    let response_name = name.clone().unwrap_or(role.name.clone());
-    record_required_auth_event(
-        &txn,
-        "auth.role_updated",
-        Some(claims.user_id),
-        RoleUpdatedPayload {
-            role_id,
-            name: name.clone(),
-            permissions: permissions_list.clone(),
-        },
-    )
-    .await?;
-    txn.commit().await.map_err(|e| {
-        eprintln!("role update commit error: {e}");
-        AuthError::DbTimeout
-    })?;
-    if permissions_changed {
-        let _ = authz
-            .recompute_effective_permissions_for_role(role_id)
-            .await;
-    }
-
-    let user_count = user_role_assignments::Entity::find()
-        .select_only()
-        .column_as(
-            Expr::col(user_role_assignments::Column::UserId).count_distinct(),
-            "user_count",
-        )
-        .filter(user_role_assignments::Column::RoleId.eq(role_id))
-        .into_tuple::<i64>()
-        .one(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("role assignment count error: {e}");
-            AuthError::DbTimeout
-        })?
-        .unwrap_or(0)
-        .max(0) as u64;
-
-    Ok((
-        StatusCode::OK,
-        Json(RoleDto {
-            id: role_id,
-            name: response_name,
-            is_system: role.is_system,
-            permissions: permissions_list,
-            user_count,
-        }),
-    ))
+    let role =
+        role_definitions::update_role(&app_state.database, claims.user_id, role_id, req).await?;
+    Ok((StatusCode::OK, Json(role)))
 }
 
 #[utoipa::path(
@@ -613,61 +468,7 @@ pub async fn delete_role(
         )
         .await?;
 
-    let role = roles::Entity::find_by_id(role_id)
-        .one(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("role lookup error: {e}");
-            AuthError::DbTimeout
-        })?
-        .ok_or(AuthError::ResourceNotFound)?;
-
-    if role.is_system {
-        return Err(AuthError::PermissionDenied);
-    }
-
-    let assigned_users = user_role_assignments::Entity::find()
-        .select_only()
-        .column(user_role_assignments::Column::UserId)
-        .filter(user_role_assignments::Column::RoleId.eq(role_id))
-        .into_tuple::<Uuid>()
-        .all(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("role assignment lookup error: {e}");
-            AuthError::DbTimeout
-        })?;
-
-    let txn = app_state.database.begin().await.map_err(|e| {
-        eprintln!("role delete transaction error: {e}");
-        AuthError::DbTimeout
-    })?;
-    roles::Entity::delete_by_id(role_id)
-        .exec(&txn)
-        .await
-        .map_err(|e| {
-            eprintln!("role delete error: {e}");
-            AuthError::DbTimeout
-        })?;
-    record_required_auth_event(
-        &txn,
-        "auth.role_deleted",
-        Some(claims.user_id),
-        RoleDeletedPayload {
-            role_id,
-            name: role.name.clone(),
-        },
-    )
-    .await?;
-    txn.commit().await.map_err(|e| {
-        eprintln!("role delete commit error: {e}");
-        AuthError::DbTimeout
-    })?;
-
-    let _ = authz
-        .recompute_effective_permissions_for_users(&assigned_users)
-        .await;
-
+    role_definitions::delete_role(&app_state.database, claims.user_id, role_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
