@@ -943,25 +943,23 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires the disposable connectors regression database"]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
     async fn connector_migration_round_trip() {
         use migration::MigratorTrait;
-        let raw =
-            std::env::var("GRENGIN_CONNECTOR_TEST_DATABASE_URL").expect("test database required");
-        let url = url::Url::parse(&raw).unwrap();
-        assert_eq!(url.host_str(), Some("127.0.0.1"));
-        assert_eq!(url.path(), "/grengin_connectors_test");
-        let db = sea_orm::Database::connect(&raw).await.unwrap();
-        migration::Migrator::up(&db, None).await.unwrap();
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
-        assert!(connectors::Entity::find().all(&db).await.is_err());
-        migration::Migrator::up(&db, None).await.unwrap();
-        assert!(
-            connectors::Entity::find()
-                .all(&db)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        let fresh = crate::services::test_database::FreshDatabase::create().await;
+        let db = &fresh.db;
+        let migrations = migration::Migrator::migrations();
+        let creates_connectors = migrations
+            .iter()
+            .position(|migration| migration.name() == "m20261028_000001_create_connectors")
+            .expect("the connectors migration stays registered");
+        let through_connectors = (migrations.len() - creates_connectors) as u32;
+        migration::Migrator::down(db, Some(through_connectors))
+            .await
+            .unwrap();
+        assert!(connectors::Entity::find().all(db).await.is_err());
+        migration::Migrator::up(db, None).await.unwrap();
+        assert!(connectors::Entity::find().all(db).await.unwrap().is_empty());
+        fresh.remove().await;
     }
 }
