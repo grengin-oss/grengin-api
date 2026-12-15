@@ -17,6 +17,7 @@ use crate::{
     },
     services::{
         file_storage::{FileWrite, StorageCategory, read_model_bytes, store_file_bytes},
+        message_helpers::EditInProgress,
         model_pricing::wallet_cost,
         reply_ledger::charge_unsaved_reply,
     },
@@ -70,11 +71,12 @@ pub struct ImageTokens {
 }
 
 impl ImageTokens {
-    // Some providers, and every plugin that returns the image as raw bytes, report no usage. Those
-    // images are charged by the model's price per image.
+    // Some providers, and every plugin that returns the image as raw bytes, report no usage, and
+    // some report only what went in. Images without output usage are charged by the model's price
+    // per image, on top of any input that was reported.
     fn of_response(usage: Option<&llm_plugin::TokenUsage>, images: usize) -> Self {
         let tokens = usage.map(Self::from_usage).unwrap_or_default();
-        if tokens != Self::default() {
+        if tokens.output > 0 || tokens.image_output > 0 {
             return tokens;
         }
         Self {
@@ -197,20 +199,36 @@ impl From<anyhow::Error> for ImageGenFailure {
     }
 }
 
+pub enum ImageTurn {
+    Generated(Vec<SavedImage>, ImageTokens),
+    // A newer edit of the same message took over before the provider was called.
+    Superseded,
+}
+
 pub async fn generate_and_save(
     app_state: &SharedState,
     user_id: Uuid,
+    edit: Option<&EditInProgress>,
     provider: &dyn llm_plugin::ProviderPlugin,
     provider_key: &str,
     model: &str,
     prompt: &str,
     input_file_ids: &[Uuid],
     count: u8,
-) -> Result<(Vec<SavedImage>, ImageTokens), ImageGenFailure> {
+) -> Result<ImageTurn, ImageGenFailure> {
     let input_images = load_input_images(app_state, user_id, input_file_ids).await?;
     let generator = provider
         .images()
         .ok_or_else(|| anyhow!("provider does not support image generation: {provider_key}"))?;
+    // The call is paid for, so an edit that can't be confirmed as the latest one doesn't make it.
+    if let Some(edit) = edit
+        && edit
+            .is_superseded(&app_state.database)
+            .await
+            .map_err(|_| anyhow!("could not check whether this edit is still the latest one"))?
+    {
+        return Ok(ImageTurn::Superseded);
+    }
     let response = generator
         .generate(llm_plugin::ImageRequest {
             model: llm_plugin::ModelId::new(model),
@@ -271,7 +289,7 @@ pub async fn generate_and_save(
             content_type: result.media_type,
         });
     }
-    Ok((saved, tokens))
+    Ok(ImageTurn::Generated(saved, tokens))
 }
 
 // Records the spend of an image request that produced no message, as the wallet charged it.
@@ -335,6 +353,7 @@ fn can_use_input_image(file: &files::Model, user_id: Uuid) -> bool {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn usd(value: &str) -> Decimal {
         Decimal::from_str_exact(value).unwrap()
@@ -448,6 +467,16 @@ mod tests {
             usd("0.032")
         );
         assert_eq!(silent.cost(ImageTokenRates::default()), Decimal::ZERO);
+        let input_only = llm_plugin::TokenUsage {
+            input_tokens: Some(200),
+            output_tokens: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            ImageTokens::of_response(Some(&input_only), 2).cost(GPT_IMAGE_1_5),
+            usd("0.081"),
+            "200 input tokens and two images at the flat price"
+        );
     }
 
     #[test]
@@ -530,5 +559,102 @@ mod tests {
             &stored_file(owner, FileUploadStatus::Deleted),
             owner
         ));
+    }
+
+    struct CountingImages {
+        descriptor: llm_plugin::ProviderDescriptor,
+        calls: AtomicUsize,
+    }
+
+    impl CountingImages {
+        fn new() -> Self {
+            Self {
+                descriptor: llm_plugin::ProviderDescriptor {
+                    id: llm_plugin::ProviderId::new("acme"),
+                    version: "1".to_string(),
+                    name: "Acme".to_string(),
+                    capabilities: Default::default(),
+                },
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl llm_plugin::ProviderPlugin for CountingImages {
+        fn descriptor(&self) -> &llm_plugin::ProviderDescriptor {
+            &self.descriptor
+        }
+
+        fn chat(&self) -> Option<&dyn llm_plugin::ChatProvider> {
+            None
+        }
+
+        fn embeddings(&self) -> Option<&dyn llm_plugin::EmbeddingProvider> {
+            None
+        }
+
+        fn images(&self) -> Option<&dyn llm_plugin::ImageProvider> {
+            Some(self)
+        }
+
+        fn models(&self) -> Option<&dyn llm_plugin::ModelProvider> {
+            None
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl llm_plugin::ImageProvider for CountingImages {
+        async fn generate(
+            &self,
+            _request: llm_plugin::ImageRequest,
+        ) -> Result<llm_plugin::ImageResult, llm_plugin::ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(llm_plugin::ImageResult {
+                images: Vec::new(),
+                usage: None,
+            })
+        }
+    }
+
+    // Nothing listens on this port, so every query fails.
+    async fn unreachable_database() -> sea_orm::DatabaseConnection {
+        let mut options = sea_orm::ConnectOptions::new("postgres://nobody@127.0.0.1:1/none");
+        options
+            .connect_lazy(true)
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .sqlx_logging(false);
+        sea_orm::Database::connect(options)
+            .await
+            .expect("lazy pool")
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_cannot_be_checked_never_reaches_the_provider() {
+        let state = crate::state::AppState::for_tests(
+            unreachable_database().await,
+            crate::services::department_helpers::tests::security_test_settings(
+                "postgres://unused".into(),
+            ),
+        );
+        let edit = crate::services::message_helpers::tests::edit_in_progress(Uuid::new_v4());
+        let provider = CountingImages::new();
+        let generate = |edit| {
+            generate_and_save(
+                &state,
+                Uuid::nil(),
+                edit,
+                &provider,
+                "acme",
+                "m",
+                "a cat",
+                &[],
+                1,
+            )
+        };
+        let failure = generate(Some(&edit)).await.err().expect("refused");
+        assert!(failure.billed.is_none());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert!(generate(None).await.is_ok());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 }

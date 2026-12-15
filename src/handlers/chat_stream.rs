@@ -83,7 +83,8 @@ use crate::{
     },
     services::{
         image_gen_helpers::{
-            ImageTokenRates, charge_failed_image, generate_and_save, requested_image_count,
+            ImageTokenRates, ImageTurn, charge_failed_image, generate_and_save,
+            requested_image_count,
         },
         llm_usage_gate::ensure_user_llm_still_allowed,
         model_pricing::ModelPricing,
@@ -1309,17 +1310,13 @@ pub async fn handle_chat_stream(
         if is_image_gen {
             let img_message_id = Uuid::new_v4();
             let now = Utc::now();
-            if let Some(edit) = &edit_in_progress
-                && edit.is_superseded(&app_state.database).await.unwrap_or(false)
-            {
-                yield Event::default()
-                    .event(ChatStreamEvents::ResponseStopped.to_string())
-                    .data(response_stopped_event_data(img_message_id, StopReason::UserEdited));
-                yield Event::default().event(ChatStreamEvents::Done.to_string()).data("{}");
-                return;
-            }
-            match generate_and_save(&app_state, claims.user_id, provider_config.as_ref(), &provider, &model_name, &image_prompt, &input_image_file_ids, image_count).await {
-                Ok((generated, image_tokens)) => {
+            match generate_and_save(&app_state, claims.user_id, edit_in_progress.as_ref(), provider_config.as_ref(), &provider, &model_name, &image_prompt, &input_image_file_ids, image_count).await {
+                Ok(ImageTurn::Superseded) => {
+                    yield Event::default()
+                        .event(ChatStreamEvents::ResponseStopped.to_string())
+                        .data(response_stopped_event_data(img_message_id, StopReason::UserEdited));
+                }
+                Ok(ImageTurn::Generated(generated, image_tokens)) => {
                     let files_meta: Vec<serde_json::Value> = generated.iter().map(|image| {
                         let ext = if image.content_type == "image/png" { "png" } else { "webp" };
                         let file_id = image.file_id;

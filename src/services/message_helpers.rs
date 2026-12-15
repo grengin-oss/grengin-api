@@ -325,7 +325,7 @@ async fn find_message_in_conversation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -366,7 +366,7 @@ mod tests {
         update.clone().build(DbBackend::Postgres).to_string()
     }
 
-    fn edit_in_progress(conversation_id: Uuid) -> EditInProgress {
+    pub(crate) fn edit_in_progress(conversation_id: Uuid) -> EditInProgress {
         EditInProgress {
             conversation_id,
             history_cutoff: Utc::now(),
