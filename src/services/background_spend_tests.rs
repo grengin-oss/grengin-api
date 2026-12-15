@@ -1782,16 +1782,14 @@ async fn project_retrieval_reuses_one_billed_query_and_keeps_source_names_privat
             .unwrap()
             .expect("private project context")
             .fit(usize::MAX)
-            .unwrap()
-            .text;
+            .unwrap();
     let named =
         build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, true)
             .await
             .unwrap()
             .expect("named project context")
             .fit(usize::MAX)
-            .unwrap()
-            .text;
+            .unwrap();
     let ledger = fixture.ledger().await;
     fixture.cleanup().await;
     assert!(private.contains("Fixture notes"));
@@ -2534,15 +2532,13 @@ async fn more_linked_projects_never_add_more_than_top_k_chunks() {
         .unwrap()
         .expect("context")
         .fit(usize::MAX)
-        .unwrap()
-        .text;
+        .unwrap();
     let two = build_project_retrieval_prompt(&fixture.state, &both, &query, 2, true)
         .await
         .unwrap()
         .expect("context")
         .fit(usize::MAX)
-        .unwrap()
-        .text;
+        .unwrap();
     fixture.cleanup().await;
     assert_eq!(one.matches("— scan.png").count(), 1);
     assert_eq!(two.matches("— scan.png").count(), 2);
