@@ -29,8 +29,8 @@ use crate::{
         budget_allocation::{refresh_department_budget_available, requested_budget_allocation},
         department_access::{
             BudgetSettings, budget_change_requires_allocate, ensure_budget_change_allowed,
-            ensure_member_move_allowed, ensure_member_release_to_parent_allowed,
-            ensure_members_manageable, ensure_reparent_allowed,
+            ensure_member_release_to_parent_allowed, ensure_members_manageable,
+            ensure_reparent_allowed,
         },
         department_helpers::{
             build_ltree_path, delete_department_with_scoped_assignments,
@@ -41,6 +41,7 @@ use crate::{
             plan_department_admin_sync, plan_new_department_admins, reparent_department,
             sync_department_allowed_models,
         },
+        department_members::move_users_into_department,
         department_policies::{
             load_allowed_models_map, validate_allowed_models_subset, validate_retention_days,
         },
@@ -1198,35 +1199,17 @@ pub async fn add_users_in_department(
             Some(department_id),
         )
         .await?;
-    ensure_member_move_allowed(
+    move_users_into_department(
         &app_state.database,
         claims.user_id,
         department_id,
         &user_ids,
     )
     .await?;
-    ensure_members_manageable(&app_state.database, claims.user_id, &user_ids).await?;
-    let response = get_department_by_id(
-        claims,
-        State(app_state.clone()),
-        Path(department_id.clone()),
-    )
-    .await
-    .map_err(|_| AuthError::DbTimeout)?;
-    users::Entity::update_many()
-        .filter(users::Column::Id.is_in(user_ids.clone()))
-        .col_expr(users::Column::DepartmentId, Expr::value(department_id))
-        .col_expr(users::Column::UpdatedAt, Expr::value(Utc::now()))
-        .exec(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("db update many error: {e}");
-            AuthError::DbTimeout
-        })?;
     let _ = authz
         .recompute_effective_permissions_for_users(&user_ids)
         .await;
-    Ok(response)
+    get_department_by_id(claims, State(app_state), Path(department_id)).await
 }
 
 #[utoipa::path(

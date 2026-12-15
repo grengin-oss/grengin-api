@@ -93,7 +93,7 @@ mod tests {
         Json,
         extract::{Path, Query, State},
     };
-    use sea_orm::ConnectionTrait;
+    use sea_orm::{ConnectionTrait, TransactionTrait};
     use serde_json::json;
 
     use crate::{
@@ -151,6 +151,7 @@ mod tests {
         colleague: Uuid,
         outsider: Uuid,
         unassigned: Uuid,
+        left: Uuid,
         sales: Uuid,
         support: Uuid,
         server: Uuid,
@@ -166,6 +167,7 @@ mod tests {
                 colleague,
                 outsider,
                 unassigned,
+                left,
                 sales,
                 support,
                 server,
@@ -182,7 +184,7 @@ mod tests {
                 (colleague, "colleague", Some(sales), "active"),
                 (outsider, "outsider", Some(support), "active"),
                 (unassigned, "unassigned", None, "active"),
-                (Uuid::new_v4(), "left", None, "deleted"),
+                (left, "left", None, "deleted"),
             ] {
                 let department = department.map_or("NULL".into(), |id| format!("'{id}'"));
                 sql.push_str(&format!(
@@ -240,6 +242,7 @@ mod tests {
                 colleague,
                 outsider,
                 unassigned,
+                left,
                 sales,
                 support,
                 server,
@@ -382,7 +385,8 @@ mod tests {
         let w = Workspace::create().await;
         assert_eq!(
             w.listed_users(w.admin, None).await,
-            HashSet::from([w.admin, w.colleague, w.viewer, w.unassigned])
+            HashSet::from([w.admin, w.colleague, w.unassigned]),
+            "an unassigned IT Admin stays hidden"
         );
         assert!(w.listed_users(w.admin, Some("outsider")).await.is_empty());
         assert!(w.listed_users(w.admin, Some("left")).await.is_empty());
@@ -404,6 +408,71 @@ mod tests {
             .await
             .expect("an unassigned user can be taken in");
         assert_eq!(w.department_of(w.unassigned).await, Some(w.sales));
+        assert!(matches!(
+            w.add_to(w.sales, vec![w.left]).await,
+            Err(AuthError::ResourceNotFound)
+        ));
+        assert_eq!(w.department_of(w.left).await, None);
+        w.fresh.remove().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn taking_in_a_user_waits_for_and_respects_another_admins_move() {
+        let w = Workspace::create().await;
+        let other_move = w.fresh.db.begin().await.unwrap();
+        other_move
+            .execute_unprepared(&format!(
+                r#"UPDATE users SET "departmentId" = '{}' WHERE id = '{}'"#,
+                w.support, w.unassigned
+            ))
+            .await
+            .unwrap();
+        let (taken_in, _) = tokio::join!(w.add_to(w.sales, vec![w.unassigned]), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            other_move.commit().await.unwrap();
+        });
+        assert!(matches!(taken_in, Err(AuthError::PermissionDenied)));
+        assert_eq!(w.department_of(w.unassigned).await, Some(w.support));
+        w.fresh.remove().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn connected_means_someone_the_viewer_can_see_is_connected() {
+        let w = Workspace::create().await;
+        let connected = async |actor| {
+            let listed = mcp::list_mcp_servers(
+                claims(actor),
+                State(w.state.clone()),
+                Query(serde_json::from_value::<ListServersQuery>(json!({})).unwrap()),
+            )
+            .await
+            .expect("servers")
+            .0
+            .servers[0]
+                .connected;
+            let one = mcp::get_mcp_server(claims(actor), State(w.state.clone()), Path(w.server))
+                .await
+                .expect("server")
+                .0
+                .connected;
+            assert_eq!(listed, one);
+            listed
+        };
+        for (user, seen_by_department_admin) in [(w.outsider, false), (w.colleague, true)] {
+            w.fresh
+                .db
+                .execute_unprepared(&format!(
+                    r#"INSERT INTO mcp_connections (id, "serverId", "serverName", "userId", connected, "createdAt", "updatedAt")
+                         VALUES (gen_random_uuid(), '{}', 'Gmail', '{user}', true, now(), now())"#,
+                    w.server
+                ))
+                .await
+                .expect("connection");
+            assert_eq!(connected(w.admin).await, seen_by_department_admin);
+            assert!(connected(w.viewer).await);
+        }
         w.fresh.remove().await;
     }
 }

@@ -98,7 +98,8 @@ pub async fn list_mcp_servers(
     let connections = if server_ids.is_empty() {
         Vec::new()
     } else {
-        mcp_connections::Entity::find()
+        visible
+            .limit_connections(mcp_connections::Entity::find())
             .filter(mcp_connections::Column::ServerId.is_in(server_ids))
             .filter(mcp_connections::Column::Connected.eq(true))
             .all(&state.database)
@@ -266,7 +267,7 @@ pub async fn get_mcp_server(
             AuthError::DbTimeout
         })?
         .ok_or(AuthError::ResourceNotFound)?;
-    let connected = resolve_server_connected(&state, &server).await?;
+    let connected = resolve_server_connected(&state, &server, &visible).await?;
     Ok(Json(visible_server_dto(
         &visible,
         to_server_dto(&state, server, connected),
@@ -362,7 +363,7 @@ pub async fn update_mcp_server(
         SaveOrigin::Admin(claims.user_id),
     )
     .await?;
-    let connected = resolve_server_connected(&state, &saved).await?;
+    let connected = resolve_server_connected(&state, &saved, &VisibleDepartments::All).await?;
     Ok(Json(to_server_dto(&state, saved, connected)))
 }
 

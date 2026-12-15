@@ -37,6 +37,7 @@ pub mod conversation_access;
 pub mod conversation_titles;
 pub mod department_access;
 pub mod department_helpers;
+pub mod department_members;
 pub mod department_policies;
 pub mod deployment_health;
 pub mod discovery_catalog;

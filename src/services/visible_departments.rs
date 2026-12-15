@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::error::AuthError,
-    models::{departments, users},
+    models::{departments, mcp_connections, users},
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
         me_helpers::scope_condition,
@@ -78,6 +78,16 @@ impl VisibleDepartments {
             Self::Within(ids) => {
                 select.filter(users::Column::DepartmentId.is_in(ids.iter().copied()))
             }
+        }
+    }
+
+    pub fn limit_connections(
+        &self,
+        select: Select<mcp_connections::Entity>,
+    ) -> Select<mcp_connections::Entity> {
+        match self.member_ids() {
+            None => select,
+            Some(members) => select.filter(mcp_connections::Column::UserId.in_subquery(members)),
         }
     }
 

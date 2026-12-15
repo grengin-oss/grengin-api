@@ -3,8 +3,11 @@
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter, TransactionTrait,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait, IntoActiveModel,
+    QueryFilter, TransactionTrait,
+    sea_query::{Expr, Query},
 };
 use uuid::Uuid;
 
@@ -41,7 +44,8 @@ async fn commit(txn: DatabaseTransaction) -> Result<(), AuthError> {
 }
 
 // A department admin lists their own people plus, when they may add members, the unassigned users
-// they could take in. Everyone else stays visible to org-wide viewers only.
+// they could take in: people with no role beyond User, so never an unassigned Super Admin or
+// IT Admin. Everyone else stays visible to org-wide viewers only.
 pub async fn listable_users(
     db: &DatabaseConnection,
     actor_id: Uuid,
@@ -60,7 +64,26 @@ pub async fn listable_users(
         )
         .await?
     {
-        listed = listed.add(users::Column::DepartmentId.is_null());
+        let other_role_holders = Query::select()
+            .column((
+                user_role_assignments::Entity,
+                user_role_assignments::Column::UserId,
+            ))
+            .from(user_role_assignments::Entity)
+            .inner_join(
+                roles::Entity,
+                Expr::col((roles::Entity, roles::Column::Id)).equals((
+                    user_role_assignments::Entity,
+                    user_role_assignments::Column::RoleId,
+                )),
+            )
+            .and_where(Expr::col((roles::Entity, roles::Column::Name)).ne(ROLE_USER))
+            .to_owned();
+        listed = listed.add(
+            Condition::all()
+                .add(users::Column::DepartmentId.is_null())
+                .add(users::Column::Id.not_in_subquery(other_role_holders)),
+        );
     }
     Ok(Condition::all()
         .add(users::Column::Status.ne(UserStatus::Deleted))

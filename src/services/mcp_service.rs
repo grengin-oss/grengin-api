@@ -5,6 +5,7 @@ use crate::{
     auth::error::AuthError,
     error::AppError,
     models::{mcp_connections, mcp_servers},
+    services::visible_departments::VisibleDepartments,
     state::SharedState,
 };
 use axum::{
@@ -20,6 +21,7 @@ use uuid::Uuid;
 pub async fn resolve_server_connected(
     state: &SharedState,
     server: &mcp_servers::Model,
+    visible: &VisibleDepartments,
 ) -> Result<bool, AuthError> {
     match server.transport_type {
         mcp_servers::McpTransportType::Stdio => Ok(server.status.as_deref() == Some("connected")),
@@ -27,7 +29,8 @@ pub async fn resolve_server_connected(
         | mcp_servers::McpTransportType::Sse
         | mcp_servers::McpTransportType::Websocket => {
             let now = Utc::now();
-            let connections = mcp_connections::Entity::find()
+            let connections = visible
+                .limit_connections(mcp_connections::Entity::find())
                 .filter(mcp_connections::Column::ServerId.eq(server.id))
                 .filter(mcp_connections::Column::Connected.eq(true))
                 .all(&state.database)
