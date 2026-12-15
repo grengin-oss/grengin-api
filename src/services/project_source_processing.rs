@@ -5,8 +5,8 @@ use base64::prelude::*;
 use chrono::Utc;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement,
-    TransactionTrait,
+    EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
+    Statement, TransactionTrait, sea_query::SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -14,7 +14,10 @@ use crate::{
     config::setting::EmbeddingSettings,
     error::AppError,
     models::{
-        files, project_source_chunks, project_sources, project_sources::ProcessingStatus, projects,
+        files::{self, FileUploadStatus},
+        project_source_chunks, project_sources,
+        project_sources::ProcessingStatus,
+        projects,
     },
     services::{
         file_storage::{FileWrite, StorageCategory, store_file_bytes},
@@ -27,14 +30,28 @@ use crate::{
     state::SharedState,
 };
 
-pub async fn update_source_status(
+// Deleting a file keeps its source and stored text, so every read of that text asks for this.
+pub fn source_file_exists() -> SimpleExpr {
+    project_sources::Column::FileId.in_subquery(
+        files::Entity::find()
+            .select_only()
+            .column(files::Column::Id)
+            .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
+            .into_query(),
+    )
+}
+
+// An artifact edit gives the source a new file. A job still reading the old one changes nothing
+// and gets false.
+async fn update_source_status(
     db: &DatabaseConnection,
     source_id: Uuid,
+    file_id: Uuid,
     status: ProcessingStatus,
     error: Option<&str>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     use sea_orm::sea_query::Expr;
-    project_sources::Entity::update_many()
+    let updated = project_sources::Entity::update_many()
         .col_expr(
             project_sources::Column::ProcessingStatus,
             Expr::value(status.to_string()),
@@ -44,13 +61,14 @@ pub async fn update_source_status(
             Expr::value(error.map(|s| s.to_string())),
         )
         .filter(project_sources::Column::Id.eq(source_id))
+        .filter(project_sources::Column::FileId.eq(file_id))
         .exec(db)
         .await
         .map_err(|e| {
             eprintln!("status update error: {e}");
             AppError::DbTimeout
         })?;
-    Ok(())
+    Ok(updated.rows_affected > 0)
 }
 
 pub fn chunk_text(text: &str) -> Vec<String> {
@@ -325,17 +343,28 @@ const CHUNKS_PER_INSERT: usize = 1000;
 const CHUNKS_PER_EMBEDDING: usize = 100;
 
 // Text is stored first and embedded after, so a file is readable without an embedding model.
+// The lock holds off an edit until this text is saved; text of a replaced file returns false.
 async fn store_chunks(
     db: &DatabaseConnection,
     source_id: Uuid,
     project_id: Uuid,
+    file_id: Uuid,
     chunks: &[String],
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let failed = |e: sea_orm::DbErr| {
         eprintln!("chunk insert error: {e}");
         AppError::DbTimeout
     };
     let txn = db.begin().await.map_err(failed)?;
+    let current = project_sources::Entity::find_by_id(source_id)
+        .filter(project_sources::Column::FileId.eq(file_id))
+        .lock_exclusive()
+        .one(&txn)
+        .await
+        .map_err(failed)?;
+    if current.is_none() {
+        return Ok(false);
+    }
     delete_source_chunks(&txn, source_id).await?;
     let now = Utc::now();
     for (batch, texts) in chunks.chunks(CHUNKS_PER_INSERT).enumerate() {
@@ -358,7 +387,8 @@ async fn store_chunks(
             .await
             .map_err(failed)?;
     }
-    txn.commit().await.map_err(failed)
+    txn.commit().await.map_err(failed)?;
+    Ok(true)
 }
 
 // Embeds a source's chunks that the enabled model has not embedded. A failure leaves them
@@ -478,6 +508,11 @@ pub(crate) async fn embed_pending_project_sources(app_state: &SharedState) {
             JoinType::InnerJoin,
             project_source_chunks::Relation::Project.def(),
         )
+        .join(
+            JoinType::InnerJoin,
+            project_source_chunks::Relation::ProjectSource.def(),
+        )
+        .filter(source_file_exists())
         .filter(not_embedded_by(&config))
         .select_only()
         .column(project_source_chunks::Column::ProjectSourceId)
@@ -530,9 +565,13 @@ pub async fn process_project_source(
 ) {
     let db = &app_state.database;
 
-    if let Err(e) = update_source_status(db, source_id, ProcessingStatus::Processing, None).await {
-        eprintln!("processing status update failed: {e:?}");
-        return;
+    match update_source_status(db, source_id, file_id, ProcessingStatus::Processing, None).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            eprintln!("processing status update failed: {e:?}");
+            return;
+        }
     }
 
     let result: Result<(), SourceFailure> = async {
@@ -553,20 +592,23 @@ pub async fn process_project_source(
         if chunks.is_empty() {
             return Err(SourceFailure::NoText);
         }
-        store_chunks(db, source_id, project_id, &chunks).await?;
-        embed_source_chunks(&app_state, user_id, source_id).await;
+        if store_chunks(db, source_id, project_id, file_id, &chunks).await? {
+            embed_source_chunks(&app_state, user_id, source_id).await;
+        }
         Ok(())
     }
     .await;
 
     match result {
         Ok(()) => {
-            let _ = update_source_status(db, source_id, ProcessingStatus::Ready, None).await;
+            let _ =
+                update_source_status(db, source_id, file_id, ProcessingStatus::Ready, None).await;
         }
         Err(failure) => {
             let _ = update_source_status(
                 db,
                 source_id,
+                file_id,
                 ProcessingStatus::Error,
                 Some(&failure.message()),
             )

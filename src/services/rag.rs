@@ -30,6 +30,7 @@ use crate::{
             TokenCounts, TokenEstimate, UsagePurpose, UsageSubject, authorize_usage,
             estimate_text_tokens, is_usage_refusal,
         },
+        project_source_processing::source_file_exists,
         provider_chat::{generate_provider_text, provider_error_class},
         provider_resolver::resolve_provider,
         task_models::select_summary_model,
@@ -828,6 +829,7 @@ pub async fn has_searchable_project_sources(
         .filter(project_source_chunks::Column::Provider.eq(config.provider))
         .filter(project_source_chunks::Column::Model.eq(config.model))
         .filter(project_sources::Column::ProcessingStatus.eq("ready"))
+        .filter(source_file_exists())
         .select_only()
         .column(project_source_chunks::Column::Id)
         .into_tuple::<Uuid>()
@@ -904,6 +906,11 @@ async fn project_inventory(
             AppError::DbTimeout
         })?;
     let with_text = project_source_chunks::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            project_source_chunks::Relation::ProjectSource.def(),
+        )
+        .filter(source_file_exists())
         .filter(
             project_source_chunks::Column::ProjectSourceId
                 .is_in(sources.iter().map(|source| source.id)),
@@ -980,6 +987,7 @@ async fn stored_project_text(
         )
         .filter(project_source_chunks::Column::ProjectId.is_in(project_ids.iter().copied()))
         .filter(project_sources::Column::ProcessingStatus.eq("ready"))
+        .filter(source_file_exists())
         .select_only()
         .column_as(
             Expr::col((
@@ -1037,6 +1045,7 @@ pub async fn build_project_retrieval_prompt(
         .filter(project_source_chunks::Column::Provider.eq(query.provider.as_str()))
         .filter(project_source_chunks::Column::Model.eq(query.model.as_str()))
         .filter(project_sources::Column::ProcessingStatus.eq("ready"))
+        .filter(source_file_exists())
         .select_only()
         .column_as(
             Expr::col((
