@@ -4,7 +4,7 @@
 use std::fmt;
 
 use rust_decimal::{Decimal, RoundingStrategy};
-use sea_orm::{DatabaseConnection, EntityTrait, QuerySelect};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, QuerySelect};
 use uuid::Uuid;
 
 use crate::{
@@ -107,25 +107,25 @@ pub fn budget_change_requires_allocate(
         || (parent_changed && stored_allocation > Decimal::ZERO)
 }
 
-pub async fn ensure_member_move_allowed(
-    db: &DatabaseConnection,
+pub async fn member_move_denial<C: ConnectionTrait>(
+    conn: &C,
     actor_id: Uuid,
     target_department_id: Uuid,
     user_ids: &[Uuid],
-) -> Result<(), AuthError> {
-    let grants = PermissionGrants::load(db, actor_id).await?;
-    let target_path = load_department_path(db, Some(target_department_id)).await?;
-    let user_paths = load_user_department_paths(db, user_ids).await?;
+) -> Result<Option<DepartmentChangeDenial>, AuthError> {
+    let grants = PermissionGrants::load(conn, actor_id).await?;
+    let target_path = load_department_path(conn, Some(target_department_id)).await?;
+    let user_paths = load_user_department_paths(conn, user_ids).await?;
     let sources: Vec<DepartmentScope<'_>> = user_paths
         .values()
         .map(|path| DepartmentScope::from_path(path.as_deref()))
         .collect();
-    let result = check_member_move(
+    Ok(check_member_move(
         &grants,
         DepartmentScope::from_path(target_path.as_deref()),
         &sources,
-    );
-    finish(db, actor_id, Some(target_department_id), result).await
+    )
+    .err())
 }
 
 // Moving a member changes the policies that bind them, so it needs the same authority as editing them.
@@ -214,16 +214,25 @@ async fn finish(
     department_id: Option<Uuid>,
     result: Result<(), DepartmentChangeDenial>,
 ) -> Result<(), AuthError> {
-    let Err(denial) = result else {
-        return Ok(());
-    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(denial) => Err(deny_department_change(db, actor_id, department_id, denial).await),
+    }
+}
+
+pub async fn deny_department_change(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+    department_id: Option<Uuid>,
+    denial: DepartmentChangeDenial,
+) -> AuthError {
     if let Some(payload) = build_audit_payload(DepartmentChangeDeniedPayload {
         reason: denial.to_string(),
         department_id,
     }) {
         let _ = record_auth_event(db, "auth.permission_denied", Some(actor_id), payload).await;
     }
-    Err(AuthError::PermissionDenied)
+    AuthError::PermissionDenied
 }
 
 #[cfg(test)]

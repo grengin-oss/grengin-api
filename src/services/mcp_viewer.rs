@@ -93,7 +93,7 @@ mod tests {
         Json,
         extract::{Path, Query, State},
     };
-    use sea_orm::{ConnectionTrait, TransactionTrait};
+    use sea_orm::{ConnectionTrait, PaginatorTrait, TransactionTrait};
     use serde_json::json;
 
     use crate::{
@@ -102,9 +102,11 @@ mod tests {
             common::PaginationQuery, connector_console::ConnectorPeopleQuery, mcp::ListServersQuery,
         },
         handlers::{admin_department, admin_mcp, admin_users, mcp},
+        models::auth_audit_events,
         services::{
             connector_console_helpers::ConnectorConsoleService,
-            department_helpers::tests::security_test_settings, test_database::FreshDatabase,
+            department_helpers::tests::security_test_settings,
+            department_members::move_users_into_department, test_database::FreshDatabase,
         },
         state::{AppState, SharedState},
     };
@@ -434,6 +436,54 @@ mod tests {
         });
         assert!(matches!(taken_in, Err(AuthError::PermissionDenied)));
         assert_eq!(w.department_of(w.unassigned).await, Some(w.support));
+        w.fresh.remove().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_move_needs_only_one_connection_and_checks_rights_after_waiting() {
+        let w = Workspace::create().await;
+        let pool = w.fresh.single_connection().await;
+        move_users_into_department(&pool, w.admin, w.sales, &[w.unassigned])
+            .await
+            .expect("the move doesn't wait for its own connection");
+        assert_eq!(w.department_of(w.unassigned).await, Some(w.sales));
+
+        let holder = w.fresh.db.begin().await.unwrap();
+        holder
+            .execute_unprepared(&format!(
+                "SELECT 1 FROM users WHERE id = '{}' FOR UPDATE",
+                w.unassigned
+            ))
+            .await
+            .unwrap();
+        let (moved, _) = tokio::join!(
+            move_users_into_department(&pool, w.admin, w.sales, &[w.unassigned]),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                w.fresh
+                    .db
+                    .execute_unprepared(&format!(
+                        r#"DELETE FROM user_role_assignments WHERE "userId" = '{}'"#,
+                        w.admin
+                    ))
+                    .await
+                    .unwrap();
+                holder.commit().await.unwrap();
+            }
+        );
+        assert!(
+            matches!(moved, Err(AuthError::PermissionDenied)),
+            "{moved:?}"
+        );
+        let refusals = auth_audit_events::Entity::find()
+            .filter(auth_audit_events::Column::Event.eq("auth.permission_denied"))
+            .filter(auth_audit_events::Column::ActorId.eq(w.admin))
+            .count(&w.fresh.db)
+            .await
+            .unwrap();
+        assert_eq!(refusals, 1, "the refusal is logged");
+        pool.close().await.unwrap();
         w.fresh.remove().await;
     }
 
