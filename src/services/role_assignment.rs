@@ -343,8 +343,9 @@ pub async fn ensure_user_management_allowed(
     }
 }
 
-// A connector access rule can name a role, so whoever decides who holds that role decides who
-// reaches the connector. Older rules name the role by its name only.
+// A connector access rule can name a role, so whoever decides who holds that role across the
+// organization decides who reaches the connector. A role held for one department only never
+// matches such a rule. Older rules name the role by its name only.
 async fn connector_rules_use_role(
     db: &DatabaseConnection,
     role: &roles::Model,
@@ -373,9 +374,13 @@ pub async fn ensure_role_holder_change_allowed(
     db: &DatabaseConnection,
     actor_id: Uuid,
     role: &roles::Model,
+    scope_department_id: Option<Uuid>,
     target_user_id: Uuid,
 ) -> Result<(), AuthError> {
     ensure_user_management_allowed(db, actor_id, target_user_id).await?;
+    if scope_department_id.is_some() {
+        return Ok(());
+    }
     let actor = PermissionGrants::load(db, actor_id).await?;
     if actor.is_super_admin()
         || actor.holds(PERMISSION_MCP_ADMIN, DepartmentScope::OrgWide)

@@ -805,7 +805,14 @@ pub async fn assign_role_to_user(
     )
     .await?;
 
-    ensure_role_holder_change_allowed(&app_state.database, claims.user_id, &role, user_id).await?;
+    ensure_role_holder_change_allowed(
+        &app_state.database,
+        claims.user_id,
+        &role,
+        req.scope_department_id,
+        user_id,
+    )
+    .await?;
 
     let assignment_id = Uuid::new_v4();
     let now = Utc::now();
@@ -926,7 +933,14 @@ pub async fn remove_role_from_user(
         &[user_id],
     )
     .await?;
-    ensure_role_holder_change_allowed(&app_state.database, claims.user_id, &role, user_id).await?;
+    ensure_role_holder_change_allowed(
+        &app_state.database,
+        claims.user_id,
+        &role,
+        assignment.scope_department_id,
+        user_id,
+    )
+    .await?;
 
     let txn = app_state.database.begin().await.map_err(|e| {
         eprintln!("assignment delete transaction error: {e}");

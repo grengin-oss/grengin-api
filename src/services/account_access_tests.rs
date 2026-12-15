@@ -18,6 +18,7 @@ use crate::{
         chat_share_notifications::{Delivery, delivery},
         department_helpers::tests::security_test_settings,
         department_policies::{allowed_model_keys_for_user, validate_retention_days},
+        mcp_access::build_access_context,
         notifications::NotificationEvent,
         project_helpers::{ensure_addable_member, search_addable_members},
         role_assignment::ensure_role_holder_change_allowed,
@@ -115,26 +116,46 @@ async fn only_connector_admins_hand_out_roles_that_connector_rules_use() {
     .expect("connector rules");
 
     for target in [org.hr, org.member] {
-        ensure_role_holder_change_allowed(db, org.hr, &plain, target)
+        ensure_role_holder_change_allowed(db, org.hr, &plain, None, target)
             .await
             .expect("a role no connector rule uses");
         for role in [&by_id, &by_name] {
             assert!(
                 matches!(
-                    ensure_role_holder_change_allowed(db, org.hr, role, target).await,
+                    ensure_role_holder_change_allowed(db, org.hr, role, None, target).await,
                     Err(AuthError::PermissionDenied)
                 ),
                 "{} decides connector access",
                 role.name
             );
-            ensure_role_holder_change_allowed(db, org.owner, role, target)
+            ensure_role_holder_change_allowed(db, org.owner, role, None, target)
                 .await
                 .expect("a super admin manages connectors");
         }
     }
+    // Held for one department only, the same role opens no connector, so granting it that way
+    // (as naming a department admin does) needs no connector rights.
+    for role in [&by_id, &by_name] {
+        ensure_role_holder_change_allowed(db, org.hr, role, Some(org.sales), org.member)
+            .await
+            .expect("a department-scoped role");
+        db.execute_unprepared(&format!(
+            r#"INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                 VALUES (gen_random_uuid(), '{}', '{}', '{}', '{}', now(), now())"#,
+            org.member, role.id, org.sales, org.hr
+        ))
+        .await
+        .expect("scoped role");
+    }
+    let context = build_access_context(db, org.member)
+        .await
+        .expect("connector access");
+    for role in [&by_id, &by_name] {
+        assert!(!context.role_ids.contains(&role.id) && !context.role_names.contains(&role.name));
+    }
     assert!(
         matches!(
-            ensure_role_holder_change_allowed(db, org.hr, &plain, org.owner).await,
+            ensure_role_holder_change_allowed(db, org.hr, &plain, None, org.owner).await,
             Err(AuthError::PermissionDenied)
         ),
         "an HR admin doesn't change a super admin's roles"
