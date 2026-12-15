@@ -242,7 +242,7 @@ pub async fn get_files(
         };
     }
     let paginator = select.paginate(&app_state.database, limit);
-    response.total = paginator.num_pages().await.map_err(|e| {
+    response.total = paginator.num_items().await.map_err(|e| {
         eprintln!("db get one error: {e}");
         AppError::DbTimeout
     })?;
