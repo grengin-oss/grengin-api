@@ -444,7 +444,8 @@ mod tests {
     async fn a_move_needs_only_one_connection_and_checks_rights_after_waiting() {
         let w = Workspace::create().await;
         let pool = w.fresh.single_connection().await;
-        move_users_into_department(&pool, w.admin, w.sales, &[w.unassigned])
+        let moving = [w.unassigned];
+        move_users_into_department(&pool, w.admin, w.sales, &moving)
             .await
             .expect("the move doesn't wait for its own connection");
         assert_eq!(w.department_of(w.unassigned).await, Some(w.sales));
@@ -458,7 +459,7 @@ mod tests {
             .await
             .unwrap();
         let (moved, _) = tokio::join!(
-            move_users_into_department(&pool, w.admin, w.sales, &[w.unassigned]),
+            move_users_into_department(&pool, w.admin, w.sales, &moving),
             async {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 w.fresh
