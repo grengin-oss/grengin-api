@@ -9,7 +9,6 @@ use crate::{
     error::AppError,
     models::{
         connectors::{self, ConnectorStatus},
-        mcp_access_policies::McpPermission,
         mcp_connections,
         mcp_servers::{self, McpTransportType},
         users::{self, UserStatus},
@@ -17,8 +16,8 @@ use crate::{
     services::{
         auth_audit::record_auth_event,
         connector_broker::{BrokerIssue, ConnectorBroker, ConnectorError, random_secret},
-        mcp_access::{build_access_context, load_server_rules, resolve_server_access_with_rules},
         mcp_oauth::{OAuthRefreshLocks, StoredToken, seal_token},
+        mcp_tools::usable_server_ids,
         native_connector_broker::{
             NativeBrokerIdentity, identity as native_identity, same_binding,
         },
@@ -198,12 +197,9 @@ async fn allowed_server(
     {
         return Err(AppError::ResourceNotFound);
     }
-    let context = build_access_context(&state.database, user).await?;
-    let rules = load_server_rules(&state.database, &[id]).await?;
-    if resolve_server_access_with_rules(&state.database, &context, &server, &rules)
+    if usable_server_ids(&state.database, user, std::slice::from_ref(&server))
         .await?
-        .permission
-        == McpPermission::Denied
+        .is_empty()
     {
         return Err(AppError::ResourceNotFound);
     }

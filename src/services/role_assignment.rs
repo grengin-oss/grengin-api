@@ -326,16 +326,33 @@ pub async fn ensure_role_definition_allowed(
     }
 }
 
+pub async fn user_management_denial<C: ConnectionTrait>(
+    conn: &C,
+    actor_id: Uuid,
+    target_user_id: Uuid,
+) -> Result<Option<RoleChangeDenial>, AuthError> {
+    let actor = PermissionGrants::load(conn, actor_id).await?;
+    let target = PermissionGrants::load(conn, target_user_id).await?;
+    Ok(check_user_management(&actor, &target).err())
+}
+
+pub async fn deny_user_management(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+    target_user_id: Uuid,
+    denial: RoleChangeDenial,
+) -> AuthError {
+    deny(db, actor_id, denial, None, Some(target_user_id), None).await
+}
+
 pub async fn ensure_user_management_allowed(
     db: &DatabaseConnection,
     actor_id: Uuid,
     target_user_id: Uuid,
 ) -> Result<(), AuthError> {
-    let actor = PermissionGrants::load(db, actor_id).await?;
-    let target = PermissionGrants::load(db, target_user_id).await?;
-    match check_user_management(&actor, &target) {
-        Ok(()) => Ok(()),
-        Err(denial) => Err(deny(db, actor_id, denial, None, Some(target_user_id), None).await),
+    match user_management_denial(db, actor_id, target_user_id).await? {
+        None => Ok(()),
+        Some(denial) => Err(deny_user_management(db, actor_id, target_user_id, denial).await),
     }
 }
 

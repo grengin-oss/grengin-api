@@ -27,6 +27,7 @@ pub struct Model {
     pub output_schema: Option<JsonValue>,
     pub inherit_access_from_server: bool,
     pub last_synced_at: Option<DateTime<Utc>>,
+    pub withdrawn_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

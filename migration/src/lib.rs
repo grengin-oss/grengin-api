@@ -17,6 +17,8 @@ mod m20261211_000001_starter_connectors_for_everyone;
 mod m20261211_000002_create_pending_starter_connectors;
 mod m20261211_000003_add_notify_to_chat_shares;
 mod m20261211_000004_allow_unembedded_project_chunks;
+mod m20261215_000001_department_admins_view_connectors;
+mod m20261215_000002_add_withdrawn_at_to_mcp_tools;
 mod m20261215_000003_record_department_on_usage_logs;
 
 mod m20250102_000001_add_redirect_url_to_sso_providers;
@@ -229,6 +231,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261211_000002_create_pending_starter_connectors::Migration),
             Box::new(m20261211_000003_add_notify_to_chat_shares::Migration),
             Box::new(m20261211_000004_allow_unembedded_project_chunks::Migration),
+            Box::new(m20261215_000001_department_admins_view_connectors::Migration),
+            Box::new(m20261215_000002_add_withdrawn_at_to_mcp_tools::Migration),
             Box::new(m20261215_000003_record_department_on_usage_logs::Migration),
         ]
     }

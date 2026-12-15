@@ -29,7 +29,7 @@ use crate::{
             OAuthStateRejection, StoredToken, allowed_redirect_uri, check_oauth_state, seal_token,
         },
         mcp_service::build_oauth_callback_response,
-        mcp_tools::{McpServerSummary, McpToolDescriptor},
+        mcp_tools::{McpServerSummary, McpToolDescriptor, usable_server_ids},
     },
     state::SharedState,
 };
@@ -399,7 +399,7 @@ pub async fn resolve_mcp_oauth_token(
     let refreshed = refresh_token(
         &oauth_config,
         refresh_token_value.secret(),
-        crate::services::safe_egress::oauth_token_client(),
+        server_token_client(&server, &oauth_config)?,
     )
     .await
     .map_err(|e| {
@@ -567,6 +567,20 @@ pub(crate) async fn store_oauth_tokens_with<C: ConnectionTrait>(
         AppError::DbTimeout
     })?;
     Ok(())
+}
+
+fn server_token_client(
+    server: &mcp_servers::Model,
+    config: &McpOAuthConfig,
+) -> Result<&'static reqwest::Client, AppError> {
+    let allow_private = server
+        .connection_config
+        .get("connector_plugin")
+        .is_none_or(|plugin| plugin["allow_private_network"] == true);
+    crate::services::safe_egress::oauth_token_client(
+        std::iter::once(config.token_url.as_str()).chain(config.refresh_token_url.as_deref()),
+        allow_private,
+    )
 }
 
 pub fn build_oauth_config(
@@ -977,7 +991,7 @@ pub async fn complete_oauth_authorization(
         &oauth_config,
         &code,
         &oauth_state.pkce_verifier,
-        crate::services::safe_egress::oauth_token_client(),
+        server_token_client(&server, &oauth_config)?,
     )
     .await;
     let outcome = OAuthCallbackOutcome::from_exchange(&exchange);
@@ -1100,9 +1114,6 @@ pub(crate) async fn require_server_access(
     user: Uuid,
     server: Uuid,
 ) -> Result<mcp_servers::Model, AppError> {
-    use crate::services::mcp_access::{
-        build_access_context, load_server_rules, resolve_server_access_with_rules,
-    };
     let owner = users::Entity::find_by_id(user)
         .one(&state.database)
         .await
@@ -1119,12 +1130,9 @@ pub(crate) async fn require_server_access(
     if !server.enabled {
         return Err(AppError::ResourceNotFound);
     }
-    let context = build_access_context(&state.database, user).await?;
-    let rules = load_server_rules(&state.database, &[server.id]).await?;
-    if resolve_server_access_with_rules(&state.database, &context, &server, &rules)
+    if usable_server_ids(&state.database, user, std::slice::from_ref(&server))
         .await?
-        .permission
-        == mcp_access_policies::McpPermission::Denied
+        .is_empty()
     {
         return Err(AppError::ResourceNotFound);
     }
