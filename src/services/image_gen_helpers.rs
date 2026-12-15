@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     dto::models::ModelInfo,
+    error::AppError,
     models::{
         files::{self, FileUploadStatus},
         messages,
@@ -31,10 +32,16 @@ pub struct ImageTokenRates {
     pub image_input: Option<f64>,
     pub image_cached_input: Option<f64>,
     pub image_output: Option<f64>,
+    pub per_image: Option<f64>,
 }
 
 impl ImageTokenRates {
-    pub fn of(model: Option<&ModelInfo>) -> Self {
+    // Only the provider's own model list carries a per-image price; the catalog never does.
+    pub fn of(catalog: Option<&ModelInfo>, plugin: Option<&ModelInfo>) -> Self {
+        let per_image = catalog
+            .and_then(|model| model.price_per_image)
+            .or_else(|| plugin.and_then(|model| model.price_per_image));
+        let model = catalog.or(plugin);
         model.map_or_else(Self::default, |model| Self {
             input: model.input_token_rate,
             cached_input: model.cached_input_token_rate,
@@ -43,6 +50,7 @@ impl ImageTokenRates {
             image_input: model.image_input_token_rate,
             image_cached_input: model.image_cached_input_token_rate,
             image_output: model.image_output_token_rate,
+            per_image,
         })
     }
 }
@@ -58,9 +66,23 @@ pub struct ImageTokens {
     pub cached_image_input: u32,
     pub output: u32,
     pub image_output: u32,
+    pub unmetered_images: u32,
 }
 
 impl ImageTokens {
+    // Some providers, and every plugin that returns the image as raw bytes, report no usage. Those
+    // images are charged by the model's price per image.
+    fn of_response(usage: Option<&llm_plugin::TokenUsage>, images: usize) -> Self {
+        let tokens = usage.map(Self::from_usage).unwrap_or_default();
+        if tokens != Self::default() {
+            return tokens;
+        }
+        Self {
+            unmetered_images: u32::try_from(images).unwrap_or(u32::MAX),
+            ..tokens
+        }
+    }
+
     pub fn from_usage(usage: &llm_plugin::TokenUsage) -> Self {
         let image_input = usage.image_input_tokens.unwrap_or(0);
         let output = usage.output_tokens.unwrap_or(0);
@@ -78,6 +100,7 @@ impl ImageTokens {
             output,
             // The plugin runtime decides, like the gateway, when unsplit output is all image.
             image_output: usage.image_output_tokens.unwrap_or(0),
+            unmetered_images: 0,
         }
     }
 
@@ -107,6 +130,10 @@ impl ImageTokens {
                 rates.output.or(rates.image_output),
             ),
             (image_output, rates.image_output.or(rates.output)),
+            (
+                self.unmetered_images,
+                rates.per_image.map(|price| price * 1_000_000.0),
+            ),
         ];
         wallet_cost(parts)
     }
@@ -118,6 +145,35 @@ impl ImageTokens {
     pub fn total_output(self) -> i32 {
         i32::try_from(self.output).unwrap_or(i32::MAX)
     }
+}
+
+// Used when neither the catalog nor the provider says how many images one request may ask for.
+const DEFAULT_MAX_IMAGES: u8 = 10;
+
+pub fn requested_image_count(
+    requested: Option<u8>,
+    catalog: Option<&ModelInfo>,
+    plugin: Option<&ModelInfo>,
+) -> Result<u8, AppError> {
+    let requested = requested.unwrap_or(1).max(1);
+    if !catalog
+        .or(plugin)
+        .is_some_and(|model| model.supports_multiple_images)
+    {
+        return Ok(1);
+    }
+    let limit = catalog
+        .and_then(|model| model.max_images)
+        .or_else(|| plugin.and_then(|model| model.max_images))
+        .map_or(DEFAULT_MAX_IMAGES, |limit| {
+            u8::try_from(limit.max(1)).unwrap_or(u8::MAX)
+        });
+    if requested > limit {
+        return Err(AppError::ValidationInvalidField {
+            field: "image_count",
+        });
+    }
+    Ok(requested)
 }
 
 pub struct SavedImage {
@@ -173,7 +229,7 @@ pub async fn generate_and_save(
             ),
             billed: error.billed_usage().map(ImageTokens::from_usage),
         })?;
-    let tokens = ImageTokens::from_usage(&response.usage.unwrap_or_default());
+    let tokens = ImageTokens::of_response(response.usage.as_ref(), response.images.len());
     let results = response.images;
 
     let mut saved = Vec::with_capacity(results.len());
@@ -292,6 +348,7 @@ mod tests {
         image_input: Some(8.0),
         image_cached_input: Some(2.0),
         image_output: Some(32.0),
+        per_image: Some(0.04),
     };
 
     // Each case matches calculateCost in the gateway's workers/src/services/pricing.ts.
@@ -359,6 +416,7 @@ mod tests {
                 cached_image_input: 500,
                 output: 100,
                 image_output: 0,
+                unmetered_images: 0,
             },
             "Gemini text with no IMAGE entry is billed at the text rate"
         );
@@ -372,6 +430,49 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ImageTokens::from_usage(&split_only).input, 1_200);
+    }
+
+    #[test]
+    fn images_without_reported_usage_cost_the_price_per_image() {
+        let silent = ImageTokens::of_response(None, 3);
+        assert_eq!(silent.cost(GPT_IMAGE_1_5), usd("0.12"));
+        let zeroed = ImageTokens::of_response(Some(&llm_plugin::TokenUsage::default()), 1);
+        assert_eq!(zeroed.cost(GPT_IMAGE_1_5), usd("0.04"));
+        let metered = llm_plugin::TokenUsage {
+            output_tokens: Some(1_000),
+            image_output_tokens: Some(1_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            ImageTokens::of_response(Some(&metered), 3).cost(GPT_IMAGE_1_5),
+            usd("0.032")
+        );
+        assert_eq!(silent.cost(ImageTokenRates::default()), Decimal::ZERO);
+    }
+
+    #[test]
+    fn image_counts_stay_within_the_models_limit() {
+        let model = |several, max_images| {
+            let mut model = crate::services::chat_stream_helpers::tests::model("m", "m", "M");
+            model.supports_multiple_images = several;
+            model.max_images = max_images;
+            model
+        };
+        let single = model(false, Some(4));
+        let capped = model(true, Some(4));
+        let unknown = model(true, None);
+        let count = |requested, model| requested_image_count(requested, Some(model), None).ok();
+        assert_eq!(count(Some(200), &single), Some(1));
+        assert_eq!(count(None, &capped), Some(1));
+        assert_eq!(count(Some(0), &capped), Some(1));
+        assert_eq!(count(Some(4), &capped), Some(4));
+        assert_eq!(count(Some(5), &capped), None);
+        assert_eq!(count(Some(10), &unknown), Some(10));
+        assert_eq!(count(Some(255), &unknown), None);
+        assert_eq!(
+            requested_image_count(Some(5), Some(&unknown), Some(&capped)).ok(),
+            None
+        );
     }
 
     #[test]

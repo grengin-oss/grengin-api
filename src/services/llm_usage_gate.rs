@@ -8,6 +8,7 @@ use std::{
 
 use chrono::Utc;
 use llm_plugin::ProviderPlugin;
+use rust_decimal::Decimal;
 use sea_orm::{
     ActiveValue::Set, DatabaseConnection, DbErr, EntityTrait, SqlErr, sea_query::OnConflict,
 };
@@ -321,7 +322,15 @@ pub async fn authorize_usage(
 ) -> Result<UsageCharge, AppError> {
     let provider_key = provider_key.to_lowercase();
     let check_model = !subject.purpose.is_embedding();
-    let gate = check_user_policy(state, subject.user_id, &provider_key, model, check_model).await?;
+    let gate = check_user_policy(
+        state,
+        subject.user_id,
+        &provider_key,
+        model,
+        check_model,
+        Decimal::ZERO,
+    )
+    .await?;
     let info = resolve_model_info(state, provider, &provider_key, model).await;
     if check_model {
         ensure_model_whitelisted(
@@ -368,7 +377,19 @@ pub async fn ensure_user_llm_allowed(
     provider: &str,
     model: &str,
 ) -> Result<(), AppError> {
-    check_user_policy(state, user_id, provider, model, true)
+    ensure_user_llm_still_allowed(state, user_id, provider, model, Decimal::ZERO).await
+}
+
+// Between the model requests of one turn: `pending` is what the turn has cost so far but has not
+// recorded yet, so a turn that used up its budget stops before its next request.
+pub async fn ensure_user_llm_still_allowed(
+    state: &SharedState,
+    user_id: Uuid,
+    provider: &str,
+    model: &str,
+    pending: Decimal,
+) -> Result<(), AppError> {
+    check_user_policy(state, user_id, provider, model, true, pending)
         .await
         .map(|_| ())
 }
@@ -403,11 +424,13 @@ async fn check_user_policy(
     provider: &str,
     model: &str,
     check_model: bool,
+    pending: Decimal,
 ) -> Result<PolicyGate, AppError> {
     let user = active_user(state, user_id).await?;
     let mut budget_configured = false;
     if let Some(department) = user.department_id {
-        let (gate, _, configured) = department_budget_status(&state.database, department).await?;
+        let (gate, _, configured) =
+            department_budget_status(&state.database, department, pending).await?;
         if gate == DepartmentBudgetGate::Block {
             return Err(AppError::DepartmentBudgetExceeded);
         }

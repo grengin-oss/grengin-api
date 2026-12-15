@@ -433,13 +433,8 @@ pub async fn get_my_administered_departments_list(
     for d in rows {
         let member_count = *direct_map.get(&d.id).unwrap_or(&0) as i32;
         let child_count = *child_map.get(&d.id).unwrap_or(&0) as i32;
-        let (budget_distributed, budget_available, budget_used) = department_budget_snapshot(
-            &app_state.database,
-            d.id,
-            d.budget_allocated,
-            d.budget_period,
-        )
-        .await?;
+        let (budget_distributed, budget_available, budget_used) =
+            department_budget_snapshot(&app_state.database, d.id).await?;
         let admin_ids = admin_map.get(&d.id).cloned().unwrap_or_default();
 
         departments.push(Department {

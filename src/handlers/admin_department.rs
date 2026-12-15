@@ -397,13 +397,8 @@ pub async fn list_departments(
     for d in rows {
         let member_count = *direct_map.get(&d.id).unwrap_or(&0) as i32;
         let child_count = *child_map.get(&d.id).unwrap_or(&0) as i32;
-        let (budget_distributed, budget_available, budget_used) = department_budget_snapshot(
-            &app_state.database,
-            d.id,
-            d.budget_allocated,
-            d.budget_period,
-        )
-        .await?;
+        let (budget_distributed, budget_available, budget_used) =
+            department_budget_snapshot(&app_state.database, d.id).await?;
         let admin_ids = admin_map.get(&d.id).cloned().unwrap_or_default();
         let allowed_models = allowed_models_map.get(&d.id).cloned().unwrap_or_default();
 
@@ -747,13 +742,8 @@ pub async fn get_department_by_id(
             AuthError::DbTimeout
         })? as i32;
 
-    let (budget_distributed, budget_available, budget_used) = department_budget_snapshot(
-        &app_state.database,
-        dept.id,
-        dept.budget_allocated,
-        dept.budget_period,
-    )
-    .await?;
+    let (budget_distributed, budget_available, budget_used) =
+        department_budget_snapshot(&app_state.database, dept.id).await?;
 
     let allowed_models_map = load_allowed_models_map(&app_state.database, &[dept.id])
         .await

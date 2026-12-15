@@ -1496,7 +1496,7 @@ mod tests {
         );
         assert_eq!(sunburst.image_cached_input_token_rate, Some(2.0));
         use crate::services::image_gen_helpers::{ImageTokenRates, ImageTokens};
-        let rates = ImageTokenRates::of(Some(&sunburst));
+        let rates = ImageTokenRates::of(Some(&sunburst), None);
         let edit = ImageTokens {
             input: 1_200,
             image_input: 1_000,
