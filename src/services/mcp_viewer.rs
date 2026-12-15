@@ -418,6 +418,39 @@ mod tests {
         w.fresh.remove().await;
     }
 
+    // The viewer's roles hold permissions the admin lacks, which refuses the move by itself. These
+    // roles hold none, so only the rule shared with the list can refuse.
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn an_unassigned_person_hidden_from_the_list_cannot_be_moved() {
+        let w = Workspace::create().await;
+        let role = Uuid::new_v4();
+        w.fresh
+            .db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO roles (id, name, "isSystem", "createdAt", "updatedAt")
+                     VALUES ('{role}', 'Fire Warden', false, now(), now());
+                   INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                     SELECT gen_random_uuid(), '{unassigned}'::uuid, '{role}'::uuid, NULL::uuid, '{viewer}'::uuid, now(), now()
+                     UNION ALL
+                     SELECT gen_random_uuid(), '{viewer}'::uuid, id, NULL, '{viewer}'::uuid, now(), now() FROM roles WHERE name = 'Super Admin';"#,
+                unassigned = w.unassigned,
+                viewer = w.viewer,
+            ))
+            .await
+            .expect("role fixtures");
+        assert!(!w.listed_users(w.admin, None).await.contains(&w.unassigned));
+        assert!(matches!(
+            w.add_to(w.sales, vec![w.colleague, w.unassigned]).await,
+            Err(AuthError::PermissionDenied)
+        ));
+        assert_eq!(w.department_of(w.unassigned).await, None);
+        move_users_into_department(&w.fresh.db, w.viewer, w.sales, &[w.unassigned])
+            .await
+            .expect("an org-wide admin can move anyone");
+        w.fresh.remove().await;
+    }
+
     #[tokio::test]
     #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
     async fn taking_in_a_user_waits_for_and_respects_another_admins_move() {
