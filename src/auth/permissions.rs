@@ -57,7 +57,7 @@ pub const PERMISSIONS: &[PermissionDefinition] = &[
     PermissionDefinition {
         domain: "mcp_servers",
         action: "view",
-        is_scopeable: false,
+        is_scopeable: true,
     },
     PermissionDefinition {
         domain: "mcp_servers",

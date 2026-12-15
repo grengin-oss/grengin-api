@@ -29,8 +29,13 @@ page, database migration or shared-service deployment is included.
 | Open audit log | `GET /admin/mcp-servers/{server_id}/executions?limit=20&offset=0`, exact row offsets, optional `tool_name`, `is_error`, `user_id` filters |
 | Advanced | Existing server configuration, tool access and execution endpoints |
 
-The console and people endpoints require organization-wide `mcp_servers:view`;
-tool switches require organization-wide `mcp_servers:admin`. Ordinary users never
+The console and people endpoints require `mcp_servers:view`. Organization-wide
+viewers see everything. A viewer scoped to a department, such as a department
+admin, sees counts, usage, people and access rules for their own departments
+only; rules for roles, other departments and parent departments are left out, and
+`GET /admin/mcp-servers` omits connection settings, URLs and client credentials.
+Execution history still requires the organization-wide permission, and tool
+switches require organization-wide `mcp_servers:admin`. Ordinary users never
 receive the people roster through `/mcp-servers`. Tokens, client secrets, OAuth
 authorization URLs and vendor payloads are absent from the console response.
 Successful console/people responses use `Cache-Control: private, no-store`.
@@ -41,8 +46,8 @@ may currently be excluded by a connector access policy. Do not label this count
 "eligible users". Disabling a server retains stored connection counts while its
 displayed per-user state becomes `unavailable`.
 
-Overview returns 401 for missing sign-in, 403 without organization-wide viewing
-permission, and 404 for an unknown server. Expired tokens with refresh
+Overview returns 401 for missing sign-in, 403 without viewing permission,
+and 404 for an unknown server. Expired tokens with refresh
 credentials count as connected; revoked broker connections, empty credentials
 and inactive users do not. It never refreshes a token or calls a vendor.
 

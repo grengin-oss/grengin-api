@@ -8,8 +8,8 @@ use connector_plugin::{
     ConnectorAuth, ConnectorManifest, ConnectorTopicGroup as ManifestTopicGroup,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DbErr, EntityTrait, FromQueryResult, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait, sea_query::Expr,
+    ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, FromQueryResult, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait, sea_query::Expr,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -27,9 +27,12 @@ use crate::{
     services::{
         auth_audit::record_auth_event,
         authorization::{AuthorizationService, PermissionScopeMode},
+        connector_sign_ins::{SignIns, signs_in_through_broker},
         mcp_access::load_server_rules,
         mcp_helpers::{build_access_rule_dtos, to_execution_dto, to_tool_dto},
         mcp_service::map_mcp_access_error,
+        mcp_viewer::visible_rules,
+        visible_departments::VisibleDepartments,
     },
     state::SharedState,
 };
@@ -127,14 +130,6 @@ impl ConnectionSummary {
             now,
         )
     }
-}
-
-// These sign-ins are stored in `connectors`, not `mcp_connections`. Their expiry is the current
-// access token's: the broker renews it and reports `expired` in the status when it can't.
-fn signs_in_through_broker(server: &mcp_servers::Model) -> bool {
-    ["grengin_connector_key", "oauth_broker"]
-        .iter()
-        .any(|key| server.connection_config.get(key).is_some())
 }
 
 pub fn connection_state(
@@ -268,6 +263,17 @@ impl<'a> ConnectorConsoleService<'a> {
         Self { state }
     }
 
+    async fn viewed_server(
+        &self,
+        actor: Uuid,
+        id: Uuid,
+    ) -> Result<(mcp_servers::Model, VisibleDepartments), AuthError> {
+        let visible =
+            VisibleDepartments::load(&self.state.database, actor, PERMISSION_MCP_VIEW, Some(id))
+                .await?;
+        Ok((self.find_server(id).await?, visible))
+    }
+
     async fn server(
         &self,
         actor: Uuid,
@@ -283,6 +289,10 @@ impl<'a> ConnectorConsoleService<'a> {
                 Some(id),
             )
             .await?;
+        self.find_server(id).await
+    }
+
+    async fn find_server(&self, id: Uuid) -> Result<mcp_servers::Model, AuthError> {
         mcp_servers::Entity::find_by_id(id)
             .one(&self.state.database)
             .await
@@ -369,47 +379,23 @@ impl<'a> ConnectorConsoleService<'a> {
     async fn counts(
         &self,
         server: &mcp_servers::Model,
+        visible: &VisibleDepartments,
         now: DateTime<Utc>,
     ) -> Result<(u64, u64), AuthError> {
-        let active =
-            users::Entity::find().filter(users::Column::Status.eq(users::UserStatus::Active));
-        let total = active
-            .clone()
+        let total = visible
+            .limit_users(users::Entity::find())
+            .filter(users::Column::Status.eq(users::UserStatus::Active))
             .count(&self.state.database)
             .await
             .map_err(database_error)?;
-        if signs_in_through_broker(server) {
-            let connected_ids = connectors::Entity::find()
-                .select_only()
-                .column(connectors::Column::UserId)
-                .filter(connectors::Column::ServerId.eq(server.id))
-                .filter(connectors::Column::Status.eq(connectors::ConnectorStatus::Connected))
-                .into_query();
-            let connected = active
-                .filter(users::Column::Id.in_subquery(connected_ids))
-                .count(&self.state.database)
-                .await
-                .map_err(database_error)?;
-            return Ok((total, connected));
-        }
-        let connected_ids = mcp_connections::Entity::find()
-            .select_only()
-            .column(mcp_connections::Column::UserId)
-            .filter(mcp_connections::Column::ServerId.eq(server.id))
-            .filter(mcp_connections::Column::Connected.eq(true))
-            .filter(mcp_connections::Column::AccessToken.ne(""))
-            .filter(
-                Condition::any()
-                    .add(mcp_connections::Column::ExpiresAt.is_null())
-                    .add(mcp_connections::Column::ExpiresAt.gt(now))
-                    .add(mcp_connections::Column::RefreshToken.ne("")),
-            )
-            .into_query();
-        let connected = active
-            .filter(users::Column::Id.in_subquery(connected_ids))
-            .count(&self.state.database)
-            .await
-            .map_err(database_error)?;
+        let connected = SignIns::load(
+            &self.state.database,
+            std::slice::from_ref(server),
+            visible,
+            now,
+        )
+        .await?
+        .people(server.id);
         Ok((total, connected))
     }
 
@@ -457,9 +443,9 @@ impl<'a> ConnectorConsoleService<'a> {
     }
 
     pub async fn overview(&self, actor: Uuid, id: Uuid) -> Result<ConnectorConsole, AuthError> {
-        let server = self.server(actor, id, PERMISSION_MCP_VIEW).await?;
+        let (server, visible) = self.viewed_server(actor, id).await?;
         let now = Utc::now();
-        let (active_user_count, connected_user_count) = self.counts(&server, now).await?;
+        let (active_user_count, connected_user_count) = self.counts(&server, &visible, now).await?;
         let integration = integration_metadata(&server);
         let my_connection_state = if !server.enabled
             || integration.authentication == ConnectorAuthenticationMethod::Unavailable
@@ -485,10 +471,13 @@ impl<'a> ConnectorConsoleService<'a> {
             .await
             .map_err(database_error)?;
         let period_start = now - Duration::days(7);
-        let executions = mcp_executions::Entity::find()
+        let mut executions = mcp_executions::Entity::find()
             .filter(mcp_executions::Column::ServerId.eq(id))
             .filter(mcp_executions::Column::ExecutedAt.gte(period_start))
             .filter(mcp_executions::Column::ExecutedAt.lte(now));
+        if let Some(members) = visible.member_ids() {
+            executions = executions.filter(mcp_executions::Column::UserId.in_subquery(members));
+        }
         let successful_tool_calls = executions
             .clone()
             .filter(mcp_executions::Column::IsError.eq(false))
@@ -503,6 +492,7 @@ impl<'a> ConnectorConsoleService<'a> {
         let rules = load_server_rules(&self.state.database, &[id])
             .await
             .map_err(map_mcp_access_error)?;
+        let rules = visible_rules(&self.state.database, &visible, rules).await?;
         let access = McpServerAccessList {
             server_id: id,
             server_name: server.name.clone(),
@@ -544,7 +534,7 @@ impl<'a> ConnectorConsoleService<'a> {
         id: Uuid,
         query: ConnectorPeopleQuery,
     ) -> Result<ConnectorPeople, AuthError> {
-        let server = self.server(actor, id, PERMISSION_MCP_VIEW).await?;
+        let (server, visible) = self.viewed_server(actor, id).await?;
         let limit = query.limit.unwrap_or(20);
         let offset = query.offset.unwrap_or(0);
         if !(1..=100).contains(&limit) || offset > 1_000_000 {
@@ -553,7 +543,7 @@ impl<'a> ConnectorConsoleService<'a> {
             });
         }
         let now = Utc::now();
-        let (total, connected) = self.counts(&server, now).await?;
+        let (total, connected) = self.counts(&server, &visible, now).await?;
         #[derive(FromQueryResult)]
         struct PersonRow {
             id: Uuid,
@@ -561,7 +551,8 @@ impl<'a> ConnectorConsoleService<'a> {
             name: Option<String>,
             picture: Option<String>,
         }
-        let page = users::Entity::find()
+        let page = visible
+            .limit_users(users::Entity::find())
             .select_only()
             .columns([
                 users::Column::Id,

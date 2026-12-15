@@ -40,6 +40,7 @@ use crate::{
     },
     services::authorization::{AuthorizationService, PermissionScopeMode},
     services::connector_console_helpers::*,
+    services::connector_sign_ins::SignIns,
     services::mcp_access::{
         ToolAccessChange, build_access_context, ensure_rule_types_allowed, load_server_rules,
         load_tool_rules, replace_tool_access, resolve_role_reference,
@@ -55,6 +56,8 @@ use crate::{
     services::mcp_service::{map_mcp_access_error, resolve_server_connected},
     services::mcp_tool_sync::store_offered_tools,
     services::mcp_tools::filter_tools_for_user,
+    services::mcp_viewer::{visible_rules, visible_server_dto},
+    services::visible_departments::VisibleDepartments,
     state::SharedState,
 };
 
@@ -75,16 +78,9 @@ pub async fn list_mcp_servers(
     State(state): State<SharedState>,
     Query(query): Query<ListServersQuery>,
 ) -> Result<Json<PaginatedMcpServers>, AuthError> {
-    let authz = AuthorizationService::new(&state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_MCP_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            None,
-        )
-        .await?;
+    let visible =
+        VisibleDepartments::load(&state.database, claims.user_id, PERMISSION_MCP_VIEW, None)
+            .await?;
     let mut finder = mcp_servers::Entity::find().order_by_desc(mcp_servers::Column::CreatedAt);
     if let Some(enabled) = query.enabled {
         finder = finder.filter(mcp_servers::Column::Enabled.eq(enabled));
@@ -96,44 +92,12 @@ pub async fn list_mcp_servers(
         eprintln!("Db get error {}", e);
         AuthError::DbTimeout
     })?;
-    let now = Utc::now();
-    let server_ids: Vec<Uuid> = servers.iter().map(|server| server.id).collect();
-    let connections = if server_ids.is_empty() {
-        Vec::new()
-    } else {
-        mcp_connections::Entity::find()
-            .filter(mcp_connections::Column::ServerId.is_in(server_ids))
-            .filter(mcp_connections::Column::Connected.eq(true))
-            .all(&state.database)
-            .await
-            .map_err(|e| {
-                eprintln!("mcp connections lookup error: {e}");
-                AuthError::DbTimeout
-            })?
-    };
-    let mut connected_by_server: HashMap<Uuid, bool> = HashMap::new();
-    for connection in connections {
-        let not_expired = connection.expires_at.map(|exp| exp > now).unwrap_or(true);
-        if connection.connected && not_expired {
-            connected_by_server.insert(connection.server_id, true);
-        }
-    }
-
+    let sign_ins = SignIns::load(&state.database, &servers, &visible, Utc::now()).await?;
     let dtos: Vec<_> = servers
         .into_iter()
         .map(|server| {
-            let connected = match server.transport_type {
-                mcp_servers::McpTransportType::Stdio => {
-                    server.status.as_deref() == Some("connected")
-                }
-                mcp_servers::McpTransportType::Http
-                | mcp_servers::McpTransportType::Sse
-                | mcp_servers::McpTransportType::Websocket => connected_by_server
-                    .get(&server.id)
-                    .copied()
-                    .unwrap_or(false),
-            };
-            to_server_dto(&state, server, connected)
+            let connected = sign_ins.connected(&server);
+            visible_server_dto(&visible, to_server_dto(&state, server, connected))
         })
         .collect();
     let total = dtos.len() as i64;
@@ -254,16 +218,13 @@ pub async fn get_mcp_server(
     State(state): State<SharedState>,
     Path(server_id): Path<Uuid>,
 ) -> Result<Json<McpServer>, AuthError> {
-    let authz = AuthorizationService::new(&state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_MCP_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            Some(server_id),
-        )
-        .await?;
+    let visible = VisibleDepartments::load(
+        &state.database,
+        claims.user_id,
+        PERMISSION_MCP_VIEW,
+        Some(server_id),
+    )
+    .await?;
     let server = mcp_servers::Entity::find_by_id(server_id)
         .one(&state.database)
         .await
@@ -272,8 +233,11 @@ pub async fn get_mcp_server(
             AuthError::DbTimeout
         })?
         .ok_or(AuthError::ResourceNotFound)?;
-    let connected = resolve_server_connected(&state, &server).await?;
-    Ok(Json(to_server_dto(&state, server, connected)))
+    let connected = resolve_server_connected(&state, &server, &visible).await?;
+    Ok(Json(visible_server_dto(
+        &visible,
+        to_server_dto(&state, server, connected),
+    )))
 }
 
 #[utoipa::path(
@@ -365,7 +329,7 @@ pub async fn update_mcp_server(
         SaveOrigin::Admin(claims.user_id),
     )
     .await?;
-    let connected = resolve_server_connected(&state, &saved).await?;
+    let connected = resolve_server_connected(&state, &saved, &VisibleDepartments::All).await?;
     Ok(Json(to_server_dto(&state, saved, connected)))
 }
 
@@ -683,16 +647,13 @@ pub async fn get_mcp_server_tools_access(
     State(state): State<SharedState>,
     Path(server_id): Path<Uuid>,
 ) -> Result<Json<Vec<McpToolAccess>>, AuthError> {
-    let authz = AuthorizationService::new(&state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_MCP_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            Some(server_id),
-        )
-        .await?;
+    let visible = VisibleDepartments::load(
+        &state.database,
+        claims.user_id,
+        PERMISSION_MCP_VIEW,
+        Some(server_id),
+    )
+    .await?;
     let tools = mcp_tools::Entity::find()
         .filter(mcp_tools::Column::ServerId.eq(server_id))
         .all(&state.database)
@@ -701,17 +662,24 @@ pub async fn get_mcp_server_tools_access(
             eprintln!("Db get error {}", e);
             AuthError::DbTimeout
         })?;
+    let rules = mcp_access_policies::Entity::find()
+        .filter(mcp_access_policies::Column::TargetType.eq(McpAccessTarget::Tool))
+        .filter(mcp_access_policies::Column::ToolId.is_in(tools.iter().map(|tool| tool.id)))
+        .all(&state.database)
+        .await
+        .map_err(|e| {
+            eprintln!("Db get error {}", e);
+            AuthError::DbTimeout
+        })?;
+    let mut rules_by_tool: HashMap<Uuid, Vec<mcp_access_policies::Model>> = HashMap::new();
+    for rule in visible_rules(&state.database, &visible, rules).await? {
+        if let Some(tool_id) = rule.tool_id {
+            rules_by_tool.entry(tool_id).or_default().push(rule);
+        }
+    }
     let mut result = Vec::new();
     for tool in tools {
-        let rules = mcp_access_policies::Entity::find()
-            .filter(mcp_access_policies::Column::TargetType.eq(McpAccessTarget::Tool))
-            .filter(mcp_access_policies::Column::ToolId.eq(tool.id))
-            .all(&state.database)
-            .await
-            .map_err(|e| {
-                eprintln!("Db get error {}", e);
-                AuthError::DbTimeout
-            })?;
+        let rules = rules_by_tool.remove(&tool.id).unwrap_or_default();
         let rule_dtos = build_access_rule_dtos(&state.database, rules)
             .await
             .map_err(|_| AuthError::DbTimeout)?;
@@ -812,16 +780,13 @@ pub async fn get_mcp_tool_access(
     State(state): State<SharedState>,
     Path(tool_id): Path<Uuid>,
 ) -> Result<Json<McpToolAccess>, AuthError> {
-    let authz = AuthorizationService::new(&state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_MCP_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            Some(tool_id),
-        )
-        .await?;
+    let visible = VisibleDepartments::load(
+        &state.database,
+        claims.user_id,
+        PERMISSION_MCP_VIEW,
+        Some(tool_id),
+    )
+    .await?;
     let tool = mcp_tools::Entity::find_by_id(tool_id)
         .one(&state.database)
         .await
@@ -836,6 +801,7 @@ pub async fn get_mcp_tool_access(
             eprintln!("Db get error {}", e);
             AuthError::DbTimeout
         })?;
+    let rules = visible_rules(&state.database, &visible, rules).await?;
     let rule_dtos = build_access_rule_dtos(&state.database, rules)
         .await
         .map_err(|_| AuthError::DbTimeout)?;

@@ -3,19 +3,29 @@
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, IntoActiveModel, QueryFilter, TransactionTrait,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait, IntoActiveModel,
+    QueryFilter, TransactionTrait,
+    sea_query::{Expr, Query},
 };
 use uuid::Uuid;
 
 use crate::{
-    auth::{error::AuthError, permissions::ROLE_USER},
+    auth::{
+        error::AuthError,
+        permissions::{PERMISSION_DEPARTMENTS_MANAGE, PERMISSION_USERS_VIEW, ROLE_USER},
+    },
     dto::admin_user::UserCreate,
     models::{
         roles, user_role_assignments,
         users::{self, TourGuideMetadata, UserStatus},
     },
-    services::role_assignment::{SuperAdminLoss, ensure_active_super_admin_remains},
+    services::{
+        authorization::{AuthorizationService, PermissionScopeMode},
+        role_assignment::{SuperAdminLoss, ensure_active_super_admin_remains},
+        visible_departments::VisibleDepartments,
+    },
 };
 
 fn db_error(context: &str) -> impl FnOnce(sea_orm::DbErr) -> AuthError + '_ {
@@ -31,6 +41,53 @@ async fn begin(db: &DatabaseConnection) -> Result<DatabaseTransaction, AuthError
 
 async fn commit(txn: DatabaseTransaction) -> Result<(), AuthError> {
     txn.commit().await.map_err(db_error("admin user commit"))
+}
+
+// A department admin lists their own people plus, when they may add members, the unassigned users
+// they could take in: people with no role beyond User, so never an unassigned Super Admin or
+// IT Admin. Everyone else stays visible to org-wide viewers only.
+pub async fn listable_users(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+) -> Result<Condition, AuthError> {
+    let visible = VisibleDepartments::load(db, actor_id, PERMISSION_USERS_VIEW, None).await?;
+    let VisibleDepartments::Within(departments) = visible else {
+        return Ok(Condition::all());
+    };
+    let mut listed = Condition::any().add(users::Column::DepartmentId.is_in(departments));
+    if AuthorizationService::new(db)
+        .user_has_permission(
+            actor_id,
+            PERMISSION_DEPARTMENTS_MANAGE,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+        )
+        .await?
+    {
+        let other_role_holders = Query::select()
+            .column((
+                user_role_assignments::Entity,
+                user_role_assignments::Column::UserId,
+            ))
+            .from(user_role_assignments::Entity)
+            .inner_join(
+                roles::Entity,
+                Expr::col((roles::Entity, roles::Column::Id)).equals((
+                    user_role_assignments::Entity,
+                    user_role_assignments::Column::RoleId,
+                )),
+            )
+            .and_where(Expr::col((roles::Entity, roles::Column::Name)).ne(ROLE_USER))
+            .to_owned();
+        listed = listed.add(
+            Condition::all()
+                .add(users::Column::DepartmentId.is_null())
+                .add(users::Column::Id.not_in_subquery(other_role_holders)),
+        );
+    }
+    Ok(Condition::all()
+        .add(users::Column::Status.ne(UserStatus::Deleted))
+        .add(listed))
 }
 
 // The account and its role are one write: an account an admin was told failed must not stay

@@ -131,15 +131,7 @@ pub async fn get_users(
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<PaginatedUsers>), AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_USERS_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            None,
-        )
-        .await?;
+    let visible = admin_user_helpers::listable_users(&app_state.database, claims.user_id).await?;
     let limit = page_limit(query.limit, 30);
     let offset = query.offset.unwrap_or(0);
     let page = offset / limit;
@@ -163,7 +155,8 @@ pub async fn get_users(
         .column_as(users::Column::UpdatedAt, "updated_at")
         .column_as(users::Column::LastLoginAt, "last_login_at")
         .join(JoinType::LeftJoin, users::Relation::Departments.def())
-        .column_as(departments::Column::Name, "department_name");
+        .column_as(departments::Column::Name, "department_name")
+        .filter(visible);
     if let Some(search) = &query.search {
         select = select.filter(
             Condition::any()
