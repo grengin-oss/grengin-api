@@ -39,6 +39,23 @@ impl FreshDatabase {
         Self { server, name, db }
     }
 
+    // With one connection, code that asks the pool for another while it holds a transaction
+    // waits for itself and fails, as it would on a busy server.
+    pub async fn single_connection(&self) -> DatabaseConnection {
+        let raw = std::env::var("GRENGIN_SECURITY_TEST_DATABASE_URL").expect("test database URL");
+        let mut url = url::Url::parse(&raw).expect("database URL");
+        url.set_path(&format!("/{}", self.name));
+        let mut options = sea_orm::ConnectOptions::new(url.as_str());
+        options
+            .max_connections(1)
+            .min_connections(0)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .sqlx_logging(false);
+        sea_orm::Database::connect(options)
+            .await
+            .expect("single-connection pool")
+    }
+
     pub async fn remove(self) {
         self.db.close().await.expect("close fresh database");
         self.server

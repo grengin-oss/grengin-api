@@ -181,8 +181,8 @@ fn check_permissions_held(
     }
 }
 
-pub async fn load_role_permission_keys(
-    db: &DatabaseConnection,
+pub async fn load_role_permission_keys<C: ConnectionTrait>(
+    db: &C,
     role_id: Uuid,
 ) -> Result<Vec<String>, AuthError> {
     let rows = role_permissions::Entity::find()
@@ -209,8 +209,8 @@ pub async fn load_role_permission_keys(
 
 // Resolved before anything is written, so an unknown or repeated key cannot leave a role
 // half-saved: a new role row without its permissions, or an existing role stripped of them.
-pub async fn resolve_permission_ids(
-    db: &DatabaseConnection,
+pub async fn resolve_permission_ids<C: ConnectionTrait>(
+    db: &C,
     keys: &[String],
 ) -> Result<Vec<(String, Uuid)>, AuthError> {
     let catalog: HashMap<String, Uuid> = permissions::Entity::find()
@@ -330,16 +330,13 @@ pub async fn ensure_role_grant_allowed(
     ensure_role_assignment_allowed(db, actor_id, role, scope_department_id, user_ids).await
 }
 
-pub async fn ensure_role_update_allowed(
+pub async fn deny_role_change(
     db: &DatabaseConnection,
     actor_id: Uuid,
-    role: &roles::Model,
-    new_name: Option<&str>,
-) -> Result<(), AuthError> {
-    match check_role_update(role, new_name) {
-        Ok(()) => Ok(()),
-        Err(denial) => Err(deny(db, actor_id, denial, Some(role.id), None, None).await),
-    }
+    role_id: Uuid,
+    denial: RoleChangeDenial,
+) -> AuthError {
+    deny(db, actor_id, denial, Some(role_id), None, None).await
 }
 
 pub async fn ensure_role_definition_allowed(
@@ -1061,14 +1058,15 @@ mod tests {
             Json,
             extract::{Path, State},
         };
-        use sea_orm::ConnectionTrait;
+        use sea_orm::{ConnectionTrait, TransactionTrait};
 
         use crate::{
             auth::{claims::Claims, permissions::ROLE_USER},
             dto::admin_roles::{RoleDto, RoleUpdateRequest},
             handlers::{admin_roles, me},
             services::{
-                department_helpers::tests::security_test_settings, test_database::FreshDatabase,
+                department_helpers::tests::security_test_settings, role_definitions,
+                test_database::FreshDatabase,
             },
             state::{AppState, SharedState},
         };
@@ -1221,6 +1219,85 @@ mod tests {
             let grants = PermissionGrants::load(&w.fresh.db, w.member).await.unwrap();
             assert!(!grants.holds("chats:share", DepartmentScope::OrgWide));
             assert!(grants.holds("skills:view", DepartmentScope::OrgWide));
+            w.fresh.remove().await;
+        }
+
+        // `hr` may edit roles but holds no system:maintain. While its change waits, the owner adds
+        // that permission to the role, so the change must be judged against the new role.
+        #[tokio::test]
+        #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+        async fn an_edit_that_waited_is_checked_against_the_role_as_it_is_now() {
+            let w = Workspace::create().await;
+            let pool = w.fresh.single_connection().await;
+            w.update(
+                w.owner,
+                "HR Admin",
+                None,
+                Some(keys(&["users:view", "roles:manage", "roles:assign"])),
+            )
+            .await
+            .expect("hr may edit roles");
+            let editable = w.role("Observer").await;
+            w.update(w.owner, "Observer", None, Some(keys(&["users:view"])))
+                .await
+                .expect("a role within hr's reach");
+            let custom = Uuid::new_v4();
+            w.fresh
+                .db
+                .execute_unprepared(&format!(
+                    r#"INSERT INTO roles (id, name, "isSystem", "createdAt", "updatedAt") VALUES ('{custom}', 'Custom', false, now(), now())"#
+                ))
+                .await
+                .unwrap();
+            let request = || RoleUpdateRequest {
+                name: None,
+                permissions: Some(keys(&["roles:assign"])),
+            };
+            role_definitions::update_role(&pool, w.hr, editable.id, request())
+                .await
+                .expect("one connection is enough");
+
+            for role_id in [editable.id, custom] {
+                let owner_edit = w.fresh.db.begin().await.unwrap();
+                owner_edit
+                    .execute_unprepared(&format!(
+                        r#"SELECT 1 FROM roles WHERE id = '{role_id}' FOR NO KEY UPDATE"#
+                    ))
+                    .await
+                    .unwrap();
+                let hr_change = async {
+                    if role_id == custom {
+                        role_definitions::delete_role(&pool, w.hr, role_id).await
+                    } else {
+                        role_definitions::update_role(&pool, w.hr, role_id, request())
+                            .await
+                            .map(|_| ())
+                    }
+                };
+                let (changed, _) = tokio::join!(hr_change, async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    owner_edit
+                        .execute_unprepared(&format!(
+                            r#"INSERT INTO role_permissions ("roleId", "permissionId")
+                                 SELECT '{role_id}', id FROM permissions WHERE domain = 'system' AND action = 'maintain'"#
+                        ))
+                        .await
+                        .unwrap();
+                    owner_edit.commit().await.unwrap();
+                });
+                assert!(
+                    matches!(changed, Err(AuthError::PermissionDenied)),
+                    "{changed:?}"
+                );
+                assert!(
+                    load_role_permission_keys(&w.fresh.db, role_id)
+                        .await
+                        .unwrap()
+                        .contains(&"system:maintain".to_string()),
+                    "the owner's edit survives"
+                );
+            }
+            pool.close().await.unwrap();
             w.fresh.remove().await;
         }
 
