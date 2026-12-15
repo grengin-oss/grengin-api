@@ -34,9 +34,10 @@ use crate::{
         auth_audit::record_required_auth_event,
         authorization::{AuthorizationService, PermissionScopeMode},
         role_assignment::{
-            SuperAdminLoss, added_permissions, ensure_active_super_admin_remains,
+            SuperAdminLoss, changed_permissions, ensure_active_super_admin_remains,
             ensure_role_assignment_allowed, ensure_role_definition_allowed,
-            ensure_role_grant_allowed, load_role_permission_keys, resolve_permission_ids,
+            ensure_role_grant_allowed, ensure_role_update_allowed, load_role_permission_keys,
+            resolve_permission_ids,
         },
     },
     state::SharedState,
@@ -235,7 +236,7 @@ pub async fn create_role(
         &app_state.database,
         claims.user_id,
         None,
-        &added_permissions(&[], &req.permissions),
+        &changed_permissions(&[], &req.permissions),
     )
     .await?;
 
@@ -441,11 +442,8 @@ pub async fn update_role(
         })?
         .ok_or(AuthError::ResourceNotFound)?;
 
-    if role.is_system {
-        return Err(AuthError::PermissionDenied);
-    }
-
     let RoleUpdateRequest { name, permissions } = req;
+    ensure_role_update_allowed(&app_state.database, claims.user_id, &role, name.as_deref()).await?;
     let resolved = match &permissions {
         Some(permission_keys) => {
             let existing = load_role_permission_keys(&app_state.database, role_id).await?;
@@ -453,7 +451,7 @@ pub async fn update_role(
                 &app_state.database,
                 claims.user_id,
                 Some(role_id),
-                &added_permissions(&existing, permission_keys),
+                &changed_permissions(&existing, permission_keys),
             )
             .await?;
             Some(resolve_permission_ids(&app_state.database, permission_keys).await?)
@@ -475,7 +473,6 @@ pub async fn update_role(
     })?;
 
     let permissions_list: Vec<String>;
-    let permissions_changed = resolved.is_some();
 
     if let Some(resolved) = resolved {
         role_permissions::Entity::delete_many()
@@ -505,6 +502,9 @@ pub async fn update_role(
                     AuthError::DbTimeout
                 })?;
         }
+        AuthorizationService::new(&txn)
+            .clear_effective_permissions_for_role(role_id)
+            .await?;
         permissions_list = permission_keys;
     } else {
         let permission_rows = role_permissions::Entity::find()
@@ -546,11 +546,6 @@ pub async fn update_role(
         eprintln!("role update commit error: {e}");
         AuthError::DbTimeout
     })?;
-    if permissions_changed {
-        let _ = authz
-            .recompute_effective_permissions_for_role(role_id)
-            .await;
-    }
 
     let user_count = user_role_assignments::Entity::find()
         .select_only()
@@ -624,6 +619,14 @@ pub async fn delete_role(
     if role.is_system {
         return Err(AuthError::PermissionDenied);
     }
+    let existing = load_role_permission_keys(&app_state.database, role_id).await?;
+    ensure_role_definition_allowed(
+        &app_state.database,
+        claims.user_id,
+        Some(role_id),
+        &existing,
+    )
+    .await?;
 
     let assigned_users = user_role_assignments::Entity::find()
         .select_only()
