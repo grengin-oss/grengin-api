@@ -4,16 +4,23 @@
 use std::fmt;
 
 use rust_decimal::{Decimal, RoundingStrategy};
-use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, QuerySelect};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
+    QueryFilter, QuerySelect,
+    sea_query::{Expr, Query},
+};
 use uuid::Uuid;
 
 use crate::{
     auth::{
         error::AuthError,
-        permissions::{PERMISSION_BUDGET_ALLOCATE, PERMISSION_DEPARTMENTS_MANAGE},
+        permissions::{PERMISSION_BUDGET_ALLOCATE, PERMISSION_DEPARTMENTS_MANAGE, ROLE_USER},
     },
     dto::admin_department::DepartmentChangeDeniedPayload,
-    models::departments::{self, ActionOnExceed, BudgetPeriod},
+    models::{
+        departments::{self, ActionOnExceed, BudgetPeriod},
+        roles, user_role_assignments, users,
+    },
     services::{
         auth_audit::{build_audit_payload, record_auth_event},
         permission_grants::{
@@ -107,6 +114,47 @@ pub fn budget_change_requires_allocate(
         || (parent_changed && stored_allocation > Decimal::ZERO)
 }
 
+// Who a department admin may take in: unassigned people with no role beyond User, so never an
+// unassigned Super Admin or IT Admin, even if that role has no permissions. The user list offers
+// exactly these people and the move accepts no others.
+pub fn can_be_taken_in() -> Condition {
+    let other_role_holders = Query::select()
+        .column((
+            user_role_assignments::Entity,
+            user_role_assignments::Column::UserId,
+        ))
+        .from(user_role_assignments::Entity)
+        .inner_join(
+            roles::Entity,
+            Expr::col((roles::Entity, roles::Column::Id)).equals((
+                user_role_assignments::Entity,
+                user_role_assignments::Column::RoleId,
+            )),
+        )
+        .and_where(Expr::col((roles::Entity, roles::Column::Name)).ne(ROLE_USER))
+        .to_owned();
+    Condition::all()
+        .add(users::Column::DepartmentId.is_null())
+        .add(users::Column::Id.not_in_subquery(other_role_holders))
+}
+
+async fn all_can_be_taken_in<C: ConnectionTrait>(
+    conn: &C,
+    unassigned: Vec<Uuid>,
+) -> Result<bool, AuthError> {
+    let expected = unassigned.len() as u64;
+    let eligible = users::Entity::find()
+        .filter(users::Column::Id.is_in(unassigned))
+        .filter(can_be_taken_in())
+        .count(conn)
+        .await
+        .map_err(|e| {
+            eprintln!("unassigned users lookup error: {e}");
+            AuthError::DbTimeout
+        })?;
+    Ok(eligible == expected)
+}
+
 pub async fn member_move_denial<C: ConnectionTrait>(
     conn: &C,
     actor_id: Uuid,
@@ -120,12 +168,23 @@ pub async fn member_move_denial<C: ConnectionTrait>(
         .values()
         .map(|path| DepartmentScope::from_path(path.as_deref()))
         .collect();
-    Ok(check_member_move(
+    if let Err(denial) = check_member_move(
         &grants,
         DepartmentScope::from_path(target_path.as_deref()),
         &sources,
-    )
-    .err())
+    ) {
+        return Ok(Some(denial));
+    }
+    if grants.holds(PERMISSION_DEPARTMENTS_MANAGE, DepartmentScope::OrgWide) {
+        return Ok(None);
+    }
+    let unassigned = user_paths
+        .iter()
+        .filter(|(_, path)| path.is_none())
+        .map(|(id, _)| *id)
+        .collect();
+    let allowed = all_can_be_taken_in(conn, unassigned).await?;
+    Ok((!allowed).then_some(DepartmentChangeDenial::MemberOutsideScope))
 }
 
 // Moving a member changes the policies that bind them, so it needs the same authority as editing them.
