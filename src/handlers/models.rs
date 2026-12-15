@@ -25,6 +25,7 @@ use crate::{
             add_provider_models, is_chat_selectable_model, selectable_plugin_models,
             sort_models_newest_first,
         },
+        provider_resolver::registered_providers,
     },
     state::SharedState,
 };
@@ -112,11 +113,14 @@ pub async fn get_list_models(
         });
     }
 
-    for descriptor in app_state.provider_registry.descriptors().await {
-        let provider_key = descriptor.id.to_string();
-        let Some(plugin) = app_state.provider_registry.get(&descriptor.id).await else {
-            continue;
-        };
+    let registered = registered_providers(&app_state)
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("registered providers lookup error: {error}");
+            Vec::new()
+        });
+    for plugin in registered {
+        let provider_key = plugin.descriptor().id.to_string();
         if plugin.models().is_none() {
             continue;
         }
@@ -169,7 +173,7 @@ pub async fn get_list_models(
             &mut filtered_providers,
             ProviderInfo {
                 key: provider_key,
-                name: descriptor.name,
+                name: plugin.descriptor().name.clone(),
                 icon,
                 icon_dark,
                 status: "enabled".to_string(),

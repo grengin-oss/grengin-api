@@ -78,6 +78,8 @@ struct Calls {
     chat_release: tokio::sync::Notify,
     chat_requests: std::sync::Mutex<Vec<String>>,
     tool_to_call: std::sync::Mutex<Option<String>>,
+    listings: AtomicUsize,
+    delete_key_after_lookup: std::sync::Mutex<Option<DatabaseConnection>>,
     tool_runs: AtomicUsize,
     continued: AtomicUsize,
 }
@@ -105,7 +107,17 @@ impl ProviderPlugin for FakeProvider {
         None
     }
 
+    // The first thing a caller does with a provider it looked up is ask what it can list.
     fn models(&self) -> Option<&dyn ModelProvider> {
+        if let Some(db) = self.calls.delete_key_after_lookup.lock().unwrap().take() {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(db.execute_unprepared(&format!(
+                    r#"UPDATE ai_engines SET "apiKey" = NULL, "isEnabled" = false WHERE "engineKey" = '{}'"#,
+                    self.descriptor.id
+                )))
+            })
+            .expect("key deleted");
+        }
         Some(self)
     }
 }
@@ -214,6 +226,7 @@ impl EmbeddingProvider for FakeProvider {
 #[async_trait]
 impl ModelProvider for FakeProvider {
     async fn list_models(&self) -> Result<Vec<ProviderModel>, ProviderError> {
+        self.calls.listings.fetch_add(1, Ordering::SeqCst);
         Ok(self.static_models())
     }
 
@@ -1378,6 +1391,52 @@ impl DuringTheTool {
             ))
             .await
             .expect("engine edit");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn listing_models_does_not_use_a_key_deleted_after_the_lookup() {
+    use axum::{
+        extract::{Query, State},
+        response::IntoResponse,
+    };
+    for (deleted, requests) in [(false, 1), (true, 0)] {
+        let fixture = Fixture::new(false).await;
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"UPDATE ai_engines SET "apiKey" = 'fixture-only' WHERE id = '{}'"#,
+                fixture.engine_id
+            ))
+            .await
+            .expect("engine key");
+        *fixture.calls.delete_key_after_lookup.lock().unwrap() =
+            deleted.then(|| fixture.db.clone());
+        let response = crate::handlers::models::get_list_models(
+            claims(fixture.user),
+            State(fixture.state.clone()),
+            Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("models body");
+        let listed = String::from_utf8(body.to_vec())
+            .unwrap()
+            .contains(&fixture.engine_key);
+        let sent = fixture.calls.listings.load(Ordering::SeqCst);
+        let hook_ran = fixture
+            .calls
+            .delete_key_after_lookup
+            .lock()
+            .unwrap()
+            .is_none();
+        fixture.cleanup().await;
+        assert!(hook_ran, "the key was deleted after the lookup");
+        assert_eq!(sent, requests, "key deleted: {deleted}");
+        assert_eq!(listed, !deleted);
     }
 }
 

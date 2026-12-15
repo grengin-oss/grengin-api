@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::services::grengin_engine::GrenginEngine;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use llm_plugin::ProviderPlugin;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -191,6 +191,28 @@ async fn registered_provider(
     };
     let engine = enabled_engine(state, provider_key).await?;
     Ok(Some(in_use(state, provider, engine)))
+}
+
+pub async fn registered_providers(
+    state: &SharedState,
+) -> Result<Vec<Arc<dyn ProviderPlugin>>, sea_orm::DbErr> {
+    let _no_edit = state.engine_changes.read().await;
+    let mut engines: HashMap<String, ai_engines::Model> = ai_engines::Entity::find()
+        .filter(ai_engines::Column::IsEnabled.eq(true))
+        .all(&state.database)
+        .await?
+        .into_iter()
+        .map(|engine| (engine.engine_key.clone(), engine))
+        .collect();
+    let mut providers = Vec::new();
+    for descriptor in state.provider_registry.descriptors().await {
+        if let Some(engine) = engines.remove(descriptor.id.as_str())
+            && let Some(provider) = state.provider_registry.get(&descriptor.id).await
+        {
+            providers.push(in_use(state, provider, engine));
+        }
+    }
+    Ok(providers)
 }
 
 async fn enabled_engine(
