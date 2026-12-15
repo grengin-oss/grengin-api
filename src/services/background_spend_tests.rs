@@ -71,6 +71,7 @@ struct Calls {
     invalid_embedding_price: AtomicBool,
     omit_text_price: AtomicBool,
     pause_chat: AtomicBool,
+    empty_reply: AtomicBool,
     pause_embed: AtomicBool,
     embed_started: tokio::sync::Notify,
     embed_release: tokio::sync::Notify,
@@ -184,6 +185,9 @@ impl ChatSession for FakeSession {
                 finish_reason: None,
             }),
         ];
+        if self.calls.empty_reply.load(Ordering::SeqCst) {
+            drop(events.remove(0));
+        }
         if self.omit_usage {
             events.retain(|event| !matches!(event, Ok(ProviderEvent::Usage { .. })));
         }
@@ -952,6 +956,149 @@ async fn very_long_files_are_stored_whole_and_embedded_in_batches() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_deleted_files_text_leaves_project_chats() {
+    for embeddings in [false, true] {
+        let fixture = Fixture::with_memory(false, false, 8000).await;
+        fixture.set_embeddings_enabled(embeddings).await;
+        let project = Uuid::new_v4();
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                     VALUES ('{project}', 'Notes', 'general', 'private', '{}', now(), now())"#,
+                fixture.user
+            ))
+            .await
+            .expect("project");
+        let removed = fixture
+            .text_source(project, "owners.txt", "Ana Ruiz owns ZX-41.", "pending")
+            .await;
+        fixture
+            .text_source(project, "rules.txt", "Budgets close on KEEP-7.", "pending")
+            .await;
+        chat_in_project(&fixture, project, None).await;
+        let before = project_requests(&fixture);
+        let conversation = user_conversations(&fixture).await[0].id;
+
+        let file = fixture.source_status(removed).await.file_id.unwrap();
+        crate::handlers::file::delete_file_by_id(
+            claims(fixture.user),
+            axum::extract::Path(file),
+            axum::extract::State(fixture.state.clone()),
+        )
+        .await
+        .expect("file deleted");
+        let embeds = fixture.calls.embed.load(Ordering::SeqCst);
+        if !embeddings {
+            fixture.set_embeddings_enabled(true).await;
+            crate::services::project_source_processing::embed_pending_project_sources(
+                &fixture.state,
+            )
+            .await;
+        }
+        let backfilled = fixture.calls.embed.load(Ordering::SeqCst) - embeds;
+        fixture.set_embeddings_enabled(embeddings).await;
+        chat_in_project(&fixture, project, None).await;
+        chat_in_project(&fixture, project, Some(conversation)).await;
+        let after = project_requests(&fixture);
+        fixture.cleanup().await;
+        assert!(before.iter().all(|request| request.contains("ZX-41")));
+        assert_eq!((before.len(), after.len()), (1, 2));
+        for request in &after {
+            assert!(!request.contains("ZX-41"), "{embeddings}: {request}");
+            assert!(request.contains("KEEP-7"), "{embeddings}: {request}");
+            assert!(request.contains("owners.txt (no text stored"), "{request}");
+        }
+        assert_eq!(
+            backfilled,
+            usize::from(!embeddings),
+            "only the remaining file is sent to the embedding model"
+        );
+    }
+}
+
+// Chat requests that carry the project's file list, leaving out the title call.
+fn project_requests(fixture: &Fixture) -> Vec<String> {
+    let mut requests = fixture.calls.chat_requests.lock().unwrap();
+    std::mem::take(&mut *requests)
+        .into_iter()
+        .filter(|request| request.contains("Files in this project"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_slow_indexing_job_leaves_a_newer_artifact_edit_alone() {
+    use crate::models::project_source_chunks::{Column, Entity};
+    use sea_orm::QuerySelect;
+    for old_job_fails in [false, true] {
+        let fixture = Fixture::new(false).await;
+        fixture.calls.pause_chat.store(true, Ordering::SeqCst);
+        let edit = async {
+            // The first job has sent its file for reading and has no text yet.
+            fixture.calls.chat_started.notified().await;
+            fixture.calls.pause_chat.store(false, Ordering::SeqCst);
+            let source = project_sources::Entity::find()
+                .inner_join(crate::models::projects::Entity)
+                .filter(crate::models::projects::Column::OwnerId.eq(fixture.user))
+                .one(&fixture.db)
+                .await
+                .expect("source query")
+                .expect("source row");
+            fixture
+                .db
+                .execute_unprepared(&format!(
+                    r#"UPDATE project_sources SET origin = 'artifact' WHERE id = '{}'"#,
+                    source.id
+                ))
+                .await
+                .expect("artifact");
+            let (_, axum::Json(edited)) = crate::handlers::projects::update_project_artifact(
+                claims(fixture.user),
+                axum::extract::State(fixture.state.clone()),
+                axum::extract::Path((source.project_id, source.id)),
+                axum::Json(
+                    serde_json::from_value(json!({
+                        "content": "Second revision.", "content_type": "text/markdown"
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("edit");
+            if old_job_fails {
+                fixture.calls.empty_reply.store(true, Ordering::SeqCst);
+            }
+            fixture.calls.chat_release.notify_one();
+            edited
+        };
+        let (source, edited) = tokio::join!(fixture.project_source(), edit);
+        let current = fixture.source_status(source).await;
+        let stored = Entity::find()
+            .filter(Column::ProjectSourceId.eq(source))
+            .select_only()
+            .column(Column::Content)
+            .into_tuple::<String>()
+            .all(&fixture.db)
+            .await
+            .expect("chunks");
+        fixture.cleanup().await;
+        assert_eq!(current.file_id, edited.file_id);
+        assert_eq!(
+            stored,
+            ["Second revision."],
+            "old job fails: {old_job_fails}"
+        );
+        assert_eq!(
+            (current.processing_status.as_str(), current.processing_error),
+            ("ready", None),
+            "old job fails: {old_job_fails}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
 async fn a_blocked_department_cannot_extract_sources() {
     let fixture = Fixture::new(true).await;
     let before = fixture.ledger().await.len();
@@ -1635,16 +1782,14 @@ async fn project_retrieval_reuses_one_billed_query_and_keeps_source_names_privat
             .unwrap()
             .expect("private project context")
             .fit(usize::MAX)
-            .unwrap()
-            .text;
+            .unwrap();
     let named =
         build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, true)
             .await
             .unwrap()
             .expect("named project context")
             .fit(usize::MAX)
-            .unwrap()
-            .text;
+            .unwrap();
     let ledger = fixture.ledger().await;
     fixture.cleanup().await;
     assert!(private.contains("Fixture notes"));
@@ -2387,15 +2532,13 @@ async fn more_linked_projects_never_add_more_than_top_k_chunks() {
         .unwrap()
         .expect("context")
         .fit(usize::MAX)
-        .unwrap()
-        .text;
+        .unwrap();
     let two = build_project_retrieval_prompt(&fixture.state, &both, &query, 2, true)
         .await
         .unwrap()
         .expect("context")
         .fit(usize::MAX)
-        .unwrap()
-        .text;
+        .unwrap();
     fixture.cleanup().await;
     assert_eq!(one.matches("— scan.png").count(), 1);
     assert_eq!(two.matches("— scan.png").count(), 2);
