@@ -35,11 +35,14 @@ use crate::{
             ARTIFACT_SYSTEM_HINT, ArtifactAccum, ArtifactParseEvent, ArtifactParser,
             content_type_to_ext,
         },
-        chat_attachments::{hydrate_prompt_files, validate_incoming_attachments},
+        chat_attachments::{
+            history_attachment_budget, hydrate_prompt_files, validate_incoming_attachments,
+        },
         chat_helpers::{
             effective_max_tokens, effective_native_web_search, supports_native_web_search,
             validate_turn_messages,
         },
+        chat_history::{load_history, load_recent_prompts},
         chat_stream_helpers::{
             ContentCheckpoint, DepartmentBudgetGate, ToolRoundOutcome, access_refused_event_data,
             deliver_reply, department_budget_status, ensure_budget_pricing,
@@ -73,8 +76,8 @@ use crate::{
             EmbeddingTarget, ProjectContext, add_project_context, assemble_prompts_with_budget,
             begin_history_snapshot, build_retrieval_prompt, embed_messages, embed_retrieval_query,
             end_history_snapshot, has_searchable_project_sources, load_project_context,
-            load_recent_prompts, load_summary, project_instructions_text,
-            summary_usable_with_cutoff, update_conversation_summary,
+            load_summary, project_instructions_text, summary_usable_with_cutoff,
+            update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
         reply_ledger::{charge_unsaved_reply, save_reply},
@@ -110,7 +113,7 @@ use rust_decimal::prelude::ToPrimitive;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::{NotSet, Set},
-    ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, QueryTrait,
+    EntityTrait, IntoActiveModel,
     prelude::Decimal,
 };
 use serde_json::{Value, json};
@@ -801,6 +804,7 @@ pub async fn handle_chat_stream(
         )
         .await;
 
+        let history_attachment_bytes = history_attachment_budget(&req.messages, is_image_gen);
         let snapshot = begin_history_snapshot(&app_state.database).await?;
         // A new message continues the thread on screen; an edit's new version takes the edited
         // message's parent instead, so the two become versions of each other.
@@ -814,6 +818,7 @@ pub async fn handle_chat_stream(
                 conversation_id,
                 app_state.settings.rag.recent_message_pairs,
                 history_cutoff,
+                history_attachment_bytes,
             )
             .await?;
             let recent_boundary = recent.boundary;
@@ -849,31 +854,13 @@ pub async fn handle_chat_stream(
                 });
             }
         } else {
-            let previous_messages = messages::Entity::find()
-                .filter(messages::Column::ConversationId.eq(conversation_id))
-                .filter(messages::Column::Deleted.eq(false))
-                .apply_if(history_cutoff, |query, cutoff| {
-                    query.filter(messages::Column::CreatedAt.lt(cutoff))
-                })
-                .order_by_asc(messages::Column::CreatedAt)
-                .all(&snapshot)
-                .await
-                .map_err(|e| {
-                    eprintln!("DB get messages error {:?}", e);
-                    AppError::DbTimeout
-                })?;
-            recent_prompts = previous_messages
-                .into_iter()
-                .map(|message| Prompt {
-                    text: message.message_content,
-                    role: message.role,
-                    files: message
-                        .metadata
-                        .and_then(|json| json.get("files").cloned())
-                        .and_then(|files_val| serde_json::from_value::<Vec<File>>(files_val).ok())
-                        .unwrap_or_default(),
-                })
-                .collect::<Vec<Prompt>>();
+            recent_prompts = load_history(
+                &snapshot,
+                conversation_id,
+                history_cutoff,
+                history_attachment_bytes,
+            )
+            .await?;
         }
         end_history_snapshot(snapshot).await?;
         (conversation_id, None)

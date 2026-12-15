@@ -7,7 +7,10 @@ use uuid::Uuid;
 
 use crate::{
     error::AppError,
-    models::{artifacts, conversations, files},
+    models::{
+        artifacts, conversations,
+        files::{self, FileUploadStatus},
+    },
     services::file_storage::read_model_bytes,
 };
 
@@ -38,6 +41,7 @@ pub async fn get_artifact_owned(
     };
 
     let file = files::Entity::find_by_id(artifact.file_id)
+        .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
         .one(db)
         .await
         .map_err(|error| {

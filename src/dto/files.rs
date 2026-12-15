@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::models::files::FileUploadStatus;
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_with::{base64::Base64, serde_as};
@@ -18,12 +17,6 @@ pub struct Attachment {
     pub name: String,
     #[serde(rename = "type")]
     pub content_type: String,
-}
-
-impl Attachment {
-    pub fn get_base64(&self) -> Option<String> {
-        self.file.as_ref().map(|buff| BASE64.encode(buff))
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, IntoParams, Clone)]

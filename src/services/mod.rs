@@ -25,6 +25,7 @@ pub mod catalog_download;
 mod catalog_spend_tests;
 pub mod chat_attachments;
 pub mod chat_helpers;
+pub mod chat_history;
 pub mod chat_share_notifications;
 pub mod chat_shares_helpers;
 pub mod chat_stream_helpers;
