@@ -25,7 +25,7 @@ use crate::{
     error::AppError,
     models::notifications,
     services::{
-        chat_share_notifications::{event_is_visible, visible_condition},
+        chat_share_notifications::{Delivery, delivery, visible_condition},
         notifications::to_notification_dto,
     },
     state::SharedState,
@@ -150,13 +150,15 @@ pub async fn stream_my_notifications(
     let sse_stream = async_stream::try_stream! {
         loop {
             match rx.recv().await {
-                Ok(event) => {
-                    if event_is_visible(&state, &event, user_id).await {
+                Ok(event) => match delivery(&state, &event, user_id).await {
+                    Delivery::Send => {
                         let data = serde_json::to_string(&event.notification)
                             .unwrap_or_else(|_| "{}".to_string());
                         yield Event::default().event("notification").data(data);
                     }
-                }
+                    Delivery::Skip => continue,
+                    Delivery::Close => break,
+                },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     continue;
                 }

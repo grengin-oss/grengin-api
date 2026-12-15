@@ -8,8 +8,9 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use uuid::Uuid;
 
 use crate::{
+    auth::error::AuthError,
     dto::admin_department::DepartmentModelKey,
-    models::{department_allowed_models, departments},
+    models::{department_allowed_models, departments, users},
 };
 
 #[derive(Debug)]
@@ -98,6 +99,32 @@ pub async fn effective_allowed_models(
     Ok(effective)
 }
 
+// None means every model is allowed. Callers must pass a failed lookup on rather than read it as
+// "no limit".
+pub async fn allowed_model_keys_for_user(
+    db: &sea_orm::DatabaseConnection,
+    user_id: Uuid,
+) -> Result<Option<HashSet<(String, String)>>, sea_orm::DbErr> {
+    let department_id = users::Entity::find_by_id(user_id)
+        .select_only()
+        .column(users::Column::DepartmentId)
+        .into_tuple::<Option<Uuid>>()
+        .one(db)
+        .await?
+        .flatten();
+    let Some(department_id) = department_id else {
+        return Ok(None);
+    };
+    Ok(effective_allowed_models(db, department_id)
+        .await?
+        .map(|models| {
+            models
+                .iter()
+                .map(|model| model_policy_key(&model.provider, &model.model))
+                .collect()
+        }))
+}
+
 pub async fn validate_allowed_models_subset(
     db: &sea_orm::DatabaseConnection,
     department_id: Option<Uuid>,
@@ -128,21 +155,37 @@ pub async fn validate_allowed_models_subset(
     Ok(())
 }
 
+pub fn ensure_retention_days_positive(retention_days: Option<i32>) -> Result<(), AuthError> {
+    if retention_days.is_some_and(|days| days <= 0) {
+        return Err(AuthError::InvalidRequest {
+            field: "retention_days",
+        });
+    }
+    Ok(())
+}
+
+// A parent without a limit of its own passes on the limit of the department above it.
 pub async fn validate_retention_days(
     db: &sea_orm::DatabaseConnection,
     parent_id: Option<Uuid>,
     retention_days: Option<i32>,
 ) -> Result<(), String> {
-    let Some(parent_id) = parent_id else {
+    let Some(days) = retention_days else {
         return Ok(());
     };
-    let parent = load_parent_row(db, parent_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let (Some(parent_days), Some(child_days)) = (parent.retention_days, retention_days) {
-        if child_days > parent_days {
-            return Err("retention_days must be <= parent retention_days".to_string());
+    let mut current = parent_id;
+    let mut visited = HashSet::new();
+    while let Some(department_id) = current {
+        if !visited.insert(department_id) || visited.len() > 10 {
+            return Err("invalid department ancestry".to_string());
         }
+        let ancestor = load_parent_row(db, department_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if ancestor.retention_days.is_some_and(|limit| days > limit) {
+            return Err("retention_days must be <= every parent's retention_days".to_string());
+        }
+        current = ancestor.parent_id;
     }
     Ok(())
 }

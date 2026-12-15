@@ -10,11 +10,13 @@ use crate::{
     models::{
         conversation_projects, conversations, files, files::FileUploadStatus, mcp_servers,
         project_mcp_servers, project_members, project_members::ProjectMemberRole, project_sources,
-        project_sources::ProcessingStatus, projects, projects::ProjectVisibility,
+        project_sources::ProcessingStatus, projects, projects::ProjectVisibility, users,
+        users::UserStatus,
     },
     services::mcp_helpers::require_server_access,
     state::SharedState,
 };
+use migration::extension::postgres::PgExpr;
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder, QuerySelect, Select,
@@ -106,6 +108,81 @@ async fn find_project_member(
             eprintln!("db member check error: {e}");
             AuthError::DbTimeout
         })
+}
+
+// Matches the text as typed: an unescaped % or _ would list the whole organization.
+fn contains_pattern(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 2);
+    pattern.push('%');
+    for character in text.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern.push('%');
+    pattern
+}
+
+pub async fn search_addable_members(
+    db: &DatabaseConnection,
+    project: &projects::Model,
+    text: &str,
+    limit: u64,
+) -> Result<Vec<users::Model>, AuthError> {
+    let mut excluded: Vec<Uuid> = project_members::Entity::find()
+        .select_only()
+        .column(project_members::Column::UserId)
+        .filter(project_members::Column::ProjectId.eq(project.id))
+        .into_tuple::<Uuid>()
+        .all(db)
+        .await
+        .map_err(|e| {
+            eprintln!("db member ids error: {e}");
+            AuthError::DbTimeout
+        })?;
+    excluded.push(project.owner_id);
+    users::Entity::find()
+        .filter(users::Column::Status.eq(UserStatus::Active))
+        .filter(users::Column::Id.is_not_in(excluded))
+        .filter(
+            Condition::any()
+                .add(
+                    users::Column::Name
+                        .into_expr()
+                        .ilike(contains_pattern(text)),
+                )
+                .add(
+                    users::Column::Email
+                        .into_expr()
+                        .ilike(contains_pattern(text)),
+                ),
+        )
+        .limit(limit)
+        .all(db)
+        .await
+        .map_err(|e| {
+            eprintln!("db user search error: {e}");
+            AuthError::DbTimeout
+        })
+}
+
+pub async fn ensure_addable_member(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+) -> Result<(), AuthError> {
+    let active = users::Entity::find_by_id(user_id)
+        .filter(users::Column::Status.eq(UserStatus::Active))
+        .count(db)
+        .await
+        .map_err(|e| {
+            eprintln!("db member lookup error: {e}");
+            AuthError::DbTimeout
+        })?;
+    if active == 0 {
+        return Err(AuthError::ResourceNotFound);
+    }
+    Ok(())
 }
 
 pub async fn ensure_project_write_access(

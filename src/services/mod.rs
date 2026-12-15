@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(test)]
+mod account_access_tests;
 pub mod admin_user_helpers;
 pub mod ai_engine_defaults;
 pub mod ai_engine_helpers;

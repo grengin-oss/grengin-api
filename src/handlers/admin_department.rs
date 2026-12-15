@@ -42,7 +42,8 @@ use crate::{
             sync_department_allowed_models,
         },
         department_policies::{
-            load_allowed_models_map, validate_allowed_models_subset, validate_retention_days,
+            ensure_retention_days_positive, load_allowed_models_map,
+            validate_allowed_models_subset, validate_retention_days,
         },
         notifications::emit_budget_alerts,
         role_assignment::ensure_user_unassignment_allowed,
@@ -144,6 +145,7 @@ pub async fn create_department(
             })?;
     }
 
+    ensure_retention_days_positive(req.retention_days)?;
     validate_retention_days(&app_state.database, req.parent_id, req.retention_days)
         .await
         .map_err(|e| {
@@ -853,6 +855,7 @@ pub async fn update_department(
     let parent_changed = parent_id != dept.parent_id;
     let budget_period = req.budget_period.unwrap_or(dept.budget_period);
     let action_on_exceed = req.action_on_exceed.unwrap_or(dept.action_on_exceed);
+    ensure_retention_days_positive(req.retention_days)?;
     let retention_days = req.retention_days.or(dept.retention_days);
     let budget_allocated = match req.budget_allocated {
         Some(value) => requested_budget_allocation(value)?,

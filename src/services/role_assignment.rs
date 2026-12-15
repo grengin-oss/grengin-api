@@ -7,8 +7,8 @@ use std::{
 };
 
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter,
-    QuerySelect, RelationTrait, sea_query::LockType,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType,
+    PaginatorTrait, QueryFilter, QuerySelect, RelationTrait, sea_query::LockType,
 };
 use uuid::Uuid;
 
@@ -16,11 +16,13 @@ use crate::{
     auth::{
         error::AuthError,
         permissions::{
-            PERMISSION_ROLES_ASSIGN, PERMISSION_USERS_MANAGE, ROLE_SUPER_ADMIN, permission_key,
+            PERMISSION_MCP_ADMIN, PERMISSION_ROLES_ASSIGN, PERMISSION_USERS_MANAGE,
+            ROLE_SUPER_ADMIN, permission_key,
         },
     },
     dto::admin_roles::RoleChangeDeniedPayload,
     models::{
+        mcp_access_policies::{self, McpAccessType},
         permissions, role_permissions, roles, user_role_assignments,
         users::{self, UserStatus},
     },
@@ -38,6 +40,7 @@ pub enum RoleChangeDenial {
     SuperAdminMustBeOrgWide,
     ScopeOutsideAssignerScope,
     UserOutsideAssignerScope,
+    ConnectorAdminOnly,
     MissingRolePermissions(Vec<String>),
 }
 
@@ -48,6 +51,7 @@ impl fmt::Display for RoleChangeDenial {
             Self::SuperAdminMustBeOrgWide => "super_admin_must_be_org_wide",
             Self::ScopeOutsideAssignerScope => "scope_outside_assigner_scope",
             Self::UserOutsideAssignerScope => "user_outside_assigner_scope",
+            Self::ConnectorAdminOnly => "connector_admin_only",
             Self::MissingRolePermissions(_) => "missing_role_permissions",
         };
         f.write_str(reason)
@@ -337,6 +341,57 @@ pub async fn ensure_user_management_allowed(
         Ok(()) => Ok(()),
         Err(denial) => Err(deny(db, actor_id, denial, None, Some(target_user_id), None).await),
     }
+}
+
+// A connector access rule can name a role, so whoever decides who holds that role decides who
+// reaches the connector. Older rules name the role by its name only.
+async fn connector_rules_use_role(
+    db: &DatabaseConnection,
+    role: &roles::Model,
+) -> Result<bool, AuthError> {
+    mcp_access_policies::Entity::find()
+        .filter(mcp_access_policies::Column::AccessType.eq(McpAccessType::Role))
+        .filter(
+            Condition::any()
+                .add(mcp_access_policies::Column::RoleId.eq(role.id))
+                .add(
+                    Condition::all()
+                        .add(mcp_access_policies::Column::RoleId.is_null())
+                        .add(mcp_access_policies::Column::RoleName.eq(role.name.as_str())),
+                ),
+        )
+        .count(db)
+        .await
+        .map(|rules| rules > 0)
+        .map_err(|e| {
+            eprintln!("connector rules for role lookup error: {e}");
+            AuthError::DbTimeout
+        })
+}
+
+pub async fn ensure_role_holder_change_allowed(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+    role: &roles::Model,
+    target_user_id: Uuid,
+) -> Result<(), AuthError> {
+    ensure_user_management_allowed(db, actor_id, target_user_id).await?;
+    let actor = PermissionGrants::load(db, actor_id).await?;
+    if actor.is_super_admin()
+        || actor.holds(PERMISSION_MCP_ADMIN, DepartmentScope::OrgWide)
+        || !connector_rules_use_role(db, role).await?
+    {
+        return Ok(());
+    }
+    Err(deny(
+        db,
+        actor_id,
+        RoleChangeDenial::ConnectorAdminOnly,
+        Some(role.id),
+        Some(target_user_id),
+        None,
+    )
+    .await)
 }
 
 pub async fn ensure_user_unassignment_allowed(
