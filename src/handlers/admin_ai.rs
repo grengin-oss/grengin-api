@@ -492,7 +492,7 @@ pub async fn update_ai_engines_by_key(
         active_model.api_key_status = Set(status);
         active_model.api_key_validated_at = Set(Some(Utc::now()));
     }
-    let change = app_state.engine_changes.lock().await;
+    let change = app_state.engine_changes.write().await;
     let model = save_engine_if_unchanged(&app_state.database, &ai_engine, active_model).await?;
     app_state
         .live_models_cache
@@ -604,7 +604,7 @@ pub async fn delete_ai_engines_api_key_key(
     active_model.updated_at = Set(Utc::now());
     active_model.api_key_status = Set(ApiKeyStatus::NotConfigured);
     active_model.is_enabled = Set(false);
-    let change = app_state.engine_changes.lock().await;
+    let change = app_state.engine_changes.write().await;
     // Persist first: resolve_provider re-registers from the DB on a registry miss, so evicting
     // before the row is disabled lets a concurrent chat put the deleted key back until restart.
     active_model

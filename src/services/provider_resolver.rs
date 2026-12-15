@@ -12,7 +12,8 @@ use crate::{
     error::AppError,
     models::ai_engines,
     services::{
-        grengin_provider::split_model, provider_models::find_provider_model, provider_runtime,
+        engine_in_use::EngineProvider, grengin_provider::split_model,
+        provider_models::find_provider_model, provider_runtime,
     },
     state::SharedState,
 };
@@ -164,26 +165,61 @@ pub async fn resolve_provider(
     provider_key: &str,
 ) -> Result<Arc<dyn ProviderPlugin>, ResolveProviderError> {
     for _ in 0..RESOLVE_ATTEMPTS {
-        if let Some(provider) = state.provider_registry.get_by_str(provider_key).await {
+        if let Some(provider) = registered_provider(state, provider_key).await? {
             return Ok(provider);
         }
-        let engine = ai_engines::Entity::find()
-            .filter(ai_engines::Column::EngineKey.eq(provider_key))
-            .one(&state.database)
-            .await
-            .map_err(|_| ResolveProviderError::NotConfigured)?
-            .ok_or(ResolveProviderError::Unknown)?;
-        if !engine.is_enabled {
-            return Err(ResolveProviderError::Disabled);
-        }
+        let engine = enabled_engine(state, provider_key).await?;
         let provider = provider_runtime::build_provider(state, &engine)
             .await
             .map_err(|_| ResolveProviderError::NotConfigured)?;
         if register_if_unchanged(state, &engine, provider.clone()).await {
-            return Ok(provider);
+            return Ok(in_use(state, provider, engine));
         }
     }
     Err(ResolveProviderError::NotConfigured)
+}
+
+// An edit saves the engine and replaces its provider under the write lock, so under the read lock
+// the two match.
+async fn registered_provider(
+    state: &SharedState,
+    provider_key: &str,
+) -> Result<Option<Arc<dyn ProviderPlugin>>, ResolveProviderError> {
+    let _no_edit = state.engine_changes.read().await;
+    let Some(provider) = state.provider_registry.get_by_str(provider_key).await else {
+        return Ok(None);
+    };
+    let engine = enabled_engine(state, provider_key).await?;
+    Ok(Some(in_use(state, provider, engine)))
+}
+
+async fn enabled_engine(
+    state: &SharedState,
+    provider_key: &str,
+) -> Result<ai_engines::Model, ResolveProviderError> {
+    let engine = ai_engines::Entity::find()
+        .filter(ai_engines::Column::EngineKey.eq(provider_key))
+        .one(&state.database)
+        .await
+        .map_err(|_| ResolveProviderError::NotConfigured)?
+        .ok_or(ResolveProviderError::Unknown)?;
+    if engine.is_enabled {
+        Ok(engine)
+    } else {
+        Err(ResolveProviderError::Disabled)
+    }
+}
+
+fn in_use(
+    state: &SharedState,
+    provider: Arc<dyn ProviderPlugin>,
+    engine: ai_engines::Model,
+) -> Arc<dyn ProviderPlugin> {
+    Arc::new(EngineProvider::new(
+        state.database.clone(),
+        provider,
+        engine,
+    ))
 }
 
 async fn register_if_unchanged(
@@ -191,7 +227,7 @@ async fn register_if_unchanged(
     read: &ai_engines::Model,
     provider: Arc<dyn ProviderPlugin>,
 ) -> bool {
-    let _change = state.engine_changes.lock().await;
+    let _no_edit = state.engine_changes.read().await;
     let current = ai_engines::Entity::find_by_id(read.id)
         .one(&state.database)
         .await;
@@ -321,7 +357,7 @@ mod registration_tests {
         let engine = engine.insert(&fresh.db).await.expect("engine");
 
         // The deletion holds the lock; the request has read the old key and waits to register.
-        let deletion = state.engine_changes.lock().await;
+        let deletion = state.engine_changes.write().await;
         let request = tokio::spawn({
             let state = state.clone();
             async move { resolve_provider(&state, "openai").await.map(|_| ()) }
