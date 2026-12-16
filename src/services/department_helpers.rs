@@ -19,7 +19,10 @@ use crate::{
             department_funds, period_bounds, sum_child_allocations,
             sum_parent_cost_after_allocation,
         },
-        department_access::{ensure_member_release_to_parent_allowed, ensure_members_manageable},
+        department_access::{
+            department_parent, ensure_member_release_to_parent_allowed, ensure_members_manageable,
+        },
+        department_changes::settle_checks,
         permission_grants::{DepartmentScope, PermissionGrants, load_department_path},
         role_assignment::{
             check_user_unassignment, ensure_role_assignment_allowed,
@@ -267,14 +270,14 @@ pub async fn reparent_department<C: ConnectionTrait>(
     Ok(())
 }
 
-// The users FK sets department_id to NULL on delete, which would strand members outside every
-// department policy. Only an org-wide user manager may do that; anyone else moves them to the parent.
-async fn reassign_members_before_delete(
-    db: &DatabaseConnection,
+// Says which department the members join, if they need to be moved. The users FK sets department_id
+// to NULL on delete, which would strand members outside every department policy. Only an org-wide
+// user manager may do that; anyone else moves them to the parent.
+async fn plan_member_release(
     txn: &DatabaseTransaction,
     department_id: Uuid,
     actor_id: Uuid,
-) -> Result<(), AuthError> {
+) -> Result<Option<Uuid>, AuthError> {
     let members: Vec<Uuid> = users::Entity::find()
         .select_only()
         .column(users::Column::Id)
@@ -287,26 +290,25 @@ async fn reassign_members_before_delete(
             AuthError::DbTimeout
         })?;
     if members.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    ensure_members_manageable(db, actor_id, &members).await?;
-    let actor = PermissionGrants::load(db, actor_id).await?;
+    ensure_members_manageable(txn, actor_id, &members).await?;
+    let actor = PermissionGrants::load(txn, actor_id).await?;
     if check_user_unassignment(&actor).is_ok() {
-        return Ok(());
+        return Ok(None);
     }
-    ensure_member_release_to_parent_allowed(db, actor_id, department_id).await?;
-    let parent_id = departments::Entity::find_by_id(department_id)
-        .select_only()
-        .column(departments::Column::ParentId)
-        .into_tuple::<Option<Uuid>>()
-        .one(txn)
-        .await
-        .map_err(|e| {
-            eprintln!("department parent lookup error: {e}");
-            AuthError::DbTimeout
-        })?
-        .flatten()
-        .ok_or(AuthError::PermissionDenied)?;
+    ensure_member_release_to_parent_allowed(txn, actor_id, department_id).await?;
+    department_parent(txn, department_id)
+        .await?
+        .ok_or(AuthError::PermissionDenied)
+        .map(Some)
+}
+
+async fn move_members(
+    txn: &DatabaseTransaction,
+    department_id: Uuid,
+    parent_id: Uuid,
+) -> Result<(), AuthError> {
     users::Entity::update_many()
         .filter(users::Column::DepartmentId.eq(department_id))
         .col_expr(users::Column::DepartmentId, Expr::value(parent_id))
@@ -321,8 +323,8 @@ async fn reassign_members_before_delete(
 }
 
 // A funded department may only take what its parent still has free for children.
-pub async fn ensure_allocation_fits_parent(
-    db: &DatabaseConnection,
+pub async fn ensure_allocation_fits_parent<C: ConnectionTrait>(
+    db: &C,
     parent_id: Uuid,
     department_id: Uuid,
     budget_allocated: Decimal,
@@ -367,8 +369,8 @@ pub async fn ensure_allocation_fits_parent(
 
 // Shrinking a department below what its children already hold would hand that money back to the
 // parent while the children keep spending it.
-pub async fn ensure_allocation_covers_children(
-    db: &DatabaseConnection,
+pub async fn ensure_allocation_covers_children<C: ConnectionTrait>(
+    db: &C,
     department_id: Uuid,
     budget_allocated: Decimal,
 ) -> Result<(), AuthError> {
@@ -413,6 +415,23 @@ async fn hand_spending_to_parent(
     Ok(())
 }
 
+async fn check_department_delete(
+    txn: &DatabaseTransaction,
+    department_id: Uuid,
+    actor_id: Uuid,
+) -> Result<Option<Uuid>, AuthError> {
+    AuthorizationService::new(txn)
+        .ensure_permission(
+            actor_id,
+            PERMISSION_DEPARTMENTS_MANAGE,
+            Some(department_id),
+            PermissionScopeMode::RequireOrgWide,
+            Some(department_id),
+        )
+        .await?;
+    plan_member_release(txn, department_id, actor_id).await
+}
+
 pub async fn delete_department_with_scoped_assignments(
     db: &DatabaseConnection,
     department_id: Uuid,
@@ -423,16 +442,11 @@ pub async fn delete_department_with_scoped_assignments(
         AuthError::DbTimeout
     })?;
     lock_department(&txn, department_id).await?;
-    AuthorizationService::new(db)
-        .ensure_permission(
-            actor_id,
-            PERMISSION_DEPARTMENTS_MANAGE,
-            Some(department_id),
-            PermissionScopeMode::RequireOrgWide,
-            Some(department_id),
-        )
-        .await?;
-    reassign_members_before_delete(db, &txn, department_id, actor_id).await?;
+    let checked = check_department_delete(&txn, department_id, actor_id).await;
+    let (txn, members_join) = settle_checks(txn, checked).await?;
+    if let Some(parent_id) = members_join {
+        move_members(&txn, department_id, parent_id).await?;
+    }
     hand_spending_to_parent(&txn, department_id).await?;
     let assignments = user_role_assignments::Entity::find()
         .filter(user_role_assignments::Column::ScopeDepartmentId.eq(department_id))
@@ -482,8 +496,8 @@ pub async fn delete_department_with_scoped_assignments(
 
 // PUT checks the new parent's budget before moving anything, so a move under the department
 // itself or one of its descendants is refused here first and answers 409, as /move does.
-pub async fn ensure_parent_outside_subtree(
-    db: &DatabaseConnection,
+pub async fn ensure_parent_outside_subtree<C: ConnectionTrait>(
+    db: &C,
     department_id: Uuid,
     new_parent_id: Option<Uuid>,
 ) -> Result<(), AuthError> {
@@ -500,8 +514,8 @@ pub async fn ensure_parent_outside_subtree(
 // For a department being created: it isn't visible to other connections until the creating
 // transaction commits, so the checks run against its path instead of reading it back by id.
 // The creator's automatic grant is planned here too, so it lands in the same transaction.
-pub async fn plan_new_department_admins(
-    db: &DatabaseConnection,
+pub async fn plan_new_department_admins<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Uuid,
     department_path: &str,
@@ -540,7 +554,7 @@ pub async fn plan_new_department_admins(
     })
 }
 
-async fn department_admin_role(db: &DatabaseConnection) -> Result<roles::Model, AuthError> {
+async fn department_admin_role<C: ConnectionTrait>(db: &C) -> Result<roles::Model, AuthError> {
     roles::Entity::find()
         .filter(roles::Column::Name.eq(ROLE_DEPARTMENT_ADMIN))
         .one(db)
@@ -552,8 +566,8 @@ async fn department_admin_role(db: &DatabaseConnection) -> Result<roles::Model, 
         .ok_or(AuthError::ResourceNotFound)
 }
 
-async fn ensure_users_exist(
-    db: &DatabaseConnection,
+async fn ensure_users_exist<C: ConnectionTrait>(
+    db: &C,
     user_ids: &HashSet<Uuid>,
 ) -> Result<(), AuthError> {
     if user_ids.is_empty() {
@@ -585,14 +599,13 @@ pub struct DepartmentAdminChanges {
 
 // Runs every check and works out the changes without writing, so a caller can refuse the
 // request before committing its other updates.
-pub async fn plan_department_admin_sync(
-    authz: &AuthorizationService<'_>,
-    db: &DatabaseConnection,
+pub async fn plan_department_admin_sync<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Uuid,
     department_admin_ids: &[Uuid],
 ) -> Result<DepartmentAdminChanges, AuthError> {
-    authz
+    AuthorizationService::new(db)
         .ensure_permission(
             actor_id,
             PERMISSION_ROLES_ASSIGN,

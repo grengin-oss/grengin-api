@@ -12,7 +12,8 @@ use crate::{
 use chrono::{DateTime, Datelike, TimeZone, Utc, Weekday};
 use rust_decimal::Decimal;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, sea_query::Expr,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
+    sea_query::Expr,
 };
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -24,8 +25,8 @@ struct BudgetNode {
     action_on_exceed: ActionOnExceed,
 }
 
-async fn load_budget_nodes(
-    db: &DatabaseConnection,
+async fn load_budget_nodes<C: ConnectionTrait>(
+    db: &C,
 ) -> Result<HashMap<Uuid, BudgetNode>, sea_orm::DbErr> {
     let rows = departments::Entity::find()
         .select_only()
@@ -197,8 +198,8 @@ pub fn period_bounds(
     }
 }
 
-pub async fn sum_child_allocations(
-    db: &DatabaseConnection,
+pub async fn sum_child_allocations<C: ConnectionTrait>(
+    db: &C,
     parent_id: Uuid,
     exclude_child: Option<Uuid>,
 ) -> Result<Decimal, sea_orm::DbErr> {
@@ -228,8 +229,8 @@ pub async fn sum_department_cost_in_range(
     sum_spending_cost(db, members, start, end).await
 }
 
-pub async fn sum_parent_cost_after_allocation(
-    db: &DatabaseConnection,
+pub async fn sum_parent_cost_after_allocation<C: ConnectionTrait>(
+    db: &C,
     parent: Uuid,
     child: Uuid,
     allocated: Decimal,
@@ -254,8 +255,8 @@ fn spending_members_after_allocation(
     budget_spending_members(nodes, parent)
 }
 
-async fn sum_spending_cost(
-    db: &DatabaseConnection,
+async fn sum_spending_cost<C: ConnectionTrait>(
+    db: &C,
     members: HashSet<Uuid>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,

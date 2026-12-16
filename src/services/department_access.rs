@@ -196,8 +196,8 @@ pub async fn member_move_denial<C: ConnectionTrait>(
 }
 
 // Moving a member changes the policies that bind them, so it needs the same authority as editing them.
-pub async fn ensure_members_manageable(
-    db: &DatabaseConnection,
+pub async fn ensure_members_manageable<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     user_ids: &[Uuid],
 ) -> Result<(), AuthError> {
@@ -240,8 +240,8 @@ pub async fn removed_members_join_parent(
     }
 }
 
-async fn department_parent(
-    db: &DatabaseConnection,
+pub async fn department_parent<C: ConnectionTrait>(
+    db: &C,
     department_id: Uuid,
 ) -> Result<Option<Uuid>, AuthError> {
     departments::Entity::find_by_id(department_id)
@@ -257,8 +257,8 @@ async fn department_parent(
         })
 }
 
-pub async fn ensure_member_release_to_parent_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_member_release_to_parent_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Uuid,
 ) -> Result<(), AuthError> {
@@ -282,8 +282,8 @@ pub async fn ensure_member_release_to_parent_allowed(
     finish(db, actor_id, Some(parent_id), result).await
 }
 
-pub async fn ensure_reparent_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_reparent_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Uuid,
     new_parent_id: Option<Uuid>,
@@ -299,8 +299,8 @@ pub async fn ensure_reparent_allowed(
     finish(db, actor_id, Some(department_id), result).await
 }
 
-pub async fn ensure_budget_change_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_budget_change_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Uuid,
     allocator_department_id: Option<Uuid>,
@@ -314,8 +314,8 @@ pub async fn ensure_budget_change_allowed(
     finish(db, actor_id, Some(department_id), result).await
 }
 
-async fn finish(
-    db: &DatabaseConnection,
+async fn finish<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Option<Uuid>,
     result: Result<(), DepartmentChangeDenial>,
@@ -326,8 +326,8 @@ async fn finish(
     }
 }
 
-pub async fn deny_department_change(
-    db: &DatabaseConnection,
+pub async fn deny_department_change<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Option<Uuid>,
     denial: DepartmentChangeDenial,

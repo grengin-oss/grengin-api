@@ -43,6 +43,9 @@ pub mod connectors_helpers;
 pub mod conversation_access;
 pub mod conversation_titles;
 pub mod department_access;
+pub mod department_changes;
+#[cfg(test)]
+mod department_changes_tests;
 pub mod department_helpers;
 pub mod department_members;
 pub mod department_policies;
