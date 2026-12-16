@@ -142,6 +142,9 @@ pub const PERMISSION_SKILLS_VIEW: &str = "skills:view";
 pub const PERMISSION_SKILLS_MANAGE: &str = "skills:manage";
 pub const PERMISSION_CHATS_SHARE: &str = "chats:share";
 
+// The only permissions that can be switched on and off in the built-in User role.
+pub const MEMBER_FEATURES: &[&str] = &[PERMISSION_CHATS_SHARE];
+
 pub fn permission_key(domain: &str, action: &str) -> String {
     format!("{domain}:{action}")
 }

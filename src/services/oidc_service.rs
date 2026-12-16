@@ -38,7 +38,7 @@ use openidconnect::{
     core::{CoreIdToken, CoreIdTokenClaims, CoreUserInfoClaims},
 };
 use openidconnect::{OAuth2TokenResponse, TokenResponse as OidcTokenResponse};
-use sea_orm::sea_query::{Expr, Func};
+use sea_orm::sea_query::{Expr, Func, SimpleExpr};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
     DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
@@ -445,19 +445,20 @@ fn ensure_login_status(status: &UserStatus) -> Result<(), AuthError> {
     }
 }
 
+fn holds_identity(login: &SsoLogin<'_>) -> SimpleExpr {
+    let identity = serde_json::json!({ login.normalized_provider(): { "subject": login.subject } });
+    Expr::cust_with_values(r#""identities" @> $1::jsonb"#, [identity])
+}
+
 async fn find_user_by_identity(
     txn: &DatabaseTransaction,
     login: &SsoLogin<'_>,
 ) -> Result<Option<Uuid>, AuthError> {
     let provider = login.normalized_provider();
-    let identity_match = serde_json::json!({ provider.clone(): { "subject": login.subject } });
     // Oldest first: a duplicate row for one identity can only come from a lost first-login race,
     // and the oldest is the one that was provisioned (and, on a fresh instance, made Super Admin).
     let user = users::Entity::find()
-        .filter(Expr::cust_with_values(
-            r#""identities" @> $1::jsonb"#,
-            [identity_match],
-        ))
+        .filter(holds_identity(login))
         .filter(users::Column::Status.ne(UserStatus::Deleted))
         .order_by_asc(users::Column::CreatedAt)
         .one(txn)
@@ -573,16 +574,19 @@ async fn claim_existing_user(
     Ok(Some(user))
 }
 
-// A deleted account keeps its legacy subject (unique) and email, so provisioning would either
+// A deleted account keeps its identities, legacy subject (unique) and email, so provisioning would either
 // conflict or quietly give a removed person a fresh account.
 async fn ensure_not_deleted_account(
     txn: &DatabaseTransaction,
     login: &SsoLogin<'_>,
     email: &str,
 ) -> Result<(), AuthError> {
-    let mut holder = Condition::any().add(
-        Expr::expr(Func::lower(Expr::col(users::Column::Email))).eq(Func::lower(Expr::val(email))),
-    );
+    let mut holder = Condition::any()
+        .add(
+            Expr::expr(Func::lower(Expr::col(users::Column::Email)))
+                .eq(Func::lower(Expr::val(email))),
+        )
+        .add(holds_identity(login));
     if let Some(subject) = login.legacy_subject("google") {
         holder = holder.add(users::Column::GoogleId.eq(subject));
     }
@@ -2058,6 +2062,14 @@ mod tests {
             resolve_sso_user(db, &other_subject).await,
             Err(AuthError::AccountDeactivated)
         ));
+        let renamed = keycloak_login("ada-subject", "ada.lovelace@example.com", &linking);
+        assert!(
+            matches!(
+                resolve_sso_user(db, &renamed).await,
+                Err(AuthError::AccountDeactivated)
+            ),
+            "a new email at the identity provider is still the same removed person"
+        );
         assert_eq!(user_count(db).await, 2);
         fresh.remove().await;
     }

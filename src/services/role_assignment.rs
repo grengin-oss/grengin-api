@@ -7,8 +7,8 @@ use std::{
 };
 
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter,
-    QuerySelect, RelationTrait, sea_query::LockType,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType,
+    PaginatorTrait, QueryFilter, QuerySelect, RelationTrait, sea_query::LockType,
 };
 use uuid::Uuid;
 
@@ -16,11 +16,13 @@ use crate::{
     auth::{
         error::AuthError,
         permissions::{
-            PERMISSION_ROLES_ASSIGN, PERMISSION_USERS_MANAGE, ROLE_SUPER_ADMIN, permission_key,
+            MEMBER_FEATURES, PERMISSION_MCP_ADMIN, PERMISSION_ROLES_ASSIGN,
+            PERMISSION_USERS_MANAGE, ROLE_SUPER_ADMIN, ROLE_USER, permission_key,
         },
     },
     dto::admin_roles::RoleChangeDeniedPayload,
     models::{
+        mcp_access_policies::{self, McpAccessType},
         permissions, role_permissions, roles, user_role_assignments,
         users::{self, UserStatus},
     },
@@ -38,6 +40,10 @@ pub enum RoleChangeDenial {
     SuperAdminMustBeOrgWide,
     ScopeOutsideAssignerScope,
     UserOutsideAssignerScope,
+    ConnectorAdminOnly,
+    SystemRoleFixed,
+    SystemRoleNameFixed,
+    MemberFeaturesOnly,
     MissingRolePermissions(Vec<String>),
 }
 
@@ -48,6 +54,10 @@ impl fmt::Display for RoleChangeDenial {
             Self::SuperAdminMustBeOrgWide => "super_admin_must_be_org_wide",
             Self::ScopeOutsideAssignerScope => "scope_outside_assigner_scope",
             Self::UserOutsideAssignerScope => "user_outside_assigner_scope",
+            Self::ConnectorAdminOnly => "connector_admin_only",
+            Self::SystemRoleFixed => "system_role_fixed",
+            Self::SystemRoleNameFixed => "system_role_name_fixed",
+            Self::MemberFeaturesOnly => "member_features_only",
             Self::MissingRolePermissions(_) => "missing_role_permissions",
         };
         f.write_str(reason)
@@ -90,11 +100,37 @@ pub fn check_super_admin_grant_scope(
     }
 }
 
+// Admin roles mean the same thing in every workspace, so people copy one to change it. User is
+// what everyone gets, so its member features can be switched, but never into an admin role.
+// Sign-up and migrations find it by name.
+pub fn check_role_update(
+    role: &roles::Model,
+    new_name: Option<&str>,
+    changed_permissions: &[String],
+) -> Result<(), RoleChangeDenial> {
+    if !role.is_system {
+        Ok(())
+    } else if role.name != ROLE_USER {
+        Err(RoleChangeDenial::SystemRoleFixed)
+    } else if new_name.is_some_and(|name| name != role.name) {
+        Err(RoleChangeDenial::SystemRoleNameFixed)
+    } else if changed_permissions
+        .iter()
+        .any(|key| !MEMBER_FEATURES.contains(&key.as_str()))
+    {
+        Err(RoleChangeDenial::MemberFeaturesOnly)
+    } else {
+        Ok(())
+    }
+}
+
+// Covers removals as well as additions: taking a permission from a role takes it from everyone
+// who holds the role, so it needs the same authority as granting it.
 pub fn check_role_definition(
     editor: &PermissionGrants,
-    added_permissions: &[String],
+    changed_permissions: &[String],
 ) -> Result<(), RoleChangeDenial> {
-    check_permissions_held(editor, added_permissions, DepartmentScope::OrgWide)
+    check_permissions_held(editor, changed_permissions, DepartmentScope::OrgWide)
 }
 
 // Changing a user's profile, status or account reaches every right that user holds, so the
@@ -133,16 +169,15 @@ pub fn check_user_unassignment(actor: &PermissionGrants) -> Result<(), RoleChang
     }
 }
 
-pub fn added_permissions(existing: &[String], requested: &[String]) -> Vec<String> {
+pub fn changed_permissions(existing: &[String], requested: &[String]) -> Vec<String> {
     let existing: HashSet<&String> = existing.iter().collect();
-    let mut added: Vec<String> = requested
-        .iter()
-        .filter(|permission| !existing.contains(permission))
-        .cloned()
+    let requested: HashSet<&String> = requested.iter().collect();
+    let mut changed: Vec<String> = existing
+        .symmetric_difference(&requested)
+        .map(|permission| permission.to_string())
         .collect();
-    added.sort_unstable();
-    added.dedup();
-    added
+    changed.sort_unstable();
+    changed
 }
 
 fn check_permissions_held(
@@ -161,8 +196,8 @@ fn check_permissions_held(
     }
 }
 
-pub async fn load_role_permission_keys(
-    db: &DatabaseConnection,
+pub async fn load_role_permission_keys<C: ConnectionTrait>(
+    db: &C,
     role_id: Uuid,
 ) -> Result<Vec<String>, AuthError> {
     let rows = role_permissions::Entity::find()
@@ -189,8 +224,8 @@ pub async fn load_role_permission_keys(
 
 // Resolved before anything is written, so an unknown or repeated key cannot leave a role
 // half-saved: a new role row without its permissions, or an existing role stripped of them.
-pub async fn resolve_permission_ids(
-    db: &DatabaseConnection,
+pub async fn resolve_permission_ids<C: ConnectionTrait>(
+    db: &C,
     keys: &[String],
 ) -> Result<Vec<(String, Uuid)>, AuthError> {
     let catalog: HashMap<String, Uuid> = permissions::Entity::find()
@@ -310,17 +345,26 @@ pub async fn ensure_role_grant_allowed(
     ensure_role_assignment_allowed(db, actor_id, role, scope_department_id, user_ids).await
 }
 
+pub async fn deny_role_change(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+    role_id: Uuid,
+    denial: RoleChangeDenial,
+) -> AuthError {
+    deny(db, actor_id, denial, Some(role_id), None, None).await
+}
+
 pub async fn ensure_role_definition_allowed(
     db: &DatabaseConnection,
     actor_id: Uuid,
     role_id: Option<Uuid>,
-    added_permissions: &[String],
+    changed_permissions: &[String],
 ) -> Result<(), AuthError> {
-    if added_permissions.is_empty() {
+    if changed_permissions.is_empty() {
         return Ok(());
     }
     let editor = PermissionGrants::load(db, actor_id).await?;
-    match check_role_definition(&editor, added_permissions) {
+    match check_role_definition(&editor, changed_permissions) {
         Ok(()) => Ok(()),
         Err(denial) => Err(deny(db, actor_id, denial, role_id, None, None).await),
     }
@@ -354,6 +398,62 @@ pub async fn ensure_user_management_allowed(
         None => Ok(()),
         Some(denial) => Err(deny_user_management(db, actor_id, target_user_id, denial).await),
     }
+}
+
+// A connector access rule can name a role, so whoever decides who holds that role across the
+// organization decides who reaches the connector. A role held for one department only never
+// matches such a rule. Older rules name the role by its name only.
+async fn connector_rules_use_role(
+    db: &DatabaseConnection,
+    role: &roles::Model,
+) -> Result<bool, AuthError> {
+    mcp_access_policies::Entity::find()
+        .filter(mcp_access_policies::Column::AccessType.eq(McpAccessType::Role))
+        .filter(
+            Condition::any()
+                .add(mcp_access_policies::Column::RoleId.eq(role.id))
+                .add(
+                    Condition::all()
+                        .add(mcp_access_policies::Column::RoleId.is_null())
+                        .add(mcp_access_policies::Column::RoleName.eq(role.name.as_str())),
+                ),
+        )
+        .count(db)
+        .await
+        .map(|rules| rules > 0)
+        .map_err(|e| {
+            eprintln!("connector rules for role lookup error: {e}");
+            AuthError::DbTimeout
+        })
+}
+
+pub async fn ensure_role_holder_change_allowed(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+    role: &roles::Model,
+    scope_department_id: Option<Uuid>,
+    target_user_id: Uuid,
+) -> Result<(), AuthError> {
+    ensure_user_management_allowed(db, actor_id, target_user_id).await?;
+    if scope_department_id.is_some() {
+        return Ok(());
+    }
+    let actor = PermissionGrants::load(db, actor_id).await?;
+    if actor.is_super_admin()
+        || actor.holds(PERMISSION_MCP_ADMIN, DepartmentScope::OrgWide)
+        || !connector_rules_use_role(db, role).await?
+    {
+        return Ok(());
+    }
+    Err(deny(
+        db,
+        actor_id,
+        RoleChangeDenial::ConnectorAdminOnly,
+        Some(role.id),
+        Some(target_user_id),
+        None,
+    )
+    .await)
 }
 
 pub async fn ensure_user_unassignment_allowed(
@@ -449,7 +549,10 @@ pub async fn ensure_active_super_admin_remains<C: ConnectionTrait>(
 mod tests {
     use super::*;
     use crate::{
-        auth::permissions::ROLE_DEPARTMENT_ADMIN,
+        auth::permissions::{
+            PERMISSION_CHATS_SHARE, ROLE_DEPARTMENT_ADMIN, ROLE_FINANCE_ADMIN, ROLE_HR_ADMIN,
+            ROLE_IT_ADMIN, ROLE_OBSERVER,
+        },
         services::permission_grants::tests::{grant, role},
     };
 
@@ -740,14 +843,64 @@ mod tests {
     }
 
     #[test]
-    fn added_permissions_ignores_kept_and_removed_permissions() {
+    fn changed_permissions_lists_additions_and_removals_but_not_kept_ones() {
         let existing = keys(&["users:view", "users:manage"]);
         let requested = keys(&["users:view", "budget:view", "budget:view"]);
         assert_eq!(
-            added_permissions(&existing, &requested),
-            keys(&["budget:view"])
+            changed_permissions(&existing, &requested),
+            keys(&["budget:view", "users:manage"])
         );
-        assert!(added_permissions(&existing, &keys(&[])).is_empty());
+        assert!(changed_permissions(&existing, &existing).is_empty());
+    }
+
+    fn role_model(name: &str, is_system: bool) -> roles::Model {
+        roles::Model {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            is_system,
+            created_at: Default::default(),
+            updated_at: Default::default(),
+        }
+    }
+
+    #[test]
+    fn only_the_member_features_of_the_user_role_are_editable() {
+        for name in [
+            ROLE_SUPER_ADMIN,
+            ROLE_HR_ADMIN,
+            ROLE_FINANCE_ADMIN,
+            ROLE_IT_ADMIN,
+            ROLE_DEPARTMENT_ADMIN,
+            ROLE_OBSERVER,
+        ] {
+            let role = role_model(name, true);
+            for new_name in [None, Some(name), Some("Renamed")] {
+                assert_eq!(
+                    check_role_update(&role, new_name, &[]),
+                    Err(RoleChangeDenial::SystemRoleFixed)
+                );
+            }
+        }
+        let user = role_model(ROLE_USER, true);
+        let sharing = keys(&[PERMISSION_CHATS_SHARE]);
+        assert_eq!(check_role_update(&user, None, &sharing), Ok(()));
+        assert_eq!(check_role_update(&user, Some(ROLE_USER), &sharing), Ok(()));
+        assert_eq!(
+            check_role_update(&user, Some("Member"), &sharing),
+            Err(RoleChangeDenial::SystemRoleNameFixed)
+        );
+        assert_eq!(
+            check_role_update(&user, None, &keys(&[PERMISSION_CHATS_SHARE, "skills:view"])),
+            Err(RoleChangeDenial::MemberFeaturesOnly)
+        );
+        assert_eq!(
+            check_role_update(
+                &role_model("Custom", false),
+                Some("Renamed"),
+                &keys(&["skills:view"])
+            ),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1003,5 +1156,339 @@ mod tests {
             SuperAdminLoss::Assignment(owner_grant)
         ));
         assert!(keeps_active_super_admin(&[], SuperAdminLoss::User(owner)));
+    }
+
+    mod editing_built_in_roles {
+        use super::*;
+        use axum::{
+            Json,
+            extract::{Path, State},
+        };
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+
+        use crate::{
+            auth::claims::Claims,
+            dto::admin_roles::{RoleDto, RoleUpdateRequest},
+            handlers::{admin_roles, me},
+            services::{
+                department_helpers::tests::security_test_settings, role_definitions,
+                test_database::FreshDatabase,
+            },
+            state::{AppState, SharedState},
+        };
+
+        struct Workspace {
+            fresh: FreshDatabase,
+            state: SharedState,
+            owner: Uuid,
+            hr: Uuid,
+            member: Uuid,
+        }
+
+        fn claims(user_id: Uuid) -> Claims {
+            Claims {
+                sub: "tester".into(),
+                name: None,
+                user_id,
+                exp: usize::MAX,
+            }
+        }
+
+        fn sorted(mut values: Vec<String>) -> Vec<String> {
+            values.sort_unstable();
+            values
+        }
+
+        impl Workspace {
+            async fn create() -> Self {
+                let fresh = FreshDatabase::create().await;
+                let [owner, hr, member] = std::array::from_fn(|_| Uuid::new_v4());
+                let mut sql = String::new();
+                for (id, name, role) in [
+                    (owner, "owner", ROLE_SUPER_ADMIN),
+                    (hr, "hr", ROLE_HR_ADMIN),
+                    (member, "member", ROLE_USER),
+                ] {
+                    sql.push_str(&format!(
+                        r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                             VALUES ('{id}', 'active', '{name}@example.invalid', true, false, now(), now(), now());
+                           INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                             SELECT gen_random_uuid(), '{id}', id, NULL, '{id}', now(), now() FROM roles WHERE name = '{role}';"#
+                    ));
+                }
+                fresh.db.execute_unprepared(&sql).await.expect("fixture");
+                let state = AppState::for_tests(
+                    fresh.db.clone(),
+                    security_test_settings("postgres://unused".into()),
+                );
+                Self {
+                    fresh,
+                    state,
+                    owner,
+                    hr,
+                    member,
+                }
+            }
+
+            async fn role(&self, name: &str) -> roles::Model {
+                roles::Entity::find()
+                    .filter(roles::Column::Name.eq(name))
+                    .one(&self.fresh.db)
+                    .await
+                    .unwrap()
+                    .expect("role")
+            }
+
+            async fn grant(&self, role: &str, permission: &str) {
+                self.fresh
+                    .db
+                    .execute_unprepared(&format!(
+                        r#"INSERT INTO role_permissions ("roleId", "permissionId")
+                             SELECT r.id, p.id FROM roles r, permissions p
+                             WHERE r.name = '{role}' AND p.domain || ':' || p.action = '{permission}'"#
+                    ))
+                    .await
+                    .expect("grant");
+            }
+
+            async fn custom_role(&self, name: &str, permissions: &[&str]) -> Uuid {
+                let id = Uuid::new_v4();
+                self.fresh
+                    .db
+                    .execute_unprepared(&format!(
+                        r#"INSERT INTO roles (id, name, "isSystem", "createdAt", "updatedAt")
+                             VALUES ('{id}', '{name}', false, now(), now())"#
+                    ))
+                    .await
+                    .expect("custom role");
+                for permission in permissions {
+                    self.grant(name, permission).await;
+                }
+                id
+            }
+
+            async fn permissions_of(&self, name: &str) -> Vec<String> {
+                let role = self.role(name).await;
+                sorted(
+                    load_role_permission_keys(&self.fresh.db, role.id)
+                        .await
+                        .unwrap(),
+                )
+            }
+
+            async fn update(
+                &self,
+                actor: Uuid,
+                role: &str,
+                name: Option<&str>,
+                permissions: Option<Vec<String>>,
+            ) -> Result<RoleDto, AuthError> {
+                let role = self.role(role).await;
+                admin_roles::update_role(
+                    claims(actor),
+                    State(self.state.clone()),
+                    Path(role.id),
+                    Json(RoleUpdateRequest {
+                        name: name.map(str::to_string),
+                        permissions,
+                    }),
+                )
+                .await
+                .map(|(_, Json(role))| role)
+            }
+
+            async fn delete(&self, actor: Uuid, role: &str) -> Result<(), AuthError> {
+                let role = self.role(role).await;
+                admin_roles::delete_role(claims(actor), State(self.state.clone()), Path(role.id))
+                    .await
+                    .map(|_| ())
+            }
+
+            async fn shown_permissions(&self, user: Uuid) -> serde_json::Value {
+                let (_, Json(me)) = me::get_my_permissions(claims(user), State(self.state.clone()))
+                    .await
+                    .expect("effective permissions");
+                me.permissions
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+        async fn nobody_changes_an_admin_role_or_turns_user_into_one() {
+            let w = Workspace::create().await;
+            for name in [
+                ROLE_SUPER_ADMIN,
+                ROLE_HR_ADMIN,
+                ROLE_FINANCE_ADMIN,
+                ROLE_IT_ADMIN,
+                ROLE_DEPARTMENT_ADMIN,
+                ROLE_OBSERVER,
+            ] {
+                let before = w.permissions_of(name).await;
+                for (new_name, permissions) in [
+                    (None, Some(Vec::new())),
+                    (Some(name), Some(before.clone())),
+                    (Some("Renamed"), None),
+                ] {
+                    assert!(
+                        matches!(
+                            w.update(w.owner, name, new_name, permissions).await,
+                            Err(AuthError::PermissionDenied)
+                        ),
+                        "{name} should be fixed"
+                    );
+                }
+                assert!(matches!(
+                    w.delete(w.owner, name).await,
+                    Err(AuthError::PermissionDenied)
+                ));
+                assert_eq!(w.permissions_of(name).await, before);
+            }
+            for (new_name, permissions) in [
+                (None, Some(keys(&["chats:share", "skills:view"]))),
+                (Some("Member"), None),
+            ] {
+                assert!(matches!(
+                    w.update(w.owner, ROLE_USER, new_name, permissions).await,
+                    Err(AuthError::PermissionDenied)
+                ));
+            }
+            assert!(matches!(
+                w.delete(w.owner, ROLE_USER).await,
+                Err(AuthError::PermissionDenied)
+            ));
+            assert_eq!(w.permissions_of(ROLE_USER).await, keys(&["chats:share"]));
+            w.fresh.remove().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+        async fn switching_a_member_feature_takes_effect_for_people_who_already_hold_user() {
+            let w = Workspace::create().await;
+            assert!(w.shown_permissions(w.member).await["chats:share"].is_string());
+            for on in [false, true] {
+                let wanted = keys(if on { &["chats:share"] } else { &[] });
+                let saved = w
+                    .update(w.owner, ROLE_USER, Some(ROLE_USER), Some(wanted.clone()))
+                    .await
+                    .expect("update");
+                assert!(saved.is_system);
+                assert_eq!(saved.permissions, wanted);
+                let shown = w.shown_permissions(w.member).await;
+                assert_eq!(shown.get("chats:share").is_some(), on);
+                let grants = PermissionGrants::load(&w.fresh.db, w.member).await.unwrap();
+                assert_eq!(grants.holds("chats:share", DepartmentScope::OrgWide), on);
+            }
+            w.fresh.remove().await;
+        }
+
+        // `hr` may edit roles but holds no system:maintain. While its change waits, the owner adds
+        // that permission to the role, so the change must be judged against the new role.
+        #[tokio::test]
+        #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+        async fn an_edit_that_waited_is_checked_against_the_role_as_it_is_now() {
+            let w = Workspace::create().await;
+            let pool = w.fresh.single_connection().await;
+            w.grant(ROLE_HR_ADMIN, "roles:manage").await;
+            let edited = w.custom_role("Edited", &["users:view"]).await;
+            let deleted = w.custom_role("Deleted", &[]).await;
+            let request = || RoleUpdateRequest {
+                name: None,
+                permissions: Some(keys(&["roles:assign"])),
+            };
+            role_definitions::update_role(&pool, w.hr, edited, request())
+                .await
+                .expect("one connection is enough");
+
+            for role_id in [edited, deleted] {
+                let owner_edit = w.fresh.db.begin().await.unwrap();
+                owner_edit
+                    .execute_unprepared(&format!(
+                        r#"SELECT 1 FROM roles WHERE id = '{role_id}' FOR NO KEY UPDATE"#
+                    ))
+                    .await
+                    .unwrap();
+                let hr_change = async {
+                    if role_id == deleted {
+                        role_definitions::delete_role(&pool, w.hr, role_id).await
+                    } else {
+                        role_definitions::update_role(&pool, w.hr, role_id, request())
+                            .await
+                            .map(|_| ())
+                    }
+                };
+                let (changed, _) = tokio::join!(hr_change, async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    owner_edit
+                        .execute_unprepared(&format!(
+                            r#"INSERT INTO role_permissions ("roleId", "permissionId")
+                                 SELECT '{role_id}', id FROM permissions WHERE domain = 'system' AND action = 'maintain'"#
+                        ))
+                        .await
+                        .unwrap();
+                    owner_edit.commit().await.unwrap();
+                });
+                assert!(
+                    matches!(changed, Err(AuthError::PermissionDenied)),
+                    "{changed:?}"
+                );
+                assert!(
+                    load_role_permission_keys(&w.fresh.db, role_id)
+                        .await
+                        .unwrap()
+                        .contains(&"system:maintain".to_string()),
+                    "the owner's edit survives"
+                );
+            }
+            pool.close().await.unwrap();
+            w.fresh.remove().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+        async fn a_role_manager_cannot_add_remove_or_delete_permissions_they_lack() {
+            let w = Workspace::create().await;
+            assert!(matches!(
+                w.update(w.hr, ROLE_USER, None, Some(Vec::new())).await,
+                Err(AuthError::PermissionDenied)
+            ));
+            w.grant(ROLE_HR_ADMIN, "roles:manage").await;
+            w.custom_role("Platform", &["system:maintain"]).await;
+            w.custom_role("People", &["users:view"]).await;
+            assert!(matches!(
+                w.update(w.hr, "Platform", None, Some(Vec::new())).await,
+                Err(AuthError::PermissionDenied)
+            ));
+            assert!(matches!(
+                w.delete(w.hr, "Platform").await,
+                Err(AuthError::PermissionDenied)
+            ));
+            assert_eq!(
+                w.permissions_of("Platform").await,
+                keys(&["system:maintain"])
+            );
+            assert!(matches!(
+                w.update(
+                    w.hr,
+                    "People",
+                    None,
+                    Some(keys(&["users:view", "system:maintain"]))
+                )
+                .await,
+                Err(AuthError::PermissionDenied)
+            ));
+            w.update(
+                w.hr,
+                "People",
+                Some("Team leads"),
+                Some(keys(&["users:view", "departments:view"])),
+            )
+            .await
+            .expect("HR Admin holds departments:view");
+            w.delete(w.hr, "Team leads")
+                .await
+                .expect("holds both permissions");
+            w.fresh.remove().await;
+        }
     }
 }
