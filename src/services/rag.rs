@@ -1137,11 +1137,15 @@ pub fn add_project_context(
     prompts[message]
         .text
         .insert_str(0, &project_files_block(&text));
-    let insert_at = prompts
-        .iter()
-        .position(|prompt| prompt.role != ChatRole::System)
-        .unwrap_or(prompts.len());
-    prompts.insert(insert_at, rule);
+    // Joined to the first system prompt because a provider may accept only a few of them, or read
+    // only the first: Anthropic refuses a request with more than four cached blocks.
+    match prompts.first_mut() {
+        Some(first) if first.role == ChatRole::System => {
+            first.text.push_str("\n\n");
+            first.text.push_str(&rule.text);
+        }
+        _ => prompts.insert(0, rule),
+    }
 }
 
 impl ChatRole {
@@ -1292,19 +1296,21 @@ mod tests {
         super::add_project_context(&mut prompts, Some(&context), 8000);
         assert_eq!(
             prompts.len(),
-            5,
-            "no extra user turn, which some models refuse"
+            4,
+            "no extra turn or system prompt, which some models refuse"
         );
-        assert_eq!(prompts[0].text, "Rules");
-        assert_eq!(prompts[1].text, super::PROJECT_FILES_RULE);
-        assert_eq!(prompts[2].text, "Hello");
+        assert_eq!(
+            prompts[0].text,
+            format!("Rules\n\n{}", super::PROJECT_FILES_RULE)
+        );
+        assert_eq!(prompts[1].text, "Hello");
         assert!(
             prompts
                 .iter()
                 .filter(|prompt| prompt.role == ChatRole::System)
                 .all(|prompt| !prompt.text.contains("mallory") && !prompt.text.contains("brief"))
         );
-        let sent = &prompts[4];
+        let sent = &prompts[3];
         assert!(sent.role == ChatRole::User && sent.text.ends_with("Summarise the brief"));
         let id = sent.text.split('"').nth(1).unwrap();
         let (block, question) = sent
@@ -1313,6 +1319,38 @@ mod tests {
             .unwrap();
         assert!(block.contains(planted) && block.contains("brief.pdf (readable)"));
         assert_eq!(question.trim(), "Summarise the brief");
+    }
+
+    // Base rules, summary, retrieved messages and connector context already fill the four system
+    // blocks Anthropic can cache in one request.
+    #[test]
+    fn project_files_add_no_system_prompt_to_a_full_set() {
+        use crate::models::messages::ChatRole;
+        let context = super::ProjectContext::from_rows(
+            vec![chunk("Owners: Ana")],
+            true,
+            "Relevant project documents:",
+        )
+        .unwrap();
+        let mut prompts: Vec<_> = ["Rules", "Summary", "Retrieved", "Connectors"]
+            .into_iter()
+            .map(|text| crate::dto::prompt::Prompt {
+                role: ChatRole::System,
+                text: text.to_string(),
+                files: Vec::new(),
+            })
+            .chain([prompt("Who owns it?".into())])
+            .collect();
+        super::add_project_context(&mut prompts, Some(&context), 8000);
+        let system: Vec<_> = prompts
+            .iter()
+            .filter(|prompt| prompt.role == ChatRole::System)
+            .map(|prompt| prompt.text.as_str())
+            .collect();
+        assert_eq!(system.len(), 4);
+        assert!(system[0].starts_with("Rules") && system[0].ends_with(super::PROJECT_FILES_RULE));
+        assert_eq!(system[1..], ["Summary", "Retrieved", "Connectors"]);
+        assert!(prompts[4].text.contains("Owners: Ana"));
     }
 
     #[test]
