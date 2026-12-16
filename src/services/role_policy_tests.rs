@@ -311,27 +311,18 @@ async fn a_department_admin_removes_members_but_does_not_touch_their_accounts() 
         );
         assert_eq!(w.user(name).await.department_id, Some(team));
     }
-    w.assign("owner", "member", ROLE_DEPARTMENT_ADMIN, Some(w.sales))
-        .await
-        .expect("a second admin of the top-level team");
-    assert!(denied(w.remove_member("lead", w.sales, "member").await));
-    w.fresh
-        .db
-        .execute_unprepared(
-            r#"DELETE FROM user_role_assignments WHERE "scopeDepartmentId" IS NOT NULL
-                 AND "userId" = (SELECT id FROM users WHERE name = 'member')"#,
-        )
-        .await
-        .unwrap();
     w.remove_member("sublead", w.emea, "submember")
         .await
         .expect("remove from a sub-team");
     assert_eq!(w.user("submember").await.department_id, Some(w.sales));
-    w.remove_member("lead", w.sales, "member")
-        .await
-        .expect("remove from a top-level team");
-    assert_eq!(w.user("member").await.department_id, None);
-    for (name, team) in [("sublead", w.emea), ("lead", w.sales)] {
+    for name in ["member", "submember"] {
+        assert!(
+            denied(w.remove_member("lead", w.sales, name).await),
+            "{name} left every team's limits"
+        );
+        assert_eq!(w.user(name).await.department_id, Some(w.sales));
+    }
+    for (name, team) in [("sublead", w.emea), ("lead", w.sales), ("member", w.sales)] {
         w.remove_member("hr", team, name)
             .await
             .expect("HR unassigns directly");
