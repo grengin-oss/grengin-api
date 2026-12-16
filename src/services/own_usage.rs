@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, FromQueryResult,
-    sea_query::{Alias, Expr, Func, Query, SelectStatement},
+    sea_query::{Alias, Expr, Query, SelectStatement},
 };
 use uuid::Uuid;
 
@@ -112,14 +112,33 @@ fn summarize(start_date: NaiveDate, end_date: NaiveDate, rows: &[UsageRow]) -> O
 }
 
 // usage_logs is what team budgets count. Deleting a chat deletes its messages but not its spend.
-// A reply charged in several steps has one row per step, each with its tokens so far, so its
-// tokens are the largest of them and its cost is the sum.
+// A reply charged in several steps has one row per step, each with that step's cost and the reply's
+// tokens so far. Each step counts on its own day with the tokens it added, and the first one counts
+// the request. Earlier steps are read even when they precede the period, so a day's numbers don't
+// depend on which period is asked for.
 fn charged_usage(user_id: Uuid, from: DateTime<Utc>, until: DateTime<Utc>) -> SelectStatement {
-    let request = Alias::new("request");
-    let column = |name: &str| (request.clone(), Alias::new(name));
-    let per_request = Query::select()
+    // sea-query renders the frame's "1 PRECEDING" as "$1PRECEDING", which Postgres rejects.
+    let tokens_before = Expr::cust(
+        r#"MAX("totalTokens") OVER (PARTITION BY "identifier" ORDER BY "timestamp", "totalTokens"
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)"#,
+    );
+    let steps = Query::select()
+        .columns([
+            usage_logs::Column::Timestamp,
+            usage_logs::Column::ModelProvider,
+            usage_logs::Column::ModelName,
+            usage_logs::Column::TotalTokens,
+            usage_logs::Column::CostUsd,
+        ])
+        .expr_as(tokens_before, Alias::new("tokens_before"))
+        .from(usage_logs::Entity)
+        .and_where(Expr::col(usage_logs::Column::UserId).eq(user_id))
+        .and_where(Expr::col(usage_logs::Column::CostUsd).gt(Decimal::ZERO))
+        .and_where(Expr::col(usage_logs::Column::Timestamp).lt(until))
+        .to_owned();
+    Query::select()
         .expr_as(
-            Expr::cust(r#"(MIN("timestamp") AT TIME ZONE 'UTC')::date"#),
+            Expr::cust(r#"("timestamp" AT TIME ZONE 'UTC')::date"#),
             Alias::new("day"),
         )
         .expr_as(
@@ -131,41 +150,23 @@ fn charged_usage(user_id: Uuid, from: DateTime<Utc>, until: DateTime<Utc>) -> Se
             Alias::new("model_name"),
         )
         .expr_as(
-            Expr::col(usage_logs::Column::TotalTokens).max(),
+            Expr::cust(r#"COUNT(*) FILTER (WHERE "tokens_before" IS NULL)"#),
+            Alias::new("requests"),
+        )
+        .expr_as(
+            Expr::cust(r#"SUM(GREATEST("totalTokens" - COALESCE("tokens_before", 0), 0))::bigint"#),
             Alias::new("tokens"),
         )
         .expr_as(
             Expr::col(usage_logs::Column::CostUsd).sum(),
             Alias::new("cost"),
         )
-        .from(usage_logs::Entity)
-        .and_where(Expr::col(usage_logs::Column::UserId).eq(user_id))
+        .from_subquery(steps, Alias::new("steps"))
         .and_where(Expr::col(usage_logs::Column::Timestamp).gte(from))
-        .and_where(Expr::col(usage_logs::Column::Timestamp).lt(until))
-        .group_by_columns([
-            usage_logs::Column::Identifier,
-            usage_logs::Column::ModelProvider,
-            usage_logs::Column::ModelName,
-        ])
-        .to_owned();
-    Query::select()
-        .column(column("day"))
-        .column(column("model_provider"))
-        .column(column("model_name"))
-        .expr_as(
-            Func::count(Expr::col(column("day"))),
-            Alias::new("requests"),
-        )
-        .expr_as(
-            Expr::col(column("tokens")).sum().cast_as("bigint"),
-            Alias::new("tokens"),
-        )
-        .expr_as(Expr::col(column("cost")).sum(), Alias::new("cost"))
-        .from_subquery(per_request, request.clone())
-        .group_by_columns([
-            column("day"),
-            column("model_provider"),
-            column("model_name"),
+        .add_group_by([
+            Expr::col(Alias::new("day")).into(),
+            Expr::col(usage_logs::Column::ModelProvider).into(),
+            Expr::col(usage_logs::Column::ModelName).into(),
         ])
         .to_owned()
 }
@@ -256,11 +257,14 @@ mod tests {
                      VALUES ('{user}', '{user}', 'openai', 'big', now(), now(), 1, 0, 0);"#
             ));
         }
+        // "reply" is charged before and after midnight, "early" from before the period into it.
         for (user, item, model, tokens, cost, at) in [
-            (me, "reply", "big", 60, "0.2", "2026-12-01T00:00:00Z"),
-            (me, "reply", "big", 100, "0.3", "2026-12-01T00:00:01Z"),
-            (me, "title", "small", 40, "0.1", "2026-12-02T23:59:59.9Z"),
             (me, "early", "big", 900, "9", "2026-11-30T23:59:59Z"),
+            (me, "early", "big", 950, "0.4", "2026-12-01T00:00:00Z"),
+            (me, "reply", "big", 60, "0.2", "2026-12-01T23:59:59Z"),
+            (me, "reply", "big", 100, "0.3", "2026-12-02T00:00:01Z"),
+            (me, "title", "small", 40, "0.1", "2026-12-02T23:59:59.9Z"),
+            (me, "free", "embedding", 700, "0", "2026-12-02T10:00:00Z"),
             (me, "late", "big", 900, "9", "2026-12-03T00:00:00Z"),
             (other, "theirs", "big", 900, "9", "2026-12-01T10:00:00Z"),
         ] {
@@ -276,24 +280,36 @@ mod tests {
             fresh.db.clone(),
             security_test_settings("postgres://unused".into()),
         );
-        let claims = Claims {
+        let claims = || Claims {
             sub: "me".into(),
             name: None,
             user_id: me,
             exp: usize::MAX,
         };
-        let Json(usage) = get_my_usage(
-            claims,
-            State(state),
-            Query(query(Some("2026-12-01"), Some("2026-12-02"))),
-        )
-        .await
-        .expect("usage");
+        let usage = async |start: &str, end: &str| {
+            let Json(usage) = get_my_usage(
+                claims(),
+                State(state.clone()),
+                Query(query(Some(start), Some(end))),
+            )
+            .await
+            .expect("usage");
+            usage
+        };
+        let day = |day: &str, requests, tokens, cost| OwnUsageDay {
+            date: date(day),
+            total_requests: requests,
+            total_tokens: tokens,
+            total_cost: cost,
+        };
+        let first = day("2026-12-01", 1, 110, 0.6);
+        let second = day("2026-12-02", 1, 80, 0.4);
+        let both = usage("2026-12-01", "2026-12-02").await;
         assert_eq!(
-            (usage.total_requests, usage.total_tokens, usage.total_cost),
-            (2, 140, 0.6)
+            (both.total_requests, both.total_tokens, both.total_cost),
+            (2, 190, 1.0)
         );
-        let models: Vec<_> = usage
+        let models: Vec<_> = both
             .by_model
             .iter()
             .map(|row| {
@@ -301,21 +317,16 @@ mod tests {
                     row.model_name.as_str(),
                     row.total_requests,
                     row.total_tokens,
+                    row.total_cost,
                 )
             })
             .collect();
-        assert_eq!(models, [("big", 1, 100), ("small", 1, 40)]);
-        assert_eq!(
-            usage.by_day,
-            [("2026-12-01", 100, 0.5), ("2026-12-02", 40, 0.1)].map(|(day, tokens, cost)| {
-                OwnUsageDay {
-                    date: date(day),
-                    total_requests: 1,
-                    total_tokens: tokens,
-                    total_cost: cost,
-                }
-            })
-        );
+        assert_eq!(models, [("big", 1, 150, 0.9), ("small", 1, 40, 0.1)]);
+        assert_eq!(both.by_day, [first, second]);
+        for shown in &both.by_day {
+            let alone = usage(&shown.date.to_string(), &shown.date.to_string()).await;
+            assert_eq!(alone.by_day.as_slice(), std::slice::from_ref(shown));
+        }
         fresh.remove().await;
     }
 }

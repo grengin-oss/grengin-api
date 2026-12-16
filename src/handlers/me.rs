@@ -151,7 +151,7 @@ pub async fn get_my_permissions(
     get,
     path = "/me/usage",
     tag = "me",
-    description = "What the caller's own model use cost, from the same ledger that team budgets count. total_requests is the number of charged model requests, including background ones such as chat titles and file indexing. Deleting a chat doesn't lower these numbers, and models without a price don't appear. Defaults to the last 30 days; a range covers at most 366 days. Days are UTC, and by_day lists only days with usage.",
+    description = "What the caller's own model use cost, from the same ledger that team budgets count. total_requests is the number of charged model requests, including background ones such as chat titles and file indexing. Each charge counts on the UTC day it was made, so a reply that runs past midnight can put cost and tokens on a day without adding a request to it. Deleting a chat doesn't lower these numbers, and requests that cost nothing don't appear. Defaults to the last 30 days; a range covers at most 366 days. by_day lists only days with charges.",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
         ("end_date" = Option<String>, Query, description = "End date (YYYY-MM-DD)"),
