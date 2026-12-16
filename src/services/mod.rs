@@ -13,6 +13,7 @@ pub mod analytics_scope;
 pub mod artifacts;
 pub mod artifacts_helpers;
 pub mod audit_logs;
+pub mod audit_redaction;
 pub mod auth_audit;
 pub mod auth_session;
 pub mod authorization;
