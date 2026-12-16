@@ -1238,6 +1238,8 @@ pub async fn remove_users_from_department(
     let to_parent = removed_members_join_parent(
         &app_state.database,
         claims.user_id,
+        department_id,
+        &user_ids,
         query.force.unwrap_or(false),
     )
     .await?;

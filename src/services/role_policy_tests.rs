@@ -23,7 +23,8 @@ use crate::{
     },
     dto::admin_roles::UserRoleAssignmentInput,
     handlers::{
-        admin_ai, admin_department, admin_roles, admin_sso_provider, admin_users, branding, mcp,
+        admin_ai, admin_audit, admin_department, admin_roles, admin_sso_provider, admin_users,
+        branding, mcp,
     },
     models::{mcp_servers, notifications, permissions, roles, users},
     services::{
@@ -303,6 +304,25 @@ async fn a_department_admin_removes_members_but_does_not_touch_their_accounts() 
         assert!(denied(w.set_status("lead", target, "deactivated").await));
     }
     assert!(denied(w.remove_member("sublead", w.sales, "member").await));
+    for (name, team) in [("lead", w.sales), ("sublead", w.emea)] {
+        assert!(
+            denied(w.remove_member(name, team, name).await),
+            "{name} left its team's limits"
+        );
+        assert_eq!(w.user(name).await.department_id, Some(team));
+    }
+    w.assign("owner", "member", ROLE_DEPARTMENT_ADMIN, Some(w.sales))
+        .await
+        .expect("a second admin of the top-level team");
+    assert!(denied(w.remove_member("lead", w.sales, "member").await));
+    w.fresh
+        .db
+        .execute_unprepared(
+            r#"DELETE FROM user_role_assignments WHERE "scopeDepartmentId" IS NOT NULL
+                 AND "userId" = (SELECT id FROM users WHERE name = 'member')"#,
+        )
+        .await
+        .unwrap();
     w.remove_member("sublead", w.emea, "submember")
         .await
         .expect("remove from a sub-team");
@@ -311,10 +331,12 @@ async fn a_department_admin_removes_members_but_does_not_touch_their_accounts() 
         .await
         .expect("remove from a top-level team");
     assert_eq!(w.user("member").await.department_id, None);
-    w.remove_member("hr", w.emea, "sublead")
-        .await
-        .expect("HR unassigns directly");
-    assert_eq!(w.user("sublead").await.department_id, None);
+    for (name, team) in [("sublead", w.emea), ("lead", w.sales)] {
+        w.remove_member("hr", team, name)
+            .await
+            .expect("HR unassigns directly");
+        assert_eq!(w.user(name).await.department_id, None);
+    }
     w.fresh.remove().await;
 }
 
@@ -334,7 +356,10 @@ async fn an_observer_looks_at_settings_without_seeing_secrets() {
                INSERT INTO mcp_servers (id, name, "transportType", "connectionConfig", "clientSecret", url, enabled, "toolCount", "defaultAccess", "createdAt", "updatedAt")
                  VALUES ('{server}', 'Gmail', 'http', '{{"transport_config": {{"headers": {{"X-Key": "s3cret"}}}}}}', '{secret}', 'https://s3cret.example', true, 1, 'explicit_only', now(), now());
                INSERT INTO mcp_executions (id, "serverId", "serverName", "toolName", arguments, result, "isError", "executedAt", "createdAt")
-                 VALUES (gen_random_uuid(), '{server}', 'Gmail', 'search', '{{"q": "private"}}', '{{"mail": "private"}}', false, now(), now());"#
+                 VALUES (gen_random_uuid(), '{server}', 'Gmail', 'search', '{{"q": "private"}}', '{{"mail": "private"}}', false, now(), now());
+               INSERT INTO audit_logs (id, action, "resourceType", details, "createdAt")
+                 VALUES (gen_random_uuid(), 'admin_mcp_server_updated', 'mcp_server', '{{"after": {{"connectionConfig": {{"headers": {{"X-Key": "s3cret"}}}}}}}}', now()),
+                        (gen_random_uuid(), 'message_updated', 'message', '{{"before": {{"messageContent": "private"}}}}', now());"#
         ))
         .await
         .expect("settings");
@@ -394,6 +419,38 @@ async fn an_observer_looks_at_settings_without_seeing_secrets() {
         .await
         .expect("connector log");
         assert_eq!(log.total, 1);
+
+        let (_, Json(audit)) = admin_audit::get_audit_logs(
+            claims().await,
+            Query(serde_json::from_value(json!({})).unwrap()),
+            state(),
+        )
+        .await
+        .expect("audit log");
+        assert_eq!(audit.total, 2);
+        let text = serde_json::to_string(&audit).unwrap();
+        assert!(
+            !text.contains("s3cret") && !text.contains("private"),
+            "{text}"
+        );
+        for format in ["json", "csv"] {
+            let export = admin_audit::export_audit_logs(
+                claims().await,
+                Query(serde_json::from_value(json!({ "format": format })).unwrap()),
+                state(),
+            )
+            .await
+            .expect("audit export");
+            let body = axum::body::to_bytes(export.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains("admin_mcp_server_updated"));
+            assert!(
+                !text.contains("s3cret") && !text.contains("private"),
+                "{text}"
+            );
+        }
         assert!(!serde_json::to_string(&log).unwrap().contains("private"));
 
         let _ = branding::get_admin_branding(claims().await, state())

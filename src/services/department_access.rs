@@ -7,7 +7,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
     QueryFilter, QuerySelect,
-    sea_query::{Expr, Query},
+    sea_query::{Expr, Query, SelectStatement},
 };
 use uuid::Uuid;
 
@@ -41,6 +41,8 @@ pub enum DepartmentChangeDenial {
     MemberOutsideScope,
     NewParentOutsideScope,
     BudgetAllocatorOutsideScope,
+    OwnMembership,
+    MemberHoldsOtherRole,
 }
 
 impl fmt::Display for DepartmentChangeDenial {
@@ -50,6 +52,8 @@ impl fmt::Display for DepartmentChangeDenial {
             Self::MemberOutsideScope => "member_outside_scope",
             Self::NewParentOutsideScope => "new_parent_outside_scope",
             Self::BudgetAllocatorOutsideScope => "budget_allocator_outside_scope",
+            Self::OwnMembership => "own_membership",
+            Self::MemberHoldsOtherRole => "member_holds_other_role",
         };
         f.write_str(reason)
     }
@@ -122,7 +126,13 @@ pub fn budget_change_requires_allocate(
 // unassigned Super Admin or IT Admin, even if that role has no permissions. The user list offers
 // exactly these people and the move accepts no others.
 pub fn can_be_taken_in() -> Condition {
-    let other_role_holders = Query::select()
+    Condition::all()
+        .add(users::Column::DepartmentId.is_null())
+        .add(users::Column::Id.not_in_subquery(other_role_holders()))
+}
+
+fn other_role_holders() -> SelectStatement {
+    Query::select()
         .column((
             user_role_assignments::Entity,
             user_role_assignments::Column::UserId,
@@ -136,10 +146,7 @@ pub fn can_be_taken_in() -> Condition {
             )),
         )
         .and_where(Expr::col((roles::Entity, roles::Column::Name)).ne(ROLE_USER))
-        .to_owned();
-    Condition::all()
-        .add(users::Column::DepartmentId.is_null())
-        .add(users::Column::Id.not_in_subquery(other_role_holders))
+        .to_owned()
 }
 
 async fn all_can_be_taken_in<C: ConnectionTrait>(
@@ -204,18 +211,72 @@ pub async fn ensure_members_manageable(
     Ok(())
 }
 
-// A department admin may take people out of its team. They join the team above, whose budget then
-// applies to them, and only leaving a top-level team makes them unassigned. Someone who manages
-// users across the organization may unassign them directly.
+// Says whether removed members join the team above. A department admin may take people out of its
+// team: they join the team above, whose budget then applies to them, and only leaving a top-level
+// team makes them unassigned, with no team budget or model limits. So nobody may take themselves
+// out, and a fellow admin, who would keep the admin role, leaves a top-level team only through
+// someone who manages users across the organization.
 pub async fn removed_members_join_parent(
     db: &DatabaseConnection,
     actor_id: Uuid,
+    department_id: Uuid,
+    user_ids: &[Uuid],
     asked_for_parent: bool,
 ) -> Result<bool, AuthError> {
-    Ok(asked_for_parent
-        || !AuthorizationService::new(db)
-            .holds_org_wide(actor_id, PERMISSION_USERS_MANAGE)
-            .await?)
+    if AuthorizationService::new(db)
+        .holds_org_wide(actor_id, PERMISSION_USERS_MANAGE)
+        .await?
+    {
+        return Ok(asked_for_parent);
+    }
+    let denial = if user_ids.contains(&actor_id) {
+        Some(DepartmentChangeDenial::OwnMembership)
+    } else if department_parent(db, department_id).await?.is_none()
+        && any_holds_other_role(db, user_ids).await?
+    {
+        Some(DepartmentChangeDenial::MemberHoldsOtherRole)
+    } else {
+        None
+    };
+    match denial {
+        None => Ok(true),
+        Some(denial) => {
+            Err(deny_department_change(db, actor_id, Some(department_id), denial).await)
+        }
+    }
+}
+
+async fn any_holds_other_role(
+    db: &DatabaseConnection,
+    user_ids: &[Uuid],
+) -> Result<bool, AuthError> {
+    users::Entity::find()
+        .filter(users::Column::Id.is_in(user_ids.iter().copied()))
+        .filter(users::Column::Id.in_subquery(other_role_holders()))
+        .count(db)
+        .await
+        .map(|holders| holders > 0)
+        .map_err(|e| {
+            eprintln!("member roles lookup error: {e}");
+            AuthError::DbTimeout
+        })
+}
+
+async fn department_parent(
+    db: &DatabaseConnection,
+    department_id: Uuid,
+) -> Result<Option<Uuid>, AuthError> {
+    departments::Entity::find_by_id(department_id)
+        .select_only()
+        .column(departments::Column::ParentId)
+        .into_tuple::<Option<Uuid>>()
+        .one(db)
+        .await
+        .map(Option::flatten)
+        .map_err(|e| {
+            eprintln!("department parent lookup error: {e}");
+            AuthError::DbTimeout
+        })
 }
 
 pub async fn ensure_member_release_to_parent_allowed(
@@ -223,17 +284,7 @@ pub async fn ensure_member_release_to_parent_allowed(
     actor_id: Uuid,
     department_id: Uuid,
 ) -> Result<(), AuthError> {
-    let parent_id = departments::Entity::find_by_id(department_id)
-        .select_only()
-        .column(departments::Column::ParentId)
-        .into_tuple::<Option<Uuid>>()
-        .one(db)
-        .await
-        .map_err(|e| {
-            eprintln!("department parent lookup error: {e}");
-            AuthError::DbTimeout
-        })?
-        .flatten();
+    let parent_id = department_parent(db, department_id).await?;
     // Releasing members of a top-level department leaves them unassigned, outside every department
     // policy and budget, which only an org-wide user manager may do.
     let Some(parent_id) = parent_id else {

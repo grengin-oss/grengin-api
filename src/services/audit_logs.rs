@@ -15,7 +15,10 @@ use crate::{
     auth::{error::AuthError, permissions::ROLE_SUPER_ADMIN},
     dto::audit_logs::{AuditLogEntry, AuditLogsRedactedPayload},
     models::audit_logs,
-    services::{auth_audit::record_required_auth_event, authorization::AuthorizationService},
+    services::{
+        audit_redaction::redact_stored_details, auth_audit::record_required_auth_event,
+        authorization::AuthorizationService,
+    },
 };
 
 const DEFAULT_RETENTION_DAYS: i64 = 365;
@@ -239,13 +242,16 @@ fn audit_log_retention_days() -> i64 {
 pub const EXPORT_BATCH_LIMIT: u64 = 500;
 
 pub fn to_entry(model: audit_logs::Model) -> AuditLogEntry {
+    let details = model
+        .details
+        .map(|details| redact_stored_details(details, model.resource_type.as_deref()));
     AuditLogEntry {
         id: model.id,
         user_id: model.user_id,
         action: model.action,
         resource_type: model.resource_type,
         resource_id: model.resource_id,
-        details: model.details,
+        details,
         ip_address: model.ip_address,
         user_agent: model.user_agent,
         created_at: model.created_at,
