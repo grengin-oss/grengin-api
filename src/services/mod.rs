@@ -74,6 +74,7 @@ pub mod native_connector_broker;
 pub mod notifications;
 pub mod oidc_proxy;
 pub mod oidc_service;
+pub mod own_usage;
 pub mod owner_bootstrap;
 pub mod pagination;
 pub mod permission_grants;

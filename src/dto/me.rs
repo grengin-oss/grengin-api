@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{dto::common::SortRule, models::users::UserStatus};
+use crate::{
+    dto::{analytics::ModelUsage, common::SortRule},
+    models::users::UserStatus,
+};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -31,6 +35,31 @@ pub struct EffectivePermissionsResponse {
 pub struct MeDepartmentUsersResponse {
     pub total: i32,
     pub users: Vec<crate::dto::admin_user::User>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct OwnUsageQuery {
+    pub start_date: Option<NaiveDate>,
+    pub end_date: Option<NaiveDate>,
+}
+
+#[derive(Debug, PartialEq, Serialize, ToSchema)]
+pub struct OwnUsageDay {
+    pub date: NaiveDate,
+    pub total_requests: i64,
+    pub total_tokens: i64,
+    pub total_cost: f64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OwnUsage {
+    pub start_date: NaiveDate,
+    pub end_date: NaiveDate,
+    pub total_requests: i64,
+    pub total_tokens: i64,
+    pub total_cost: f64,
+    pub by_model: Vec<ModelUsage>,
+    pub by_day: Vec<OwnUsageDay>,
 }
 
 #[derive(Serialize, ToSchema)]

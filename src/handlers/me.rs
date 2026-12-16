@@ -35,7 +35,8 @@ use crate::{
         common::SortRule,
         me::{
             AdministeredDepartmentUsersQuery, EffectivePermissionsResponse,
-            MeDepartmentUsersResponse, MetadataResponse, UpdateMetadataRequest,
+            MeDepartmentUsersResponse, MetadataResponse, OwnUsage, OwnUsageQuery,
+            UpdateMetadataRequest,
         },
     },
     models::{departments, user_role_assignments, users, users::UserStatus},
@@ -52,6 +53,7 @@ use crate::{
             needs_effective_permissions_refresh, scope_condition,
             should_refresh_administered_departments, update_guide_page_count,
         },
+        own_usage,
     },
     state::SharedState,
 };
@@ -143,6 +145,32 @@ pub async fn get_my_permissions(
             administered_departments,
         }),
     ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/me/usage",
+    tag = "me",
+    description = "The caller's own usage, counted as the admin user analytics count it: requests are messages sent, and deleted messages are left out. Defaults to the last 30 days; a range covers at most 366 days. Days are UTC, and by_day lists only days with usage.",
+    params(
+        ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
+        ("end_date" = Option<String>, Query, description = "End date (YYYY-MM-DD)"),
+    ),
+    responses(
+        (status = 200, body = OwnUsage),
+        (status = 400, content_type = "application/json", body = Error),
+        (status = 401, content_type = "application/json", body = Error),
+        (status = 503, content_type = "application/json", body = Error)
+    )
+)]
+pub async fn get_my_usage(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+    Query(query): Query<OwnUsageQuery>,
+) -> Result<Json<OwnUsage>, AuthError> {
+    own_usage::load(&app_state.database, claims.user_id, query)
+        .await
+        .map(Json)
 }
 
 #[utoipa::path(
