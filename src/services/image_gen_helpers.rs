@@ -83,25 +83,25 @@ impl ImageTokens {
     }
 
     // Some providers, and every plugin that returns the image as raw bytes, report no usage, and
-    // some report only what went in. Such images cost the model's price per image or, without one,
-    // an estimate at its output rate, so they are never free. The price per image also covers
-    // reported image output that has no rate of its own.
-    fn image_charge(self, rates: ImageTokenRates) -> (u32, Option<f64>) {
-        let image_output = self.image_output.min(self.output);
-        let reported = self.output > 0 || self.image_output > 0;
-        let per_image = rates
+    // some report only what went in or the text that came with the image. Such images are estimated,
+    // so they are never free. Output reported without a split may already contain the images, so it
+    // counts towards the estimate instead of being charged again as text.
+    fn output_split(self) -> (u32, u32) {
+        if self.images == 0 || self.image_output > 0 {
+            let image = self.image_output.min(self.output);
+            return (self.output - image, image);
+        }
+        let image = self.images.saturating_mul(ESTIMATED_IMAGE_TOKENS);
+        (self.output.saturating_sub(image), image)
+    }
+
+    // The price per image replaces an estimate, and covers reported image output that has no rate
+    // of its own.
+    fn price_per_image(self, rates: ImageTokenRates) -> Option<f64> {
+        rates
             .per_image
             .filter(|price| price.is_finite() && *price > 0.0 && self.images > 0)
-            .filter(|_| !reported || rates.image_output.is_none());
-        let token_rate = rates.image_output.or(rates.output);
-        match per_image {
-            Some(price) => (self.images, Some(price * 1_000_000.0)),
-            None if reported => (image_output, token_rate),
-            None => (
-                self.images.saturating_mul(ESTIMATED_IMAGE_TOKENS),
-                token_rate,
-            ),
-        }
+            .filter(|_| self.image_output == 0 || rates.image_output.is_none())
     }
 
     pub fn from_usage(usage: &llm_plugin::TokenUsage) -> Self {
@@ -132,7 +132,11 @@ impl ImageTokens {
             .cached_image_input
             .min(self.cached_input)
             .min(self.image_input);
-        let image_output = self.image_output.min(self.output);
+        let (text_output, image_output) = self.output_split();
+        let image_charge = match self.price_per_image(rates) {
+            Some(price) => (self.images, Some(price * 1_000_000.0)),
+            None => (image_output, rates.image_output.or(rates.output)),
+        };
         let plain_input = (self.input.saturating_add(cached_image))
             .saturating_sub(self.cached_input)
             .saturating_sub(self.cache_creation)
@@ -147,11 +151,8 @@ impl ImageTokens {
             (self.cache_creation, rates.cache_creation.or(rates.input)),
             (self.image_input - cached_image, image_input_rate),
             (cached_image, rates.image_cached_input.or(image_input_rate)),
-            (
-                self.output - image_output,
-                rates.output.or(rates.image_output),
-            ),
-            self.image_charge(rates),
+            (text_output, rates.output.or(rates.image_output)),
+            image_charge,
         ];
         wallet_cost(parts)
     }
@@ -503,6 +504,40 @@ mod tests {
             ImageTokens::of_response(Some(&input_only), 2).cost(GPT_IMAGE_1_5),
             usd("0.081"),
             "200 input tokens and two images at the flat price"
+        );
+    }
+
+    #[test]
+    fn an_image_returned_with_only_text_usage_is_still_charged() {
+        let rates = ImageTokenRates {
+            per_image: None,
+            ..GPT_IMAGE_1_5
+        };
+        let reported = |output, image_output| {
+            let usage = llm_plugin::TokenUsage {
+                output_tokens: Some(output),
+                image_output_tokens: image_output,
+                ..Default::default()
+            };
+            ImageTokens::of_response(Some(&usage), 1)
+        };
+        for image_output in [None, Some(0)] {
+            assert_eq!(
+                reported(50, image_output).cost(rates),
+                usd("0.04128"),
+                "one image estimated at 1,290 tokens"
+            );
+        }
+        assert_eq!(
+            reported(1_690, None).cost(rates),
+            usd("0.04528"),
+            "an unsplit total contains the image: 1,290 image tokens and 400 of text"
+        );
+        assert_eq!(reported(50, None).cost(GPT_IMAGE_1_5), usd("0.04"));
+        assert_eq!(
+            reported(1_690, Some(1_120)).cost(rates),
+            usd("0.04154"),
+            "reported image output is never replaced by the estimate"
         );
     }
 
