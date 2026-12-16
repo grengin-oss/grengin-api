@@ -182,6 +182,15 @@ impl Organization {
         .await;
     }
 
+    async fn spend(&self, user: Uuid, department: Uuid, usd: i64) {
+        self.put_in(user, department).await;
+        self.run(&format!(
+            r#"INSERT INTO usage_logs (id, identifier, "userId", "modelProvider", "modelName", "requestTokens", "responseTokens", "totalTokens", "costUsd", "latencyMs", "timestamp", status)
+                 VALUES (gen_random_uuid(), 'x', '{user}', 'p', 'm', 0, 0, 0, {usd}, 0, now(), 'charged')"#
+        ))
+        .await;
+    }
+
     async fn run(&self, sql: &str) {
         self.fresh.db.execute_unprepared(sql).await.expect(sql);
     }
@@ -373,6 +382,52 @@ async fn a_refused_department_change_is_logged_and_changes_nothing() {
         .unwrap()
         .unwrap();
     assert_eq!(parent, Some(sales));
+    org.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn moving_a_department_away_cannot_reopen_a_used_up_budget() {
+    let org = Organization::create().await;
+    let sales = org.add(org.owner, None, vec![]).await.unwrap();
+    let support = org.add(org.owner, None, vec![]).await.unwrap();
+    org.fund(sales, 100.0, BudgetPeriod::Yearly).await;
+    org.fund(support, 200.0, BudgetPeriod::Yearly).await;
+    let spent = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    let idle = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    org.fund(idle, 20.0, BudgetPeriod::Yearly).await;
+    org.spend(org.manager, sales, 70).await;
+    org.spend(org.member, spent, 30).await;
+
+    let refused = |result: Result<Department, AuthError>| {
+        assert!(
+            matches!(result, Err(AuthError::MoveReopensBudget)),
+            "{:?}",
+            result.map(|department| department.parent_id)
+        );
+    };
+    refused(org.relocate(org.owner, spent, support).await);
+    let with_put = DepartmentUpdate {
+        parent_id: Some(support),
+        ..no_change()
+    };
+    refused(org.update(org.owner, spent, with_put).await);
+    org.relocate(org.owner, idle, support)
+        .await
+        .expect("it spent nothing, so no spending leaves with it");
+    assert!(
+        matches!(
+            org.relocate(org.owner, idle, sales).await,
+            Err(AuthError::BudgetExceedsParentAvailable)
+        ),
+        "Sales has nothing left to give it"
+    );
+    org.fund(sales, 101.0, BudgetPeriod::Yearly).await;
+    let moved = org
+        .relocate(org.owner, spent, support)
+        .await
+        .expect("the budget was raised first");
+    assert_eq!(moved.parent_id, Some(support));
     org.remove().await;
 }
 

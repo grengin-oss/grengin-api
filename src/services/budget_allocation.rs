@@ -242,6 +242,47 @@ pub async fn sum_parent_cost_after_allocation<C: ConnectionTrait>(
     sum_spending_cost(db, members, start, end).await
 }
 
+// Spending follows a department to its new parent, so moving it away lowers what the budgets above
+// it have spent. Says whether that alone would let a blocked budget be spent again.
+pub async fn move_reopens_a_budget<C: ConnectionTrait>(
+    db: &C,
+    department: Uuid,
+    new_parent: Uuid,
+    allocated: Decimal,
+) -> Result<bool, sea_orm::DbErr> {
+    let before = load_budget_nodes(db).await?;
+    let mut after = load_budget_nodes(db).await?;
+    if let Some(node) = after.get_mut(&department) {
+        node.parent = Some(new_parent);
+        node.allocated = allocated;
+    }
+    let now = Utc::now();
+    for owner in budget_owners(&before, department)? {
+        if owner == department || before[&owner].action_on_exceed != ActionOnExceed::Block {
+            continue;
+        }
+        let old = spending_of(db, &before, owner, now).await?;
+        let new = spending_of(db, &after, owner, now).await?;
+        if spending_removed_lifts_block(&old, &new) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn spending_removed_lifts_block(old: &BudgetSpending, new: &BudgetSpending) -> bool {
+    let removed = old.used_by_tree - new.used_by_tree;
+    let kept = BudgetSpending {
+        used: new.used + removed,
+        used_by_tree: old.used_by_tree,
+        ..*new
+    };
+    let own_share =
+        old.left() <= Decimal::ZERO && kept.left() <= Decimal::ZERO && new.left() > Decimal::ZERO;
+    let whole_tree = old.used_by_tree >= old.allocated && new.used_by_tree < new.allocated;
+    new.allocated > Decimal::ZERO && removed > Decimal::ZERO && (own_share || whole_tree)
+}
+
 fn spending_members_after_allocation(
     nodes: &mut HashMap<Uuid, BudgetNode>,
     parent: Uuid,
@@ -306,12 +347,31 @@ pub async fn department_funds(
     funds_of(db, &load_budget_nodes(db).await?, dept_id, Utc::now()).await
 }
 
-async fn funds_of(
-    db: &DatabaseConnection,
+#[derive(Debug, Clone, Copy)]
+struct BudgetSpending {
+    allocated: Decimal,
+    distributed: Decimal,
+    used: Decimal,
+    used_by_tree: Decimal,
+}
+
+impl BudgetSpending {
+    fn left(&self) -> Decimal {
+        budget_left(
+            self.allocated,
+            self.distributed,
+            self.used,
+            self.used_by_tree,
+        )
+    }
+}
+
+async fn spending_of<C: ConnectionTrait>(
+    db: &C,
     nodes: &HashMap<Uuid, BudgetNode>,
     id: Uuid,
     now: DateTime<Utc>,
-) -> Result<DepartmentFunds, sea_orm::DbErr> {
+) -> Result<BudgetSpending, sea_orm::DbErr> {
     let node = nodes
         .get(&id)
         .ok_or_else(|| sea_orm::DbErr::Custom("department budget not found".into()))?;
@@ -330,10 +390,25 @@ async fn funds_of(
     } else {
         sum_spending_cost(db, everyone, start, end).await?
     };
-    Ok(DepartmentFunds {
+    Ok(BudgetSpending {
+        allocated: node.allocated,
         distributed,
         used,
-        available: budget_left(node.allocated, distributed, used, used_by_tree),
+        used_by_tree,
+    })
+}
+
+async fn funds_of(
+    db: &DatabaseConnection,
+    nodes: &HashMap<Uuid, BudgetNode>,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<DepartmentFunds, sea_orm::DbErr> {
+    let spending = spending_of(db, nodes, id, now).await?;
+    Ok(DepartmentFunds {
+        distributed: spending.distributed,
+        used: spending.used,
+        available: spending.left(),
     })
 }
 
@@ -428,8 +503,8 @@ pub async fn get_department_budget_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        BudgetHealth, BudgetNode, budget_left, budget_owners, budget_spending_members,
-        requested_budget_allocation,
+        BudgetHealth, BudgetNode, BudgetSpending, budget_left, budget_owners,
+        budget_spending_members, requested_budget_allocation, spending_removed_lifts_block,
     };
     use crate::{
         auth::error::AuthError,
@@ -450,6 +525,40 @@ mod tests {
             period: BudgetPeriod::Monthly,
             action_on_exceed: ActionOnExceed::Block,
         }
+    }
+
+    // Each case is (distributed, used, used by the whole tree) of a budget of 100.
+    #[test]
+    fn a_move_is_refused_only_when_removed_spending_lifts_a_block() {
+        let lifts = |old: (i64, i64, i64), new: (i64, i64, i64)| {
+            let spending = |(distributed, used, used_by_tree): (i64, i64, i64)| BudgetSpending {
+                allocated: Decimal::from(100),
+                distributed: distributed.into(),
+                used: used.into(),
+                used_by_tree: used_by_tree.into(),
+            };
+            spending_removed_lifts_block(&spending(old), &spending(new))
+        };
+        assert!(lifts((0, 100, 100), (0, 70, 70)));
+        assert!(lifts((20, 80, 100), (0, 80, 80)), "a funded child spent 20");
+        assert!(
+            lifts((40, 60, 60), (40, 40, 40)),
+            "only the own share was used up"
+        );
+        assert!(
+            lifts((40, 80, 100), (40, 60, 80)),
+            "the other children are unblocked"
+        );
+        assert!(!lifts((0, 90, 90), (0, 60, 60)), "it wasn't used up");
+        assert!(!lifts((0, 150, 150), (0, 120, 120)), "it stays used up");
+        assert!(
+            !lifts((20, 80, 80), (0, 80, 80)),
+            "an unspent share goes back to the budget"
+        );
+        assert!(
+            !lifts((40, 60, 60), (40, 0, 60)),
+            "it moved inside the same budget"
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::{
     models::departments::{self, ActionOnExceed, BudgetPeriod},
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
-        budget_allocation::requested_budget_allocation,
+        budget_allocation::{move_reopens_a_budget, requested_budget_allocation},
         department_access::{
             BudgetSettings, budget_change_requires_allocate, ensure_budget_change_allowed,
             ensure_reparent_allowed,
@@ -125,6 +125,24 @@ async fn ensure_retention_allowed(
         })
 }
 
+async fn ensure_budgets_stay_closed(
+    txn: &DatabaseTransaction,
+    department_id: Uuid,
+    new_parent_id: Uuid,
+    allocated: Decimal,
+) -> Result<(), AuthError> {
+    let reopens = move_reopens_a_budget(txn, department_id, new_parent_id, allocated)
+        .await
+        .map_err(|e| {
+            eprintln!("department move spending error: {e}");
+            AuthError::DbTimeout
+        })?;
+    if reopens {
+        return Err(AuthError::MoveReopensBudget);
+    }
+    Ok(())
+}
+
 // Rights are checked again here because a concurrent move, waited for on the hierarchy lock, can
 // have put the department outside the actor's scope.
 async fn ensure_manageable(
@@ -233,6 +251,9 @@ pub async fn check_department_update(
     if req.budget_allocated.is_some() {
         ensure_allocation_covers_children(txn, dept.id, budget_allocated).await?;
     }
+    if parent_changed && let Some(parent_id) = parent_id {
+        ensure_budgets_stay_closed(txn, dept.id, parent_id, budget_allocated).await?;
+    }
 
     if let Some(models) = req.allowed_models.as_deref() {
         ensure_models_allowed(txn, parent_id, models).await?;
@@ -284,5 +305,5 @@ pub async fn check_department_move(
     if dept.budget_allocated > Decimal::ZERO {
         ensure_allocation_fits_parent(txn, new_parent_id, dept.id, dept.budget_allocated).await?;
     }
-    Ok(())
+    ensure_budgets_stay_closed(txn, dept.id, new_parent_id, dept.budget_allocated).await
 }
