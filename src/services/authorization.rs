@@ -165,6 +165,16 @@ impl<'a, C: ConnectionTrait> AuthorizationService<'a, C> {
         ))
     }
 
+    pub async fn holds_org_wide(&self, user_id: Uuid, permission: &str) -> Result<bool, AuthError> {
+        self.user_has_permission(
+            user_id,
+            permission,
+            None,
+            PermissionScopeMode::RequireOrgWide,
+        )
+        .await
+    }
+
     pub async fn org_wide_permission_holders(
         &self,
         permission: &str,

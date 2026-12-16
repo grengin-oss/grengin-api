@@ -20,6 +20,7 @@ mod m20261211_000004_allow_unembedded_project_chunks;
 mod m20261215_000001_department_admins_view_connectors;
 mod m20261215_000002_add_withdrawn_at_to_mcp_tools;
 mod m20261215_000003_record_department_on_usage_logs;
+mod m20261216_000001_update_built_in_role_permissions;
 
 mod m20250102_000001_add_redirect_url_to_sso_providers;
 mod m20250107_000001_create_usage_logs;
@@ -234,6 +235,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261215_000001_department_admins_view_connectors::Migration),
             Box::new(m20261215_000002_add_withdrawn_at_to_mcp_tools::Migration),
             Box::new(m20261215_000003_record_department_on_usage_logs::Migration),
+            Box::new(m20261216_000001_update_built_in_role_permissions::Migration),
         ]
     }
 }

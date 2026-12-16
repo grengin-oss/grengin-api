@@ -43,6 +43,7 @@ struct PermissionGrant {
     scope: GrantScope,
 }
 
+#[derive(Debug, Clone)]
 pub struct RoleAssignmentRow {
     pub role_name: String,
     pub scope_department_id: Option<Uuid>,
@@ -60,7 +61,7 @@ pub struct PermissionAssignmentRow {
 // snapshot answers many scope questions; a scoped "Super Admin" assignment does not count as Super Admin.
 #[derive(Debug, Clone)]
 pub struct PermissionGrants {
-    super_admin: bool,
+    roles: Vec<RoleAssignmentRow>,
     grants: Vec<PermissionGrant>,
 }
 
@@ -69,9 +70,6 @@ impl PermissionGrants {
         roles: &[RoleAssignmentRow],
         permissions: Vec<PermissionAssignmentRow>,
     ) -> Self {
-        let super_admin = roles
-            .iter()
-            .any(|row| row.role_name == ROLE_SUPER_ADMIN && row.scope_department_id.is_none());
         let grants = permissions
             .into_iter()
             .filter_map(|row| {
@@ -88,7 +86,7 @@ impl PermissionGrants {
             })
             .collect();
         Self {
-            super_admin,
+            roles: roles.to_vec(),
             grants,
         }
     }
@@ -163,7 +161,19 @@ impl PermissionGrants {
     }
 
     pub fn is_super_admin(&self) -> bool {
-        self.super_admin
+        self.has_org_wide_role(ROLE_SUPER_ADMIN)
+    }
+
+    pub fn has_org_wide_role(&self, name: &str) -> bool {
+        self.roles
+            .iter()
+            .any(|row| row.role_name == name && row.scope_department_id.is_none())
+    }
+
+    pub fn has_only_roles(&self, names: &[&str]) -> bool {
+        self.roles
+            .iter()
+            .all(|row| names.contains(&row.role_name.as_str()))
     }
 
     pub fn holds(&self, permission: &str, target: DepartmentScope<'_>) -> bool {

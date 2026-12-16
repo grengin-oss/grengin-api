@@ -49,8 +49,8 @@ use crate::{
     services::mcp_catalog_helpers::*,
     services::mcp_helpers::{
         authorize_user_mcp_connection, build_access_rule_dtos, complete_oauth_authorization,
-        encrypt_db_url_in_config, resolve_mcp_oauth_token, to_server_dto, to_tool_dto,
-        upsert_connection,
+        encrypt_db_url_in_config, is_secret_preview, resolve_mcp_oauth_token, to_server_dto,
+        to_tool_dto, upsert_connection,
     },
     services::mcp_plugin_helpers::SaveOrigin,
     services::mcp_service::{map_mcp_access_error, resolve_server_connected},
@@ -93,11 +93,14 @@ pub async fn list_mcp_servers(
         AuthError::DbTimeout
     })?;
     let sign_ins = SignIns::load(&state.database, &servers, &visible, Utc::now()).await?;
+    let settings = AuthorizationService::new(&state.database)
+        .holds_org_wide(claims.user_id, PERMISSION_MCP_ADMIN)
+        .await?;
     let dtos: Vec<_> = servers
         .into_iter()
         .map(|server| {
             let connected = sign_ins.connected(&server);
-            visible_server_dto(&visible, to_server_dto(&state, server, connected))
+            visible_server_dto(settings, to_server_dto(&state, server, connected))
         })
         .collect();
     let total = dtos.len() as i64;
@@ -234,8 +237,11 @@ pub async fn get_mcp_server(
         })?
         .ok_or(AuthError::ResourceNotFound)?;
     let connected = resolve_server_connected(&state, &server, &visible).await?;
+    let settings = AuthorizationService::new(&state.database)
+        .holds_org_wide(claims.user_id, PERMISSION_MCP_ADMIN)
+        .await?;
     Ok(Json(visible_server_dto(
-        &visible,
+        settings,
         to_server_dto(&state, server, connected),
     )))
 }
@@ -275,6 +281,9 @@ pub async fn update_mcp_server(
         .await
         .map_err(|_| AuthError::DbUnavailable)?
         .ok_or(AuthError::ResourceNotFound)?;
+    let client_secret = req
+        .client_secret
+        .filter(|secret| !is_secret_preview(&state, &server.client_secret, secret));
     let mut active: mcp_servers::ActiveModel = server.into();
     if let Some(name) = req.name {
         active.name = Set(name);
@@ -304,7 +313,7 @@ pub async fn update_mcp_server(
     if let Some(url) = req.url {
         active.url = Set(Some(url));
     }
-    if let Some(client_secret) = req.client_secret {
+    if let Some(client_secret) = client_secret {
         let encrypted = if client_secret.is_empty() {
             None
         } else {

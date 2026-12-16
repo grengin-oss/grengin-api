@@ -173,7 +173,8 @@ package bytes remain unchanged.
 
 The browser receives a summary of each connector call and result, never its
 arguments or output. The model still receives the full result, and the admin
-execution log (`mcp_executions`) keeps it. This applies to the live stream and to
+execution log (`mcp_executions`) keeps it in the database, but the log endpoint
+returns neither arguments nor output to anyone. This applies to the live stream and to
 chat history; replies saved before this change are summarised when they are read.
 Both fail closed. In the live stream only the provider's own server-side web
 search is web search; every function call is a connector's, including names

@@ -29,8 +29,7 @@ use crate::{
         budget_allocation::{refresh_department_budget_available, requested_budget_allocation},
         department_access::{
             BudgetSettings, budget_change_requires_allocate, ensure_budget_change_allowed,
-            ensure_member_release_to_parent_allowed, ensure_members_manageable,
-            ensure_reparent_allowed,
+            ensure_members_manageable, ensure_reparent_allowed, removed_members_join_parent,
         },
         department_helpers::{
             build_ltree_path, delete_department_with_scoped_assignments,
@@ -47,7 +46,6 @@ use crate::{
             validate_allowed_models_subset, validate_retention_days,
         },
         notifications::emit_budget_alerts,
-        role_assignment::ensure_user_unassignment_allowed,
     },
     state::SharedState,
 };
@@ -1237,13 +1235,12 @@ pub async fn remove_users_from_department(
             Some(department_id),
         )
         .await?;
-    let force = query.force.unwrap_or(false);
-    if force {
-        ensure_member_release_to_parent_allowed(&app_state.database, claims.user_id, department_id)
-            .await?;
-    } else {
-        ensure_user_unassignment_allowed(&app_state.database, claims.user_id, None).await?;
-    }
+    let to_parent = removed_members_join_parent(
+        &app_state.database,
+        claims.user_id,
+        query.force.unwrap_or(false),
+    )
+    .await?;
     ensure_members_manageable(&app_state.database, claims.user_id, &user_ids).await?;
 
     let users_t = Alias::new(users::Entity.table_name());
@@ -1259,7 +1256,7 @@ pub async fn remove_users_from_department(
     let parent_subexpr: SimpleExpr =
         SimpleExpr::SubQuery(None, Box::new(parent_select.into_sub_query_statement()));
 
-    let new_dept_expr: SimpleExpr = if force {
+    let new_dept_expr: SimpleExpr = if to_parent {
         parent_subexpr
     } else {
         // department_id = NULL

@@ -5,14 +5,17 @@ use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
     QueryFilter, QuerySelect, Set, TransactionTrait,
-    sea_query::{Expr, LockType},
+    sea_query::{Expr, LockType, OnConflict, Query},
 };
 use uuid::Uuid;
 
 use crate::{
-    auth::{error::AuthError, permissions::PERMISSION_ROLES_MANAGE},
+    auth::{
+        error::AuthError,
+        permissions::{PERMISSION_ROLES_MANAGE, ROLE_SUPER_ADMIN},
+    },
     dto::admin_roles::{RoleDeletedPayload, RoleDto, RoleUpdateRequest, RoleUpdatedPayload},
-    models::{role_permissions, roles, user_role_assignments},
+    models::{permissions, role_permissions, roles, user_role_assignments},
     services::{
         auth_audit::record_required_auth_event,
         authorization::AuthorizationService,
@@ -33,6 +36,60 @@ fn db_error(action: &str) -> impl Fn(sea_orm::DbErr) -> AuthError {
 
 // Either the finished change, or why the actor may not make it.
 type Change<T> = Result<Result<T, RoleChangeDenial>, AuthError>;
+
+// Super Admin always holds every permission, including one a later release adds and forgets to
+// grant.
+pub async fn give_super_admin_every_permission(db: &DatabaseConnection) -> Result<(), AuthError> {
+    let txn = db.begin().await.map_err(db_error("sync transaction"))?;
+    let Some(role) = roles::Entity::find()
+        .filter(roles::Column::Name.eq(ROLE_SUPER_ADMIN))
+        .filter(roles::Column::IsSystem.eq(true))
+        .one(&txn)
+        .await
+        .map_err(db_error("super admin lookup"))?
+    else {
+        return Ok(());
+    };
+    let held = Query::select()
+        .column(role_permissions::Column::PermissionId)
+        .from(role_permissions::Entity)
+        .and_where(role_permissions::Column::RoleId.eq(role.id))
+        .to_owned();
+    let missing = permissions::Entity::find()
+        .select_only()
+        .column(permissions::Column::Id)
+        .filter(permissions::Column::Id.not_in_subquery(held))
+        .into_tuple::<Uuid>()
+        .all(&txn)
+        .await
+        .map_err(db_error("missing permissions lookup"))?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let rows = missing
+        .into_iter()
+        .map(|permission_id| role_permissions::ActiveModel {
+            role_id: Set(role.id),
+            permission_id: Set(permission_id),
+        });
+    // Another instance starting at the same time may have added them first.
+    role_permissions::Entity::insert_many(rows)
+        .on_conflict(
+            OnConflict::columns([
+                role_permissions::Column::RoleId,
+                role_permissions::Column::PermissionId,
+            ])
+            .do_nothing()
+            .to_owned(),
+        )
+        .exec_without_returning(&txn)
+        .await
+        .map_err(db_error("super admin permissions insert"))?;
+    AuthorizationService::new(&txn)
+        .clear_effective_permissions_for_role(role.id)
+        .await?;
+    txn.commit().await.map_err(db_error("commit"))
+}
 
 pub async fn update_role(
     db: &DatabaseConnection,

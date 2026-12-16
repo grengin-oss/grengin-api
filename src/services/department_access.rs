@@ -14,7 +14,10 @@ use uuid::Uuid;
 use crate::{
     auth::{
         error::AuthError,
-        permissions::{PERMISSION_BUDGET_ALLOCATE, PERMISSION_DEPARTMENTS_MANAGE, ROLE_USER},
+        permissions::{
+            PERMISSION_BUDGET_ALLOCATE, PERMISSION_DEPARTMENTS_MANAGE, PERMISSION_USERS_MANAGE,
+            ROLE_USER,
+        },
     },
     dto::admin_department::DepartmentChangeDeniedPayload,
     models::{
@@ -23,6 +26,7 @@ use crate::{
     },
     services::{
         auth_audit::{build_audit_payload, record_auth_event},
+        authorization::AuthorizationService,
         permission_grants::{
             DepartmentScope, PermissionGrants, load_department_path, load_user_department_paths,
         },
@@ -198,6 +202,20 @@ pub async fn ensure_members_manageable(
             .await?;
     }
     Ok(())
+}
+
+// A department admin may take people out of its team. They join the team above, whose budget then
+// applies to them, and only leaving a top-level team makes them unassigned. Someone who manages
+// users across the organization may unassign them directly.
+pub async fn removed_members_join_parent(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+    asked_for_parent: bool,
+) -> Result<bool, AuthError> {
+    Ok(asked_for_parent
+        || !AuthorizationService::new(db)
+            .holds_org_wide(actor_id, PERMISSION_USERS_MANAGE)
+            .await?)
 }
 
 pub async fn ensure_member_release_to_parent_allowed(

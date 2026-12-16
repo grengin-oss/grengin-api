@@ -13,7 +13,7 @@ use crate::{
             validate_validation_token,
         },
     },
-    state::SharedState,
+    state::{HIDDEN_SECRET, SharedState},
 };
 use chrono::Utc;
 use reqwest::Url;
@@ -21,6 +21,17 @@ use sea_orm::{ActiveValue::Set, IntoActiveModel};
 use uuid::Uuid;
 
 const PROXY_AZURE_TENANT: &str = "common";
+
+pub fn client_secret_preview(state: &SharedState, stored: String, manages: bool) -> String {
+    let preview = state
+        .get_decrypted_api_key_preview(&Some(stored))
+        .unwrap_or_else(|| EMPTY_VALUE.to_string());
+    if manages || preview == EMPTY_VALUE {
+        preview
+    } else {
+        HIDDEN_SECRET.to_string()
+    }
+}
 
 pub struct GrenginProxySettings {
     pub redirect_url: String,

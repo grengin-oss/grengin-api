@@ -31,9 +31,9 @@ pub mod chat_shares_helpers;
 pub mod chat_stream_helpers;
 pub mod chat_usage;
 pub mod client_ip;
-pub mod connector_broker;
 #[cfg(test)]
 mod connector_access_tests;
+pub mod connector_broker;
 pub mod connector_console_helpers;
 pub mod connector_limits;
 pub mod connector_sign_ins;
@@ -102,6 +102,8 @@ pub mod reply_feed;
 pub mod reply_ledger;
 pub mod role_assignment;
 pub mod role_definitions;
+#[cfg(test)]
+mod role_policy_tests;
 pub mod safe_egress;
 pub mod search;
 pub mod share_access;

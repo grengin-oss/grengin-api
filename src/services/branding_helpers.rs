@@ -2,11 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, IntoActiveModel};
 use uuid::Uuid;
 
 use crate::{
-    auth::error::AuthError, dto::branding::Branding, models::branding, state::SharedState,
+    auth::{
+        error::AuthError,
+        permissions::{PERMISSION_AI_PLATFORM_MANAGE, PERMISSION_AI_PLATFORM_VIEW},
+    },
+    dto::branding::Branding,
+    models::branding,
+    services::authorization::{AuthorizationService, PermissionScopeMode},
+    state::SharedState,
 };
 
 pub fn create_default_branding() -> branding::Model {
@@ -30,6 +37,29 @@ pub fn model_to_response(model: &branding::Model) -> Branding {
         color_accent: model.color_accent.clone(),
         font_family: model.font_family.clone(),
     }
+}
+
+// A custom role may hold ai_platform:manage without ai_platform:view, and must keep its access.
+pub async fn ensure_branding_viewable(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+) -> Result<(), AuthError> {
+    let authz = AuthorizationService::new(db);
+    if authz
+        .holds_org_wide(actor_id, PERMISSION_AI_PLATFORM_MANAGE)
+        .await?
+    {
+        return Ok(());
+    }
+    authz
+        .ensure_permission(
+            actor_id,
+            PERMISSION_AI_PLATFORM_VIEW,
+            None,
+            PermissionScopeMode::RequireOrgWide,
+            None,
+        )
+        .await
 }
 
 pub async fn get_or_create_branding(app_state: &SharedState) -> Result<branding::Model, AuthError> {

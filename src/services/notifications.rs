@@ -13,7 +13,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    auth::permissions::{PERMISSION_DEPARTMENTS_VIEW, split_permission_key},
+    auth::permissions::{PERMISSION_BUDGET_VIEW, split_permission_key},
     dto::notifications::NotificationDto,
     error::AppError,
     models::{
@@ -144,7 +144,7 @@ async fn emit_department_budget_alert(
     recipient_ids.extend(department_members);
 
     recipient_ids
-        .extend(org_wide_permission_holders(&state.database, PERMISSION_DEPARTMENTS_VIEW).await?);
+        .extend(org_wide_permission_holders(&state.database, PERMISSION_BUDGET_VIEW).await?);
 
     let (title, body) = match kind {
         BUDGET_EXHAUSTED_KIND => (

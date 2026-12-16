@@ -16,8 +16,8 @@ use crate::{
     auth::{
         error::AuthError,
         permissions::{
-            MEMBER_FEATURES, PERMISSION_MCP_ADMIN, PERMISSION_ROLES_ASSIGN,
-            PERMISSION_USERS_MANAGE, ROLE_SUPER_ADMIN, ROLE_USER, permission_key,
+            HR_ASSIGNABLE_ROLES, MEMBER_FEATURES, PERMISSION_MCP_ADMIN, PERMISSION_ROLES_ASSIGN,
+            PERMISSION_USERS_MANAGE, ROLE_HR_ADMIN, ROLE_SUPER_ADMIN, ROLE_USER, permission_key,
         },
     },
     dto::admin_roles::RoleChangeDeniedPayload,
@@ -40,6 +40,8 @@ pub enum RoleChangeDenial {
     SuperAdminMustBeOrgWide,
     ScopeOutsideAssignerScope,
     UserOutsideAssignerScope,
+    OwnRoles,
+    RoleNotAssignable,
     ConnectorAdminOnly,
     SystemRoleFixed,
     SystemRoleNameFixed,
@@ -54,6 +56,8 @@ impl fmt::Display for RoleChangeDenial {
             Self::SuperAdminMustBeOrgWide => "super_admin_must_be_org_wide",
             Self::ScopeOutsideAssignerScope => "scope_outside_assigner_scope",
             Self::UserOutsideAssignerScope => "user_outside_assigner_scope",
+            Self::OwnRoles => "own_roles",
+            Self::RoleNotAssignable => "role_not_assignable",
             Self::ConnectorAdminOnly => "connector_admin_only",
             Self::SystemRoleFixed => "system_role_fixed",
             Self::SystemRoleNameFixed => "system_role_name_fixed",
@@ -84,7 +88,20 @@ pub fn check_role_assignment(
     if !assigner.holds(PERMISSION_ROLES_ASSIGN, request.user_department) {
         return Err(RoleChangeDenial::UserOutsideAssignerScope);
     }
+    if assigns_from_hr_list(assigner) {
+        return if HR_ASSIGNABLE_ROLES.contains(&request.role_name) {
+            Ok(())
+        } else {
+            Err(RoleChangeDenial::RoleNotAssignable)
+        };
+    }
     check_permissions_held(assigner, request.role_permissions, request.scope)
+}
+
+fn assigns_from_hr_list(actor: &PermissionGrants) -> bool {
+    !actor.is_super_admin()
+        && actor.has_org_wide_role(ROLE_HR_ADMIN)
+        && actor.holds(PERMISSION_ROLES_ASSIGN, DepartmentScope::OrgWide)
 }
 
 // Role-name checks treat Super Admin as global, so a department-scoped Super Admin
@@ -146,6 +163,10 @@ pub fn check_user_management(
     }
     if target.is_super_admin() {
         return Err(RoleChangeDenial::SuperAdminOnly);
+    }
+    // Otherwise HR could make someone an Observer and then no longer edit or remove them.
+    if assigns_from_hr_list(actor) && target.has_only_roles(HR_ASSIGNABLE_ROLES) {
+        return Ok(());
     }
     let mut missing: Vec<String> = target
         .effective()
@@ -309,7 +330,12 @@ pub async fn ensure_role_assignment_allowed_at(
             scope: DepartmentScope::from_path(scope_path),
             user_department: DepartmentScope::from_path(user_path.as_deref()),
         };
-        if let Err(denial) = check_role_assignment(&assigner, &request) {
+        let checked = if *user_id == actor_id && !assigner.is_super_admin() {
+            Err(RoleChangeDenial::OwnRoles)
+        } else {
+            check_role_assignment(&assigner, &request)
+        };
+        if let Err(denial) = checked {
             return Err(deny(
                 db,
                 actor_id,
@@ -741,7 +767,7 @@ mod tests {
     fn assigner_cannot_grant_role_carrying_permissions_they_lack() {
         let permissions = keys(&["departments:manage", "budget:allocate", "users:manage"]);
         let result = check_role_assignment(
-            &org_wide_hr_admin(),
+            &scoped_assigner("a"),
             &request(
                 ROLE_DEPARTMENT_ADMIN,
                 &permissions,
@@ -972,6 +998,54 @@ mod tests {
             match_permission_keys(&catalog(), &keys(&["users:view", "nope:nope"])),
             Err(AuthError::ResourceNotFound)
         ));
+    }
+
+    #[test]
+    fn hr_assigns_only_the_roles_on_its_list() {
+        let more_than_hr_holds = keys(&["budget:allocate", "audit_logs:view"]);
+        let assign = |role_name| {
+            check_role_assignment(
+                &org_wide_hr_admin(),
+                &request(
+                    role_name,
+                    &more_than_hr_holds,
+                    DepartmentScope::Department("a"),
+                    DepartmentScope::Department("a"),
+                ),
+            )
+        };
+        for name in [ROLE_DEPARTMENT_ADMIN, ROLE_OBSERVER, ROLE_USER] {
+            assert_eq!(assign(name), Ok(()));
+        }
+        for name in [ROLE_HR_ADMIN, ROLE_FINANCE_ADMIN, ROLE_IT_ADMIN, "Custom"] {
+            assert_eq!(assign(name), Err(RoleChangeDenial::RoleNotAssignable));
+        }
+        assert_eq!(
+            assign(ROLE_SUPER_ADMIN),
+            Err(RoleChangeDenial::SuperAdminOnly)
+        );
+    }
+
+    #[test]
+    fn hr_manages_the_people_whose_roles_it_can_assign() {
+        let with_role = |name: &str| {
+            PermissionGrants::from_rows(
+                &[role(ROLE_USER, None), role(name, None)],
+                vec![grant("audit_logs:view", false, None)],
+            )
+        };
+        assert_eq!(
+            check_user_management(&org_wide_hr_admin(), &with_role(ROLE_OBSERVER)),
+            Ok(())
+        );
+        for name in [ROLE_IT_ADMIN, ROLE_FINANCE_ADMIN, "Custom"] {
+            assert_eq!(
+                check_user_management(&org_wide_hr_admin(), &with_role(name)),
+                Err(RoleChangeDenial::MissingRolePermissions(keys(&[
+                    "audit_logs:view"
+                ])))
+            );
+        }
     }
 
     fn plain_user() -> PermissionGrants {
