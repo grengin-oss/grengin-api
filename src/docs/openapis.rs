@@ -274,6 +274,7 @@ use utoipa::OpenApi;
         mcp::mcp_oauth_callback,
         mcp::get_mcp_effective_access,
         me::get_my_permissions,
+        me::get_my_usage,
         notifications::list_my_notifications,
         notifications::mark_notification_read,
         notifications::stream_my_notifications,
