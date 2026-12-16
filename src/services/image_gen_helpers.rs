@@ -106,7 +106,17 @@ impl ImageTokens {
 
     pub fn from_usage(usage: &llm_plugin::TokenUsage) -> Self {
         let image_input = usage.image_input_tokens.unwrap_or(0);
-        let output = usage.output_tokens.unwrap_or(0);
+        let image_output = usage.image_output_tokens.unwrap_or(0);
+        // A plugin may map the split without the total. A total can't be less than its image part.
+        let output = usage
+            .output_tokens
+            .unwrap_or_else(|| {
+                usage
+                    .text_output_tokens
+                    .unwrap_or(0)
+                    .saturating_add(image_output)
+            })
+            .max(image_output);
         Self {
             input: usage.input_tokens.unwrap_or_else(|| {
                 usage
@@ -120,7 +130,7 @@ impl ImageTokens {
             cached_image_input: usage.cached_image_input_tokens.unwrap_or(0),
             output,
             // The plugin runtime decides, like the gateway, when unsplit output is all image.
-            image_output: usage.image_output_tokens.unwrap_or(0),
+            image_output,
             images: 0,
         }
     }
@@ -538,6 +548,29 @@ mod tests {
             reported(1_690, Some(1_120)).cost(rates),
             usd("0.04154"),
             "reported image output is never replaced by the estimate"
+        );
+    }
+
+    #[test]
+    fn reported_image_output_counts_without_a_matching_total() {
+        let reported = |output, text, image| {
+            let usage = llm_plugin::TokenUsage {
+                output_tokens: output,
+                text_output_tokens: text,
+                image_output_tokens: image,
+                ..Default::default()
+            };
+            ImageTokens::of_response(Some(&usage), 1)
+        };
+        for output in [None, Some(0)] {
+            let tokens = reported(output, None, Some(900));
+            assert_eq!(tokens.cost(GPT_IMAGE_1_5), usd("0.0288"), "{output:?}");
+            assert_eq!(tokens.total_output(), 900);
+        }
+        assert_eq!(
+            reported(None, Some(100), Some(900)).cost(GPT_IMAGE_1_5),
+            usd("0.0298"),
+            "100 text tokens at the text rate"
         );
     }
 
