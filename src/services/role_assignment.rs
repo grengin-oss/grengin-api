@@ -16,8 +16,8 @@ use crate::{
     auth::{
         error::AuthError,
         permissions::{
-            PERMISSION_MCP_ADMIN, PERMISSION_ROLES_ASSIGN, PERMISSION_USERS_MANAGE,
-            ROLE_SUPER_ADMIN, permission_key,
+            MEMBER_FEATURES, PERMISSION_MCP_ADMIN, PERMISSION_ROLES_ASSIGN,
+            PERMISSION_USERS_MANAGE, ROLE_SUPER_ADMIN, ROLE_USER, permission_key,
         },
     },
     dto::admin_roles::RoleChangeDeniedPayload,
@@ -41,8 +41,9 @@ pub enum RoleChangeDenial {
     ScopeOutsideAssignerScope,
     UserOutsideAssignerScope,
     ConnectorAdminOnly,
-    SuperAdminRoleFixed,
+    SystemRoleFixed,
     SystemRoleNameFixed,
+    MemberFeaturesOnly,
     MissingRolePermissions(Vec<String>),
 }
 
@@ -54,8 +55,9 @@ impl fmt::Display for RoleChangeDenial {
             Self::ScopeOutsideAssignerScope => "scope_outside_assigner_scope",
             Self::UserOutsideAssignerScope => "user_outside_assigner_scope",
             Self::ConnectorAdminOnly => "connector_admin_only",
-            Self::SuperAdminRoleFixed => "super_admin_role_fixed",
+            Self::SystemRoleFixed => "system_role_fixed",
             Self::SystemRoleNameFixed => "system_role_name_fixed",
+            Self::MemberFeaturesOnly => "member_features_only",
             Self::MissingRolePermissions(_) => "missing_role_permissions",
         };
         f.write_str(reason)
@@ -98,16 +100,25 @@ pub fn check_super_admin_grant_scope(
     }
 }
 
-// Sign-up, department admins and migrations find the built-in roles by name, so only their
-// permissions can change. Super Admin can't change at all: it is what undoes every other edit.
+// Admin roles mean the same thing in every workspace, so people copy one to change it. User is
+// what everyone gets, so its member features can be switched, but never into an admin role.
+// Sign-up and migrations find it by name.
 pub fn check_role_update(
     role: &roles::Model,
     new_name: Option<&str>,
+    changed_permissions: &[String],
 ) -> Result<(), RoleChangeDenial> {
-    if role.is_system && role.name == ROLE_SUPER_ADMIN {
-        Err(RoleChangeDenial::SuperAdminRoleFixed)
-    } else if role.is_system && new_name.is_some_and(|name| name != role.name) {
+    if !role.is_system {
+        Ok(())
+    } else if role.name != ROLE_USER {
+        Err(RoleChangeDenial::SystemRoleFixed)
+    } else if new_name.is_some_and(|name| name != role.name) {
         Err(RoleChangeDenial::SystemRoleNameFixed)
+    } else if changed_permissions
+        .iter()
+        .any(|key| !MEMBER_FEATURES.contains(&key.as_str()))
+    {
+        Err(RoleChangeDenial::MemberFeaturesOnly)
     } else {
         Ok(())
     }
@@ -538,7 +549,10 @@ pub async fn ensure_active_super_admin_remains<C: ConnectionTrait>(
 mod tests {
     use super::*;
     use crate::{
-        auth::permissions::ROLE_DEPARTMENT_ADMIN,
+        auth::permissions::{
+            PERMISSION_CHATS_SHARE, ROLE_DEPARTMENT_ADMIN, ROLE_FINANCE_ADMIN, ROLE_HR_ADMIN,
+            ROLE_IT_ADMIN, ROLE_OBSERVER,
+        },
         services::permission_grants::tests::{grant, role},
     };
 
@@ -850,26 +864,41 @@ mod tests {
     }
 
     #[test]
-    fn built_in_roles_except_super_admin_are_editable_but_keep_their_names() {
-        let system = role_model(ROLE_DEPARTMENT_ADMIN, true);
-        assert_eq!(check_role_update(&system, None), Ok(()));
+    fn only_the_member_features_of_the_user_role_are_editable() {
+        for name in [
+            ROLE_SUPER_ADMIN,
+            ROLE_HR_ADMIN,
+            ROLE_FINANCE_ADMIN,
+            ROLE_IT_ADMIN,
+            ROLE_DEPARTMENT_ADMIN,
+            ROLE_OBSERVER,
+        ] {
+            let role = role_model(name, true);
+            for new_name in [None, Some(name), Some("Renamed")] {
+                assert_eq!(
+                    check_role_update(&role, new_name, &[]),
+                    Err(RoleChangeDenial::SystemRoleFixed)
+                );
+            }
+        }
+        let user = role_model(ROLE_USER, true);
+        let sharing = keys(&[PERMISSION_CHATS_SHARE]);
+        assert_eq!(check_role_update(&user, None, &sharing), Ok(()));
+        assert_eq!(check_role_update(&user, Some(ROLE_USER), &sharing), Ok(()));
         assert_eq!(
-            check_role_update(&system, Some(ROLE_DEPARTMENT_ADMIN)),
-            Ok(())
-        );
-        assert_eq!(
-            check_role_update(&system, Some("Team Lead")),
+            check_role_update(&user, Some("Member"), &sharing),
             Err(RoleChangeDenial::SystemRoleNameFixed)
         );
-        let super_admin = role_model(ROLE_SUPER_ADMIN, true);
-        for name in [None, Some(ROLE_SUPER_ADMIN), Some("Owner")] {
-            assert_eq!(
-                check_role_update(&super_admin, name),
-                Err(RoleChangeDenial::SuperAdminRoleFixed)
-            );
-        }
         assert_eq!(
-            check_role_update(&role_model("Custom", false), Some("Renamed")),
+            check_role_update(&user, None, &keys(&[PERMISSION_CHATS_SHARE, "skills:view"])),
+            Err(RoleChangeDenial::MemberFeaturesOnly)
+        );
+        assert_eq!(
+            check_role_update(
+                &role_model("Custom", false),
+                Some("Renamed"),
+                &keys(&["skills:view"])
+            ),
             Ok(())
         );
     }
@@ -1138,7 +1167,7 @@ mod tests {
         use sea_orm::{ConnectionTrait, TransactionTrait};
 
         use crate::{
-            auth::{claims::Claims, permissions::ROLE_USER},
+            auth::claims::Claims,
             dto::admin_roles::{RoleDto, RoleUpdateRequest},
             handlers::{admin_roles, me},
             services::{
@@ -1177,7 +1206,7 @@ mod tests {
                 let mut sql = String::new();
                 for (id, name, role) in [
                     (owner, "owner", ROLE_SUPER_ADMIN),
-                    (hr, "hr", "HR Admin"),
+                    (hr, "hr", ROLE_HR_ADMIN),
                     (member, "member", ROLE_USER),
                 ] {
                     sql.push_str(&format!(
@@ -1208,6 +1237,34 @@ mod tests {
                     .await
                     .unwrap()
                     .expect("role")
+            }
+
+            async fn grant(&self, role: &str, permission: &str) {
+                self.fresh
+                    .db
+                    .execute_unprepared(&format!(
+                        r#"INSERT INTO role_permissions ("roleId", "permissionId")
+                             SELECT r.id, p.id FROM roles r, permissions p
+                             WHERE r.name = '{role}' AND p.domain || ':' || p.action = '{permission}'"#
+                    ))
+                    .await
+                    .expect("grant");
+            }
+
+            async fn custom_role(&self, name: &str, permissions: &[&str]) -> Uuid {
+                let id = Uuid::new_v4();
+                self.fresh
+                    .db
+                    .execute_unprepared(&format!(
+                        r#"INSERT INTO roles (id, name, "isSystem", "createdAt", "updatedAt")
+                             VALUES ('{id}', '{name}', false, now(), now())"#
+                    ))
+                    .await
+                    .expect("custom role");
+                for permission in permissions {
+                    self.grant(name, permission).await;
+                }
+                id
             }
 
             async fn permissions_of(&self, name: &str) -> Vec<String> {
@@ -1257,45 +1314,71 @@ mod tests {
 
         #[tokio::test]
         #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
-        async fn super_admin_changes_the_permissions_of_every_other_built_in_role() {
+        async fn nobody_changes_an_admin_role_or_turns_user_into_one() {
             let w = Workspace::create().await;
             for name in [
-                "HR Admin",
-                "Finance Admin",
-                "IT Admin",
+                ROLE_SUPER_ADMIN,
+                ROLE_HR_ADMIN,
+                ROLE_FINANCE_ADMIN,
+                ROLE_IT_ADMIN,
                 ROLE_DEPARTMENT_ADMIN,
-                ROLE_USER,
-                "Observer",
+                ROLE_OBSERVER,
             ] {
-                let mut wanted = w.permissions_of(name).await;
-                wanted.retain(|key| key != "departments:view");
-                wanted.push("audit_logs:view".into());
-                let wanted = sorted(wanted);
-                let saved = w
-                    .update(w.owner, name, Some(name), Some(wanted.clone()))
-                    .await
-                    .unwrap_or_else(|_| panic!("{name} should be editable"));
-                assert!(saved.is_system);
-                assert_eq!(saved.name, name);
-                assert_eq!(w.permissions_of(name).await, wanted);
+                let before = w.permissions_of(name).await;
+                for (new_name, permissions) in [
+                    (None, Some(Vec::new())),
+                    (Some(name), Some(before.clone())),
+                    (Some("Renamed"), None),
+                ] {
+                    assert!(
+                        matches!(
+                            w.update(w.owner, name, new_name, permissions).await,
+                            Err(AuthError::PermissionDenied)
+                        ),
+                        "{name} should be fixed"
+                    );
+                }
+                assert!(matches!(
+                    w.delete(w.owner, name).await,
+                    Err(AuthError::PermissionDenied)
+                ));
+                assert_eq!(w.permissions_of(name).await, before);
             }
+            for (new_name, permissions) in [
+                (None, Some(keys(&["chats:share", "skills:view"]))),
+                (Some("Member"), None),
+            ] {
+                assert!(matches!(
+                    w.update(w.owner, ROLE_USER, new_name, permissions).await,
+                    Err(AuthError::PermissionDenied)
+                ));
+            }
+            assert!(matches!(
+                w.delete(w.owner, ROLE_USER).await,
+                Err(AuthError::PermissionDenied)
+            ));
+            assert_eq!(w.permissions_of(ROLE_USER).await, keys(&["chats:share"]));
             w.fresh.remove().await;
         }
 
         #[tokio::test]
         #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
-        async fn a_changed_role_takes_effect_for_people_who_already_hold_it() {
+        async fn switching_a_member_feature_takes_effect_for_people_who_already_hold_user() {
             let w = Workspace::create().await;
             assert!(w.shown_permissions(w.member).await["chats:share"].is_string());
-            w.update(w.owner, ROLE_USER, None, Some(keys(&["skills:view"])))
-                .await
-                .expect("update");
-            let shown = w.shown_permissions(w.member).await;
-            assert!(shown.get("chats:share").is_none());
-            assert!(shown["skills:view"].is_string());
-            let grants = PermissionGrants::load(&w.fresh.db, w.member).await.unwrap();
-            assert!(!grants.holds("chats:share", DepartmentScope::OrgWide));
-            assert!(grants.holds("skills:view", DepartmentScope::OrgWide));
+            for on in [false, true] {
+                let wanted = keys(if on { &["chats:share"] } else { &[] });
+                let saved = w
+                    .update(w.owner, ROLE_USER, Some(ROLE_USER), Some(wanted.clone()))
+                    .await
+                    .expect("update");
+                assert!(saved.is_system);
+                assert_eq!(saved.permissions, wanted);
+                let shown = w.shown_permissions(w.member).await;
+                assert_eq!(shown.get("chats:share").is_some(), on);
+                let grants = PermissionGrants::load(&w.fresh.db, w.member).await.unwrap();
+                assert_eq!(grants.holds("chats:share", DepartmentScope::OrgWide), on);
+            }
             w.fresh.remove().await;
         }
 
@@ -1306,35 +1389,18 @@ mod tests {
         async fn an_edit_that_waited_is_checked_against_the_role_as_it_is_now() {
             let w = Workspace::create().await;
             let pool = w.fresh.single_connection().await;
-            w.update(
-                w.owner,
-                "HR Admin",
-                None,
-                Some(keys(&["users:view", "roles:manage", "roles:assign"])),
-            )
-            .await
-            .expect("hr may edit roles");
-            let editable = w.role("Observer").await;
-            w.update(w.owner, "Observer", None, Some(keys(&["users:view"])))
-                .await
-                .expect("a role within hr's reach");
-            let custom = Uuid::new_v4();
-            w.fresh
-                .db
-                .execute_unprepared(&format!(
-                    r#"INSERT INTO roles (id, name, "isSystem", "createdAt", "updatedAt") VALUES ('{custom}', 'Custom', false, now(), now())"#
-                ))
-                .await
-                .unwrap();
+            w.grant(ROLE_HR_ADMIN, "roles:manage").await;
+            let edited = w.custom_role("Edited", &["users:view"]).await;
+            let deleted = w.custom_role("Deleted", &[]).await;
             let request = || RoleUpdateRequest {
                 name: None,
                 permissions: Some(keys(&["roles:assign"])),
             };
-            role_definitions::update_role(&pool, w.hr, editable.id, request())
+            role_definitions::update_role(&pool, w.hr, edited, request())
                 .await
                 .expect("one connection is enough");
 
-            for role_id in [editable.id, custom] {
+            for role_id in [edited, deleted] {
                 let owner_edit = w.fresh.db.begin().await.unwrap();
                 owner_edit
                     .execute_unprepared(&format!(
@@ -1343,7 +1409,7 @@ mod tests {
                     .await
                     .unwrap();
                 let hr_change = async {
-                    if role_id == custom {
+                    if role_id == deleted {
                         role_definitions::delete_role(&pool, w.hr, role_id).await
                     } else {
                         role_definitions::update_role(&pool, w.hr, role_id, request())
@@ -1380,79 +1446,48 @@ mod tests {
 
         #[tokio::test]
         #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
-        async fn super_admin_role_names_and_deletion_stay_fixed() {
-            let w = Workspace::create().await;
-            let before = w.permissions_of(ROLE_SUPER_ADMIN).await;
-            assert!(matches!(
-                w.update(w.owner, ROLE_SUPER_ADMIN, None, Some(keys(&["users:view"])))
-                    .await,
-                Err(AuthError::PermissionDenied)
-            ));
-            assert_eq!(w.permissions_of(ROLE_SUPER_ADMIN).await, before);
-            assert!(matches!(
-                w.update(w.owner, ROLE_DEPARTMENT_ADMIN, Some("Team Lead"), None)
-                    .await,
-                Err(AuthError::PermissionDenied)
-            ));
-            for name in [ROLE_SUPER_ADMIN, ROLE_DEPARTMENT_ADMIN, ROLE_USER] {
-                assert!(matches!(
-                    w.delete(w.owner, name).await,
-                    Err(AuthError::PermissionDenied)
-                ));
-            }
-            w.fresh.remove().await;
-        }
-
-        #[tokio::test]
-        #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
         async fn a_role_manager_cannot_add_remove_or_delete_permissions_they_lack() {
             let w = Workspace::create().await;
-            let mut hr = w.permissions_of("HR Admin").await;
             assert!(matches!(
                 w.update(w.hr, ROLE_USER, None, Some(Vec::new())).await,
                 Err(AuthError::PermissionDenied)
             ));
-            hr.push("roles:manage".into());
-            w.update(w.owner, "HR Admin", None, Some(hr.clone()))
-                .await
-                .expect("owner extends HR Admin");
-
-            let it = w.permissions_of("IT Admin").await;
+            w.grant(ROLE_HR_ADMIN, "roles:manage").await;
+            w.custom_role("Platform", &["system:maintain"]).await;
+            w.custom_role("People", &["users:view"]).await;
             assert!(matches!(
-                w.update(w.hr, "IT Admin", None, Some(Vec::new())).await,
+                w.update(w.hr, "Platform", None, Some(Vec::new())).await,
                 Err(AuthError::PermissionDenied)
             ));
-            assert_eq!(w.permissions_of("IT Admin").await, it);
-            hr.push("system:maintain".into());
-            assert!(matches!(
-                w.update(w.hr, "HR Admin", None, Some(hr)).await,
-                Err(AuthError::PermissionDenied)
-            ));
-
-            w.fresh
-                .db
-                .execute_unprepared(
-                    r#"INSERT INTO roles (id, name, "isSystem", "createdAt", "updatedAt")
-                         VALUES (gen_random_uuid(), 'Platform', false, now(), now()),
-                                (gen_random_uuid(), 'People', false, now(), now());
-                       INSERT INTO role_permissions ("roleId", "permissionId")
-                         SELECT r.id, p.id FROM roles r, permissions p
-                         WHERE (r.name = 'Platform' AND p.domain = 'system')
-                            OR (r.name = 'People' AND p.domain = 'users' AND p.action = 'view');"#,
-                )
-                .await
-                .expect("custom roles");
             assert!(matches!(
                 w.delete(w.hr, "Platform").await,
                 Err(AuthError::PermissionDenied)
             ));
-            w.delete(w.hr, "People").await.expect("holds users:view");
-
-            let mut user = w.permissions_of(ROLE_USER).await;
-            user.push("departments:view".into());
-            w.update(w.hr, ROLE_USER, None, Some(user))
+            assert_eq!(
+                w.permissions_of("Platform").await,
+                keys(&["system:maintain"])
+            );
+            assert!(matches!(
+                w.update(
+                    w.hr,
+                    "People",
+                    None,
+                    Some(keys(&["users:view", "system:maintain"]))
+                )
+                .await,
+                Err(AuthError::PermissionDenied)
+            ));
+            w.update(
+                w.hr,
+                "People",
+                Some("Team leads"),
+                Some(keys(&["users:view", "departments:view"])),
+            )
+            .await
+            .expect("HR Admin holds departments:view");
+            w.delete(w.hr, "Team leads")
                 .await
-                .expect("HR Admin holds departments:view");
+                .expect("holds both permissions");
             w.fresh.remove().await;
         }
     }
