@@ -3,12 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Duration, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, JoinType, QueryFilter,
-    QuerySelect, RelationTrait,
-    sea_query::{Expr, Func, SimpleExpr},
+    ConnectionTrait, DatabaseConnection, FromQueryResult,
+    sea_query::{Alias, Expr, Func, Query, SelectStatement},
 };
 use uuid::Uuid;
 
@@ -18,10 +17,7 @@ use crate::{
         analytics::ModelUsage,
         me::{OwnUsage, OwnUsageDay, OwnUsageQuery},
     },
-    models::{
-        conversations,
-        messages::{self, ChatRole},
-    },
+    models::usage_logs,
 };
 
 const DEFAULT_DAYS: i64 = 30;
@@ -115,6 +111,65 @@ fn summarize(start_date: NaiveDate, end_date: NaiveDate, rows: &[UsageRow]) -> O
     }
 }
 
+// usage_logs is what team budgets count. Deleting a chat deletes its messages but not its spend.
+// A reply charged in several steps has one row per step, each with its tokens so far, so its
+// tokens are the largest of them and its cost is the sum.
+fn charged_usage(user_id: Uuid, from: DateTime<Utc>, until: DateTime<Utc>) -> SelectStatement {
+    let request = Alias::new("request");
+    let column = |name: &str| (request.clone(), Alias::new(name));
+    let per_request = Query::select()
+        .expr_as(
+            Expr::cust(r#"(MIN("timestamp") AT TIME ZONE 'UTC')::date"#),
+            Alias::new("day"),
+        )
+        .expr_as(
+            Expr::col(usage_logs::Column::ModelProvider),
+            Alias::new("model_provider"),
+        )
+        .expr_as(
+            Expr::col(usage_logs::Column::ModelName),
+            Alias::new("model_name"),
+        )
+        .expr_as(
+            Expr::col(usage_logs::Column::TotalTokens).max(),
+            Alias::new("tokens"),
+        )
+        .expr_as(
+            Expr::col(usage_logs::Column::CostUsd).sum(),
+            Alias::new("cost"),
+        )
+        .from(usage_logs::Entity)
+        .and_where(Expr::col(usage_logs::Column::UserId).eq(user_id))
+        .and_where(Expr::col(usage_logs::Column::Timestamp).gte(from))
+        .and_where(Expr::col(usage_logs::Column::Timestamp).lt(until))
+        .group_by_columns([
+            usage_logs::Column::Identifier,
+            usage_logs::Column::ModelProvider,
+            usage_logs::Column::ModelName,
+        ])
+        .to_owned();
+    Query::select()
+        .column(column("day"))
+        .column(column("model_provider"))
+        .column(column("model_name"))
+        .expr_as(
+            Func::count(Expr::col(column("day"))),
+            Alias::new("requests"),
+        )
+        .expr_as(
+            Expr::col(column("tokens")).sum().cast_as("bigint"),
+            Alias::new("tokens"),
+        )
+        .expr_as(Expr::col(column("cost")).sum(), Alias::new("cost"))
+        .from_subquery(per_request, request.clone())
+        .group_by_columns([
+            column("day"),
+            column("model_provider"),
+            column("model_name"),
+        ])
+        .to_owned()
+}
+
 pub async fn load(
     db: &DatabaseConnection,
     user_id: Uuid,
@@ -125,55 +180,23 @@ pub async fn load(
         .succ_opt()
         .ok_or(AuthError::InvalidRequest { field: "end_date" })?;
     let midnight = |day: NaiveDate| day.and_time(NaiveTime::MIN).and_utc();
-    let day: SimpleExpr = Expr::cust(r#"("messages"."createdAt" AT TIME ZONE 'UTC')::date"#);
-    let sent = Expr::case(
-        Expr::col((messages::Entity, messages::Column::Role)).eq(ChatRole::User),
-        1,
-    )
-    .finally(0);
-    let rows = messages::Entity::find()
-        .select_only()
-        .expr_as(day.clone(), "day")
-        .column_as(messages::Column::ModelProvider, "model_provider")
-        .column_as(messages::Column::ModelName, "model_name")
-        .expr_as(Func::sum(sent), "requests")
-        .expr_as(
-            Expr::col((messages::Entity, messages::Column::TotalTokens))
-                .sum()
-                .cast_as("bigint"),
-            "tokens",
-        )
-        .expr_as(
-            Expr::col((messages::Entity, messages::Column::Cost)).sum(),
-            "cost",
-        )
-        .join(JoinType::InnerJoin, messages::Relation::Conversations.def())
-        .filter(conversations::Column::UserId.eq(user_id))
-        .filter(messages::Column::Deleted.eq(false))
-        .filter(messages::Column::CreatedAt.gte(midnight(start)))
-        .filter(messages::Column::CreatedAt.lt(midnight(next_day)))
-        .group_by(day)
-        .group_by(messages::Column::ModelProvider)
-        .group_by(messages::Column::ModelName)
-        .into_model::<UsageRow>()
-        .all(db)
-        .await
-        .map_err(|e| {
-            eprintln!("own usage lookup error: {e}");
-            AuthError::DbTimeout
-        })?;
+    let rows = UsageRow::find_by_statement(db.get_database_backend().build(&charged_usage(
+        user_id,
+        midnight(start),
+        midnight(next_day),
+    )))
+    .all(db)
+    .await
+    .map_err(|e| {
+        eprintln!("own usage lookup error: {e}");
+        AuthError::DbTimeout
+    })?;
     Ok(summarize(start, end, &rows))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        Json,
-        extract::{Query, State},
-    };
-    use sea_orm::ConnectionTrait;
-
     use crate::{
         auth::claims::Claims,
         handlers::me::get_my_usage,
@@ -181,6 +204,10 @@ mod tests {
             department_helpers::tests::security_test_settings, test_database::FreshDatabase,
         },
         state::AppState,
+    };
+    use axum::{
+        Json,
+        extract::{Query, State},
     };
 
     fn date(value: &str) -> NaiveDate {
@@ -229,69 +256,21 @@ mod tests {
                      VALUES ('{user}', '{user}', 'openai', 'big', now(), now(), 1, 0, 0);"#
             ));
         }
-        for (user, role, model, tokens, cost, at, deleted) in [
-            (me, "user", "big", 0, "0", "2026-12-01T00:00:00Z", false),
-            (
-                me,
-                "assistant",
-                "big",
-                100,
-                "0.5",
-                "2026-12-01T00:00:01Z",
-                false,
-            ),
-            (me, "user", "free", 0, "0", "2026-12-02T23:59:58Z", false),
-            (
-                me,
-                "assistant",
-                "free",
-                40,
-                "0",
-                "2026-12-02T23:59:59.9Z",
-                false,
-            ),
-            (
-                me,
-                "assistant",
-                "big",
-                900,
-                "9",
-                "2026-12-02T10:00:00Z",
-                true,
-            ),
-            (
-                me,
-                "assistant",
-                "big",
-                900,
-                "9",
-                "2026-11-30T23:59:59Z",
-                false,
-            ),
-            (
-                me,
-                "assistant",
-                "big",
-                900,
-                "9",
-                "2026-12-03T00:00:00Z",
-                false,
-            ),
-            (
-                other,
-                "assistant",
-                "big",
-                900,
-                "9",
-                "2026-12-01T10:00:00Z",
-                false,
-            ),
+        for (user, item, model, tokens, cost, at) in [
+            (me, "reply", "big", 60, "0.2", "2026-12-01T00:00:00Z"),
+            (me, "reply", "big", 100, "0.3", "2026-12-01T00:00:01Z"),
+            (me, "title", "small", 40, "0.1", "2026-12-02T23:59:59.9Z"),
+            (me, "early", "big", 900, "9", "2026-11-30T23:59:59Z"),
+            (me, "late", "big", 900, "9", "2026-12-03T00:00:00Z"),
+            (other, "theirs", "big", 900, "9", "2026-12-01T10:00:00Z"),
         ] {
             sql.push_str(&format!(
-                r#"INSERT INTO messages (id, "conversationId", role, "messageContent", "modelProvider", "modelName", "requestTokens", "responseTokens", "toolsCalls", "toolsResults", "createdAt", "updatedAt", "totalTokens", latency, cost, deleted)
-                     VALUES (gen_random_uuid(), '{user}', '{role}', 'text', 'openai', '{model}', 0, 0, '{{}}', '{{}}', '{at}', '{at}', {tokens}, 0, {cost}, {deleted});"#
+                r#"INSERT INTO usage_logs (id, identifier, "userId", "modelProvider", "modelName", "conversationId", "requestTokens", "responseTokens", "totalTokens", "costUsd", "latencyMs", "timestamp", status)
+                     VALUES (gen_random_uuid(), '{item}', '{user}', 'openai', '{model}', '{user}', 0, 0, {tokens}, {cost}, 0, '{at}', 'charged');"#
             ));
         }
+        // The chat and its messages are gone; what it cost is not.
+        sql.push_str(&format!("DELETE FROM conversations WHERE id = '{me}';"));
         fresh.db.execute_unprepared(&sql).await.expect("fixture");
         let state = AppState::for_tests(
             fresh.db.clone(),
@@ -312,7 +291,7 @@ mod tests {
         .expect("usage");
         assert_eq!(
             (usage.total_requests, usage.total_tokens, usage.total_cost),
-            (2, 140, 0.5)
+            (2, 140, 0.6)
         );
         let models: Vec<_> = usage
             .by_model
@@ -325,10 +304,10 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(models, [("big", 1, 100), ("free", 1, 40)]);
+        assert_eq!(models, [("big", 1, 100), ("small", 1, 40)]);
         assert_eq!(
             usage.by_day,
-            [("2026-12-01", 100, 0.5), ("2026-12-02", 40, 0.0)].map(|(day, tokens, cost)| {
+            [("2026-12-01", 100, 0.5), ("2026-12-02", 40, 0.1)].map(|(day, tokens, cost)| {
                 OwnUsageDay {
                     date: date(day),
                     total_requests: 1,
