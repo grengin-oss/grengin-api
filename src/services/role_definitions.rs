@@ -140,19 +140,19 @@ async fn apply_update(
         Ok(editor) => editor,
         Err(denial) => return Ok(Err(denial)),
     };
-    if let Err(denial) = check_role_update(&role, name.as_deref()) {
+    let existing = load_role_permission_keys(txn, role_id).await?;
+    let changed = permissions
+        .as_deref()
+        .map(|requested| changed_permissions(&existing, requested))
+        .unwrap_or_default();
+    if let Err(denial) = check_role_update(&role, name.as_deref(), &changed)
+        .and_then(|()| check_role_definition(&editor, &changed))
+    {
         return Ok(Err(denial));
     }
-    let existing = load_role_permission_keys(txn, role_id).await?;
     let saved = match permissions {
         None => existing,
-        Some(requested) => {
-            let changed = changed_permissions(&existing, &requested);
-            if let Err(denial) = check_role_definition(&editor, &changed) {
-                return Ok(Err(denial));
-            }
-            replace_permissions(txn, role_id, &requested).await?
-        }
+        Some(requested) => replace_permissions(txn, role_id, &requested).await?,
     };
     let mut update: roles::ActiveModel = role.into();
     if let Some(name) = &name {
