@@ -249,7 +249,10 @@ pub struct BudgetLosingSpending {
 }
 
 // Spending follows a department to its new parent, so moving it away gives the budgets it leaves
-// that much more to spend in this period. Budgets that only warn have no limit to protect.
+// that much more to spend in this period. Moving it under a funded team of the same budget does
+// too: its spending then uses up that team's reserved share instead of the shared part. That only
+// divides the budget differently, so whoever sets its shares may do it; anything else needs the
+// right to raise the budget. Budgets that only warn have no limit to protect.
 pub async fn blocking_budgets_losing_spending<C: ConnectionTrait>(
     db: &C,
     department: Uuid,
@@ -274,10 +277,15 @@ pub async fn blocking_budgets_losing_spending<C: ConnectionTrait>(
         }
         let old = spending_of(db, &before, owner, now).await?;
         let new = spending_of(db, &after, owner, now).await?;
-        if new.used_by_tree < old.used_by_tree {
+        let leaves_tree = new.used_by_tree < old.used_by_tree;
+        if leaves_tree || new.used < old.used {
             losing.push(BudgetLosingSpending {
                 department: owner,
-                allocator: node.parent,
+                allocator: if leaves_tree {
+                    node.parent
+                } else {
+                    Some(owner)
+                },
                 lifts_block: spending_removed_lifts_block(&old, &new),
             });
         }
@@ -286,7 +294,7 @@ pub async fn blocking_budgets_losing_spending<C: ConnectionTrait>(
 }
 
 fn spending_removed_lifts_block(old: &BudgetSpending, new: &BudgetSpending) -> bool {
-    let removed = old.used_by_tree - new.used_by_tree;
+    let removed = (old.used_by_tree - new.used_by_tree).max(old.used - new.used);
     let kept = BudgetSpending {
         used: new.used + removed,
         used_by_tree: old.used_by_tree,
@@ -571,8 +579,12 @@ mod tests {
             "an unspent share goes back to the budget"
         );
         assert!(
-            !lifts((40, 60, 60), (40, 0, 60)),
-            "it moved inside the same budget"
+            lifts((40, 60, 60), (40, 30, 60)),
+            "a funded team's reserve now pays for it"
+        );
+        assert!(
+            !lifts((40, 60, 60), (40, 60, 60)),
+            "it still spends the shared part"
         );
     }
 

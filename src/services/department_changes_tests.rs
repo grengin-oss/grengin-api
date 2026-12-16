@@ -485,6 +485,87 @@ async fn taking_spending_out_of_a_budget_needs_the_right_to_raise_it() {
     org.remove().await;
 }
 
+// Sales has 100, of which 40 is reserved for EMEA. The shared 60 is used up: 30 by Sales and 30 by
+// a team without a budget. Moving that team under EMEA makes EMEA's reserve pay for it.
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_funded_teams_reserve_cannot_quietly_pay_for_shared_spending() {
+    let org = Organization::create().await;
+    let sales = org.add(org.owner, None, vec![org.manager]).await.unwrap();
+    org.fund(sales, 100.0, BudgetPeriod::Yearly).await;
+    let emea = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    org.fund(emea, 40.0, BudgetPeriod::Yearly).await;
+    let team = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    org.spend(org.manager, sales, 30).await;
+    org.spend(org.member, team, 30).await;
+    let to_emea = || DepartmentUpdate {
+        parent_id: Some(emea),
+        ..no_change()
+    };
+
+    for result in [
+        org.relocate(org.mover, team, emea).await,
+        org.update(org.mover, team, to_emea()).await,
+    ] {
+        assert!(matches!(result, Err(AuthError::PermissionDenied)));
+    }
+    assert_eq!(org.refusals(org.mover).await, 2);
+    for result in [
+        org.relocate(org.manager, team, emea).await,
+        org.update(org.manager, team, to_emea()).await,
+        org.relocate(org.owner, team, emea).await,
+    ] {
+        assert!(
+            matches!(result, Err(AuthError::MoveReopensBudget)),
+            "the shared part is used up"
+        );
+    }
+    assert_eq!(org.budget(sales).await.budget_used, 60.0);
+
+    org.fund(sales, 110.0, BudgetPeriod::Yearly).await;
+    assert!(matches!(
+        org.relocate(org.mover, team, emea).await,
+        Err(AuthError::PermissionDenied)
+    ));
+    org.relocate(org.manager, team, emea)
+        .await
+        .expect("a department admin divides the budget of its own department");
+    let budget = org.budget(sales).await;
+    assert_eq!((budget.budget_used, budget.budget_available), (30.0, 40.0));
+    org.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_reserved_share_returns_only_with_budget_rights_over_the_old_parent() {
+    let org = Organization::create().await;
+    let sales = org.add(org.owner, None, vec![]).await.unwrap();
+    let support = org.add(org.owner, None, vec![org.mover]).await.unwrap();
+    org.fund(sales, 100.0, BudgetPeriod::Yearly).await;
+    org.fund(support, 100.0, BudgetPeriod::Yearly).await;
+    let team = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    org.fund(team, 40.0, BudgetPeriod::Yearly).await;
+    for result in [
+        org.relocate(org.mover, team, support).await,
+        org.update(
+            org.mover,
+            team,
+            DepartmentUpdate {
+                parent_id: Some(support),
+                ..no_change()
+            },
+        )
+        .await,
+    ] {
+        assert!(matches!(result, Err(AuthError::PermissionDenied)));
+    }
+    assert_eq!(org.budget(sales).await.budget_distributed, 40.0);
+    org.relocate(org.owner, team, support)
+        .await
+        .expect("budget rights over both parents");
+    org.remove().await;
+}
+
 #[tokio::test]
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
 async fn a_sub_departments_spending_covers_the_period_of_the_budget_it_spends() {

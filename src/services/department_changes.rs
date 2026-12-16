@@ -149,6 +149,21 @@ async fn ensure_spending_may_leave(
     Ok(())
 }
 
+// A department that moves away hands its reserved share back to its old parent, as lowering its
+// allocation would, so it needs the same right there.
+async fn ensure_share_may_return(
+    txn: &DatabaseTransaction,
+    actor_id: Uuid,
+    dept: &DepartmentRow,
+) -> Result<(), AuthError> {
+    match dept.parent_id {
+        Some(old_parent) if dept.budget_allocated > Decimal::ZERO => {
+            ensure_budget_change_allowed(txn, actor_id, dept.id, Some(old_parent)).await
+        }
+        _ => Ok(()),
+    }
+}
+
 // Rights are checked again here because a concurrent move, waited for on the hierarchy lock, can
 // have put the department outside the actor's scope.
 async fn ensure_manageable(
@@ -258,6 +273,7 @@ pub async fn check_department_update(
         ensure_allocation_covers_children(txn, dept.id, budget_allocated).await?;
     }
     if parent_changed && let Some(parent_id) = parent_id {
+        ensure_share_may_return(txn, actor_id, &dept).await?;
         ensure_spending_may_leave(txn, actor_id, dept.id, parent_id, budget_allocated).await?;
     }
 
@@ -311,5 +327,6 @@ pub async fn check_department_move(
     if dept.budget_allocated > Decimal::ZERO {
         ensure_allocation_fits_parent(txn, new_parent_id, dept.id, dept.budget_allocated).await?;
     }
+    ensure_share_may_return(txn, actor_id, &dept).await?;
     ensure_spending_may_leave(txn, actor_id, dept.id, new_parent_id, dept.budget_allocated).await
 }
