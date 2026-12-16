@@ -341,7 +341,7 @@ pub async fn authorize_usage(
             &model_identifiers(model, &provider_key, info.as_ref(), None),
         )
         .await?;
-        ensure_budget_pricing(gate.budget_configured, info.as_ref())?;
+        ensure_budget_pricing(gate.budget_configured, info.as_ref(), None)?;
     } else if info
         .as_ref()
         .and_then(|model| model.input_token_rate)

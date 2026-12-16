@@ -67,21 +67,40 @@ pub struct ImageTokens {
     pub cached_image_input: u32,
     pub output: u32,
     pub image_output: u32,
-    pub unmetered_images: u32,
+    pub images: u32,
 }
 
+// What one 1024x1024 image costs in output tokens, for providers that report no usage: Gemini
+// documents 1,290 and OpenAI's medium quality is 1,056.
+const ESTIMATED_IMAGE_TOKENS: u32 = 1_290;
+
 impl ImageTokens {
-    // Some providers, and every plugin that returns the image as raw bytes, report no usage, and
-    // some report only what went in. Images without output usage are charged by the model's price
-    // per image, on top of any input that was reported.
     fn of_response(usage: Option<&llm_plugin::TokenUsage>, images: usize) -> Self {
-        let tokens = usage.map(Self::from_usage).unwrap_or_default();
-        if tokens.output > 0 || tokens.image_output > 0 {
-            return tokens;
-        }
         Self {
-            unmetered_images: u32::try_from(images).unwrap_or(u32::MAX),
-            ..tokens
+            images: u32::try_from(images).unwrap_or(u32::MAX),
+            ..usage.map(Self::from_usage).unwrap_or_default()
+        }
+    }
+
+    // Some providers, and every plugin that returns the image as raw bytes, report no usage, and
+    // some report only what went in. Such images cost the model's price per image or, without one,
+    // an estimate at its output rate, so they are never free. The price per image also covers
+    // reported image output that has no rate of its own.
+    fn image_charge(self, rates: ImageTokenRates) -> (u32, Option<f64>) {
+        let image_output = self.image_output.min(self.output);
+        let reported = self.output > 0 || self.image_output > 0;
+        let per_image = rates
+            .per_image
+            .filter(|price| price.is_finite() && *price > 0.0 && self.images > 0)
+            .filter(|_| !reported || rates.image_output.is_none());
+        let token_rate = rates.image_output.or(rates.output);
+        match per_image {
+            Some(price) => (self.images, Some(price * 1_000_000.0)),
+            None if reported => (image_output, token_rate),
+            None => (
+                self.images.saturating_mul(ESTIMATED_IMAGE_TOKENS),
+                token_rate,
+            ),
         }
     }
 
@@ -102,11 +121,12 @@ impl ImageTokens {
             output,
             // The plugin runtime decides, like the gateway, when unsplit output is all image.
             image_output: usage.image_output_tokens.unwrap_or(0),
-            unmetered_images: 0,
+            images: 0,
         }
     }
 
-    // Mirrors the wallet's calculateCost (grengin-website pricing.ts): same buckets and fallbacks.
+    // Reported usage mirrors the wallet's calculateCost (grengin-website pricing.ts): same buckets
+    // and fallbacks.
     pub fn cost(self, rates: ImageTokenRates) -> Decimal {
         let cached_image = self
             .cached_image_input
@@ -131,11 +151,7 @@ impl ImageTokens {
                 self.output - image_output,
                 rates.output.or(rates.image_output),
             ),
-            (image_output, rates.image_output.or(rates.output)),
-            (
-                self.unmetered_images,
-                rates.per_image.map(|price| price * 1_000_000.0),
-            ),
+            self.image_charge(rates),
         ];
         wallet_cost(parts)
     }
@@ -435,7 +451,7 @@ mod tests {
                 cached_image_input: 500,
                 output: 100,
                 image_output: 0,
-                unmetered_images: 0,
+                images: 0,
             },
             "Gemini text with no IMAGE entry is billed at the text rate"
         );
@@ -467,6 +483,17 @@ mod tests {
             usd("0.032")
         );
         assert_eq!(silent.cost(ImageTokenRates::default()), Decimal::ZERO);
+        let no_flat_price = ImageTokenRates {
+            per_image: None,
+            ..GPT_IMAGE_1_5
+        };
+        assert_eq!(
+            silent.cost(no_flat_price),
+            usd("0.12384"),
+            "three images estimated at 1,290 output tokens each"
+        );
+        let failed = ImageTokens::from_usage(&llm_plugin::TokenUsage::default());
+        assert_eq!(failed.cost(no_flat_price), Decimal::ZERO, "no image came");
         let input_only = llm_plugin::TokenUsage {
             input_tokens: Some(200),
             output_tokens: Some(0),
@@ -476,6 +503,33 @@ mod tests {
             ImageTokens::of_response(Some(&input_only), 2).cost(GPT_IMAGE_1_5),
             usd("0.081"),
             "200 input tokens and two images at the flat price"
+        );
+    }
+
+    #[test]
+    fn a_model_priced_only_per_image_charges_for_every_image() {
+        let flat = ImageTokenRates {
+            per_image: Some(0.04),
+            ..ImageTokenRates::default()
+        };
+        let metered = llm_plugin::TokenUsage {
+            input_tokens: Some(200),
+            output_tokens: Some(2_000),
+            image_output_tokens: Some(2_000),
+            ..Default::default()
+        };
+        let tokens = ImageTokens::of_response(Some(&metered), 2);
+        assert_eq!(tokens.cost(flat), usd("0.08"));
+        assert_eq!(ImageTokens::of_response(None, 2).cost(flat), usd("0.08"));
+        let with_text_rates = ImageTokenRates {
+            input: Some(5.0),
+            output: Some(10.0),
+            ..flat
+        };
+        assert_eq!(
+            tokens.cost(with_text_rates),
+            usd("0.081"),
+            "the text rate would undercharge the images"
         );
     }
 

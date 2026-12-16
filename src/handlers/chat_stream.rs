@@ -693,6 +693,7 @@ pub async fn handle_chat_stream(
     ensure_budget_pricing(
         budget_configured,
         catalog_model.as_ref().or(plugin_model_info.as_ref()),
+        image_rates.per_image.filter(|_| is_image_gen),
     )?;
     if !is_image_gen && provider_config.chat().is_none() {
         return Err(AppError::LlmProviderNotConfigured {
