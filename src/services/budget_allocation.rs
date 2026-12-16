@@ -12,7 +12,8 @@ use crate::{
 use chrono::{DateTime, Datelike, TimeZone, Utc, Weekday};
 use rust_decimal::Decimal;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, sea_query::Expr,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
+    sea_query::Expr,
 };
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -24,8 +25,8 @@ struct BudgetNode {
     action_on_exceed: ActionOnExceed,
 }
 
-async fn load_budget_nodes(
-    db: &DatabaseConnection,
+async fn load_budget_nodes<C: ConnectionTrait>(
+    db: &C,
 ) -> Result<HashMap<Uuid, BudgetNode>, sea_orm::DbErr> {
     let rows = departments::Entity::find()
         .select_only()
@@ -197,8 +198,8 @@ pub fn period_bounds(
     }
 }
 
-pub async fn sum_child_allocations(
-    db: &DatabaseConnection,
+pub async fn sum_child_allocations<C: ConnectionTrait>(
+    db: &C,
     parent_id: Uuid,
     exclude_child: Option<Uuid>,
 ) -> Result<Decimal, sea_orm::DbErr> {
@@ -228,8 +229,8 @@ pub async fn sum_department_cost_in_range(
     sum_spending_cost(db, members, start, end).await
 }
 
-pub async fn sum_parent_cost_after_allocation(
-    db: &DatabaseConnection,
+pub async fn sum_parent_cost_after_allocation<C: ConnectionTrait>(
+    db: &C,
     parent: Uuid,
     child: Uuid,
     allocated: Decimal,
@@ -239,6 +240,70 @@ pub async fn sum_parent_cost_after_allocation(
     let mut nodes = load_budget_nodes(db).await?;
     let members = spending_members_after_allocation(&mut nodes, parent, child, allocated);
     sum_spending_cost(db, members, start, end).await
+}
+
+pub struct BudgetLosingSpending {
+    pub department: Uuid,
+    pub allocator: Option<Uuid>,
+    pub lifts_block: bool,
+}
+
+// Spending follows a department to its new parent, so moving it away gives the budgets it leaves
+// that much more to spend in this period. Moving it under a funded team of the same budget does
+// too: its spending then uses up that team's reserved share instead of the shared part. That only
+// divides the budget differently, so whoever sets its shares may do it; anything else needs the
+// right to raise the budget. Budgets that only warn have no limit to protect.
+pub async fn blocking_budgets_losing_spending<C: ConnectionTrait>(
+    db: &C,
+    department: Uuid,
+    new_parent: Uuid,
+    allocated: Decimal,
+) -> Result<Vec<BudgetLosingSpending>, sea_orm::DbErr> {
+    let before = load_budget_nodes(db).await?;
+    let mut after = load_budget_nodes(db).await?;
+    if let Some(node) = after.get_mut(&department) {
+        node.parent = Some(new_parent);
+        node.allocated = allocated;
+    }
+    let now = Utc::now();
+    let mut losing = Vec::new();
+    for owner in budget_owners(&before, department)? {
+        let node = &before[&owner];
+        if owner == department
+            || node.allocated <= Decimal::ZERO
+            || node.action_on_exceed != ActionOnExceed::Block
+        {
+            continue;
+        }
+        let old = spending_of(db, &before, owner, now).await?;
+        let new = spending_of(db, &after, owner, now).await?;
+        let leaves_tree = new.used_by_tree < old.used_by_tree;
+        if leaves_tree || new.used < old.used {
+            losing.push(BudgetLosingSpending {
+                department: owner,
+                allocator: if leaves_tree {
+                    node.parent
+                } else {
+                    Some(owner)
+                },
+                lifts_block: spending_removed_lifts_block(&old, &new),
+            });
+        }
+    }
+    Ok(losing)
+}
+
+fn spending_removed_lifts_block(old: &BudgetSpending, new: &BudgetSpending) -> bool {
+    let removed = (old.used_by_tree - new.used_by_tree).max(old.used - new.used);
+    let kept = BudgetSpending {
+        used: new.used + removed,
+        used_by_tree: old.used_by_tree,
+        ..*new
+    };
+    let own_share =
+        old.left() <= Decimal::ZERO && kept.left() <= Decimal::ZERO && new.left() > Decimal::ZERO;
+    let whole_tree = old.used_by_tree >= old.allocated && new.used_by_tree < new.allocated;
+    new.allocated > Decimal::ZERO && removed > Decimal::ZERO && (own_share || whole_tree)
 }
 
 fn spending_members_after_allocation(
@@ -254,8 +319,8 @@ fn spending_members_after_allocation(
     budget_spending_members(nodes, parent)
 }
 
-async fn sum_spending_cost(
-    db: &DatabaseConnection,
+async fn sum_spending_cost<C: ConnectionTrait>(
+    db: &C,
     members: HashSet<Uuid>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -305,12 +370,31 @@ pub async fn department_funds(
     funds_of(db, &load_budget_nodes(db).await?, dept_id, Utc::now()).await
 }
 
-async fn funds_of(
-    db: &DatabaseConnection,
+#[derive(Debug, Clone, Copy)]
+struct BudgetSpending {
+    allocated: Decimal,
+    distributed: Decimal,
+    used: Decimal,
+    used_by_tree: Decimal,
+}
+
+impl BudgetSpending {
+    fn left(&self) -> Decimal {
+        budget_left(
+            self.allocated,
+            self.distributed,
+            self.used,
+            self.used_by_tree,
+        )
+    }
+}
+
+async fn spending_of<C: ConnectionTrait>(
+    db: &C,
     nodes: &HashMap<Uuid, BudgetNode>,
     id: Uuid,
     now: DateTime<Utc>,
-) -> Result<DepartmentFunds, sea_orm::DbErr> {
+) -> Result<BudgetSpending, sea_orm::DbErr> {
     let node = nodes
         .get(&id)
         .ok_or_else(|| sea_orm::DbErr::Custom("department budget not found".into()))?;
@@ -329,10 +413,25 @@ async fn funds_of(
     } else {
         sum_spending_cost(db, everyone, start, end).await?
     };
-    Ok(DepartmentFunds {
+    Ok(BudgetSpending {
+        allocated: node.allocated,
         distributed,
         used,
-        available: budget_left(node.allocated, distributed, used, used_by_tree),
+        used_by_tree,
+    })
+}
+
+async fn funds_of(
+    db: &DatabaseConnection,
+    nodes: &HashMap<Uuid, BudgetNode>,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<DepartmentFunds, sea_orm::DbErr> {
+    let spending = spending_of(db, nodes, id, now).await?;
+    Ok(DepartmentFunds {
+        distributed: spending.distributed,
+        used: spending.used,
+        available: spending.left(),
     })
 }
 
@@ -427,8 +526,8 @@ pub async fn get_department_budget_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        BudgetHealth, BudgetNode, budget_left, budget_owners, budget_spending_members,
-        requested_budget_allocation,
+        BudgetHealth, BudgetNode, BudgetSpending, budget_left, budget_owners,
+        budget_spending_members, requested_budget_allocation, spending_removed_lifts_block,
     };
     use crate::{
         auth::error::AuthError,
@@ -449,6 +548,44 @@ mod tests {
             period: BudgetPeriod::Monthly,
             action_on_exceed: ActionOnExceed::Block,
         }
+    }
+
+    // Each case is (distributed, used, used by the whole tree) of a budget of 100.
+    #[test]
+    fn a_move_is_refused_only_when_removed_spending_lifts_a_block() {
+        let lifts = |old: (i64, i64, i64), new: (i64, i64, i64)| {
+            let spending = |(distributed, used, used_by_tree): (i64, i64, i64)| BudgetSpending {
+                allocated: Decimal::from(100),
+                distributed: distributed.into(),
+                used: used.into(),
+                used_by_tree: used_by_tree.into(),
+            };
+            spending_removed_lifts_block(&spending(old), &spending(new))
+        };
+        assert!(lifts((0, 100, 100), (0, 70, 70)));
+        assert!(lifts((20, 80, 100), (0, 80, 80)), "a funded child spent 20");
+        assert!(
+            lifts((40, 60, 60), (40, 40, 40)),
+            "only the own share was used up"
+        );
+        assert!(
+            lifts((40, 80, 100), (40, 60, 80)),
+            "the other children are unblocked"
+        );
+        assert!(!lifts((0, 90, 90), (0, 60, 60)), "it wasn't used up");
+        assert!(!lifts((0, 150, 150), (0, 120, 120)), "it stays used up");
+        assert!(
+            !lifts((20, 80, 80), (0, 80, 80)),
+            "an unspent share goes back to the budget"
+        );
+        assert!(
+            lifts((40, 60, 60), (40, 30, 60)),
+            "a funded team's reserve now pays for it"
+        );
+        assert!(
+            !lifts((40, 60, 60), (40, 60, 60)),
+            "it still spends the shared part"
+        );
     }
 
     #[test]

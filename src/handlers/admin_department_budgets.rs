@@ -139,13 +139,18 @@ pub async fn get_department_budget(
 
     let mut sub_department_budgets = Vec::with_capacity(children.len());
     for c in children {
-        let used =
-            sum_department_cost_in_range(&app_state.database, c.id, period_start, period_end)
-                .await
-                .map_err(|e| {
-                    eprintln!("sum child dept used error: {e}");
-                    AuthError::DbTimeout
-                })?;
+        // A child without its own budget spends this department's, so it is shown for this period.
+        let (start, end) = if c.budget_allocated > Decimal::ZERO {
+            period_bounds(&c.budget_period, now)
+        } else {
+            (period_start, period_end)
+        };
+        let used = sum_department_cost_in_range(&app_state.database, c.id, start, end)
+            .await
+            .map_err(|e| {
+                eprintln!("sum child dept used error: {e}");
+                AuthError::DbTimeout
+            })?;
 
         sub_department_budgets.push(SubDepartmentBudgetDto {
             department_id: c.id,

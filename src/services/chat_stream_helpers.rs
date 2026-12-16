@@ -125,9 +125,11 @@ pub async fn department_budget_status(
     Ok((gate, status.available, status.allocated > Decimal::ZERO))
 }
 
+// `price_per_image` is given only for an image request, which is the one kind charged by it.
 pub fn ensure_budget_pricing(
     budget_configured: bool,
     model: Option<&ModelInfo>,
+    price_per_image: Option<f64>,
 ) -> Result<(), AppError> {
     if !budget_configured {
         return Ok(());
@@ -135,7 +137,8 @@ pub fn ensure_budget_pricing(
     let valid = |value: f64| value.is_finite() && value >= 0.0;
     let valid_rate = |rate: Option<f64>| rate.is_some_and(valid);
     // Embedders bill input only; images need their own output rate (the text rate would undercharge
-    // them), while image input falls back to the text input rate. No set rate may be negative.
+    // them) or a price per image, which then is all the provider bills, while image input falls
+    // back to the text input rate. No set rate may be negative.
     let priced = model.is_some_and(|model| {
         let optional_rates_valid = [
             model.output_token_rate,
@@ -144,18 +147,26 @@ pub fn ensure_budget_pricing(
             model.image_input_token_rate,
             model.image_cached_input_token_rate,
             model.image_output_token_rate,
+            price_per_image,
         ]
         .into_iter()
         .all(|rate| rate.is_none_or(valid));
+        let priced_per_image = model.model_type == crate::dto::models::ModelType::ImageGenerator
+            && model.image_output_token_rate.is_none()
+            && price_per_image.is_some();
         let output_priced = match model.model_type {
             crate::dto::models::ModelType::TextEmbedder => true,
             crate::dto::models::ModelType::ImageGenerator => {
-                valid_rate(model.image_output_token_rate)
+                priced_per_image || valid_rate(model.image_output_token_rate)
             }
             _ => valid_rate(model.output_token_rate),
         };
         let output_required = model.model_type != crate::dto::models::ModelType::TextEmbedder;
-        valid_rate(model.input_token_rate)
+        let input_priced = match model.input_token_rate {
+            Some(rate) => valid(rate),
+            None => priced_per_image,
+        };
+        input_priced
             && optional_rates_valid
             && output_priced
             && crate::services::model_pricing::tiers_valid(&model.pricing_tiers, output_required)
@@ -897,22 +908,22 @@ pub(crate) mod tests {
 
     #[test]
     fn configured_budgets_refuse_unknown_and_partly_priced_models() {
-        assert!(ensure_budget_pricing(true, None).is_err());
+        assert!(ensure_budget_pricing(true, None, None).is_err());
         let mut info = model("custom", "model", "Model");
-        assert!(ensure_budget_pricing(true, Some(&info)).is_err());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_err());
         info.input_token_rate = Some(1.0);
-        assert!(ensure_budget_pricing(true, Some(&info)).is_err());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_err());
         info.output_token_rate = Some(2.0);
-        assert!(ensure_budget_pricing(true, Some(&info)).is_ok());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_ok());
     }
 
     #[test]
     fn explicit_free_models_and_unbudgeted_departments_are_supported() {
-        assert!(ensure_budget_pricing(false, None).is_ok());
+        assert!(ensure_budget_pricing(false, None, None).is_ok());
         let mut info = model("local", "model", "Model");
         info.input_token_rate = Some(0.0);
         info.output_token_rate = Some(0.0);
-        assert!(ensure_budget_pricing(true, Some(&info)).is_ok());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_ok());
     }
 
     #[test]
@@ -921,7 +932,7 @@ pub(crate) mod tests {
             let mut info = model("custom", "model", "Model");
             info.input_token_rate = Some(rate);
             info.output_token_rate = Some(1.0);
-            assert!(ensure_budget_pricing(true, Some(&info)).is_err());
+            assert!(ensure_budget_pricing(true, Some(&info), None).is_err());
         }
     }
 
@@ -938,12 +949,12 @@ pub(crate) mod tests {
             cache_creation_token_rate: None,
         };
         info.pricing_tiers = vec![tier.clone()];
-        assert!(ensure_budget_pricing(true, Some(&info)).is_err());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_err());
         info.pricing_tiers = vec![crate::dto::models::PricingTier {
             output_token_rate: Some(3.0),
             ..tier
         }];
-        assert!(ensure_budget_pricing(true, Some(&info)).is_ok());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_ok());
     }
 
     #[test]
@@ -952,25 +963,45 @@ pub(crate) mod tests {
         info.model_type = ModelType::ImageGenerator;
         info.input_token_rate = Some(1.0);
         info.output_token_rate = Some(2.0);
-        assert!(ensure_budget_pricing(true, Some(&info)).is_err());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_err());
         info.image_output_token_rate = Some(4.0);
-        assert!(ensure_budget_pricing(true, Some(&info)).is_ok());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_ok());
         info.output_token_rate = None;
-        assert!(ensure_budget_pricing(true, Some(&info)).is_ok());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_ok());
         info.image_input_token_rate = Some(-3.0);
-        assert!(ensure_budget_pricing(true, Some(&info)).is_err());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_err());
         info.image_input_token_rate = Some(3.0);
         info.cached_input_token_rate = Some(f64::NAN);
-        assert!(ensure_budget_pricing(true, Some(&info)).is_err());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_err());
+    }
+
+    #[test]
+    fn image_budgets_accept_a_price_per_image() {
+        let mut info = model("custom", "image", "Image");
+        info.model_type = ModelType::ImageGenerator;
+        let check = |info: &ModelInfo, price| ensure_budget_pricing(true, Some(info), price);
+        assert!(check(&info, None).is_err());
+        assert!(check(&info, Some(0.04)).is_ok());
+        for invalid in [-0.04, f64::NAN, f64::INFINITY] {
+            assert!(check(&info, Some(invalid)).is_err());
+        }
+        info.image_output_token_rate = Some(30.0);
+        assert!(
+            check(&info, Some(0.04)).is_err(),
+            "reported output is charged by token, so input needs a rate too"
+        );
+        info.model_type = ModelType::TextGenerator;
+        info.image_output_token_rate = None;
+        assert!(check(&info, Some(0.04)).is_err());
     }
 
     #[test]
     fn embedder_budgets_need_only_the_input_rate() {
         let mut info = model("custom", "embed", "Embed");
         info.model_type = ModelType::TextEmbedder;
-        assert!(ensure_budget_pricing(true, Some(&info)).is_err());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_err());
         info.input_token_rate = Some(0.02);
-        assert!(ensure_budget_pricing(true, Some(&info)).is_ok());
+        assert!(ensure_budget_pricing(true, Some(&info), None).is_ok());
     }
 
     fn checkpoint() -> ContentCheckpoint {

@@ -52,6 +52,7 @@ pub enum AuthErrorCode {
     McpServerNameConflict = 6306,
     InvalidRequestField = 6307,
     LastActiveSuperAdmin = 6308,
+    MoveReopensBudget = 6309,
 
     // 6400-6499: SSO config / admin controls
     SsoProviderNotConfigured = 6400,
@@ -125,6 +126,7 @@ pub enum AuthError {
     BudgetExceedsParentAvailable,
     SuperAdminSelfStatusConflict,
     LastActiveSuperAdmin,
+    MoveReopensBudget,
 
     OrgDoesNotExist { org_id: Option<Uuid> },
     ResourceNotFound,
@@ -594,6 +596,29 @@ impl AuthError {
                     StatusCode::CONFLICT,
                     ErrorDetail {
                         code: AuthErrorCode::LastActiveSuperAdmin,
+                        description: Self::render(description_tpl, &params),
+                        solution: Self::render(solution_tpl, &params),
+                        description_key,
+                        solution_key,
+                        params,
+                        external_code: None,
+                    },
+                )
+            }
+
+            AuthError::MoveReopensBudget => {
+                let params = Self::base_params();
+                let description_key = "error.auth.move_reopens_budget.description".to_string();
+                let solution_key = "error.auth.move_reopens_budget.solution".to_string();
+
+                let description_tpl = "A budget above this department is used up, and moving the department's spending away would let it be spent again.";
+                let solution_tpl =
+                    "Raise that budget first, or move the department after its budget period ends.";
+
+                (
+                    StatusCode::CONFLICT,
+                    ErrorDetail {
+                        code: AuthErrorCode::MoveReopensBudget,
                         description: Self::render(description_tpl, &params),
                         solution: Self::render(solution_tpl, &params),
                         description_key,

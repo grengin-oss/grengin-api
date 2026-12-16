@@ -283,8 +283,8 @@ fn match_permission_keys(
         .collect()
 }
 
-pub async fn ensure_role_assignment_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_role_assignment_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     role: &roles::Model,
     scope_department_id: Option<Uuid>,
@@ -307,8 +307,8 @@ pub async fn ensure_role_assignment_allowed(
 
 // For a scope that is not committed yet, such as a department being created, whose path is
 // known but can't be read back by id.
-pub async fn ensure_role_assignment_allowed_at(
-    db: &DatabaseConnection,
+pub async fn ensure_role_assignment_allowed_at<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     role: &roles::Model,
     scope_department_id: Option<Uuid>,
@@ -406,8 +406,8 @@ pub async fn user_management_denial<C: ConnectionTrait>(
     Ok(check_user_management(&actor, &target).err())
 }
 
-pub async fn deny_user_management(
-    db: &DatabaseConnection,
+pub async fn deny_user_management<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     target_user_id: Uuid,
     denial: RoleChangeDenial,
@@ -415,8 +415,8 @@ pub async fn deny_user_management(
     deny(db, actor_id, denial, None, Some(target_user_id), None).await
 }
 
-pub async fn ensure_user_management_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_user_management_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     target_user_id: Uuid,
 ) -> Result<(), AuthError> {
@@ -482,8 +482,8 @@ pub async fn ensure_role_holder_change_allowed(
     .await)
 }
 
-pub async fn ensure_user_unassignment_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_user_unassignment_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     target_user_id: Option<Uuid>,
 ) -> Result<(), AuthError> {
@@ -494,8 +494,8 @@ pub async fn ensure_user_unassignment_allowed(
     }
 }
 
-async fn deny(
-    db: &DatabaseConnection,
+async fn deny<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     denial: RoleChangeDenial,
     role_id: Option<Uuid>,

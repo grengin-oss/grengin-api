@@ -64,6 +64,7 @@ pub fn build_auth_error_catalog() -> Vec<AuthErrorCatalogItem> {
         AuthError::BudgetExceedsParentAvailable,
         AuthError::SuperAdminSelfStatusConflict,
         AuthError::LastActiveSuperAdmin,
+        AuthError::MoveReopensBudget,
         AuthError::SsoProviderLockoutPrevented,
     ] {
         let (status, detail) = e.to_detail();
