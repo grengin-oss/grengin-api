@@ -242,14 +242,20 @@ pub async fn sum_parent_cost_after_allocation<C: ConnectionTrait>(
     sum_spending_cost(db, members, start, end).await
 }
 
-// Spending follows a department to its new parent, so moving it away lowers what the budgets above
-// it have spent. Says whether that alone would let a blocked budget be spent again.
-pub async fn move_reopens_a_budget<C: ConnectionTrait>(
+pub struct BudgetLosingSpending {
+    pub department: Uuid,
+    pub allocator: Option<Uuid>,
+    pub lifts_block: bool,
+}
+
+// Spending follows a department to its new parent, so moving it away gives the budgets it leaves
+// that much more to spend in this period. Budgets that only warn have no limit to protect.
+pub async fn blocking_budgets_losing_spending<C: ConnectionTrait>(
     db: &C,
     department: Uuid,
     new_parent: Uuid,
     allocated: Decimal,
-) -> Result<bool, sea_orm::DbErr> {
+) -> Result<Vec<BudgetLosingSpending>, sea_orm::DbErr> {
     let before = load_budget_nodes(db).await?;
     let mut after = load_budget_nodes(db).await?;
     if let Some(node) = after.get_mut(&department) {
@@ -257,17 +263,26 @@ pub async fn move_reopens_a_budget<C: ConnectionTrait>(
         node.allocated = allocated;
     }
     let now = Utc::now();
+    let mut losing = Vec::new();
     for owner in budget_owners(&before, department)? {
-        if owner == department || before[&owner].action_on_exceed != ActionOnExceed::Block {
+        let node = &before[&owner];
+        if owner == department
+            || node.allocated <= Decimal::ZERO
+            || node.action_on_exceed != ActionOnExceed::Block
+        {
             continue;
         }
         let old = spending_of(db, &before, owner, now).await?;
         let new = spending_of(db, &after, owner, now).await?;
-        if spending_removed_lifts_block(&old, &new) {
-            return Ok(true);
+        if new.used_by_tree < old.used_by_tree {
+            losing.push(BudgetLosingSpending {
+                department: owner,
+                allocator: node.parent,
+                lifts_block: spending_removed_lifts_block(&old, &new),
+            });
         }
     }
-    Ok(false)
+    Ok(losing)
 }
 
 fn spending_removed_lifts_block(old: &BudgetSpending, new: &BudgetSpending) -> bool {

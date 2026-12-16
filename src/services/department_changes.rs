@@ -13,7 +13,7 @@ use crate::{
     models::departments::{self, ActionOnExceed, BudgetPeriod},
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
-        budget_allocation::{move_reopens_a_budget, requested_budget_allocation},
+        budget_allocation::{blocking_budgets_losing_spending, requested_budget_allocation},
         department_access::{
             BudgetSettings, budget_change_requires_allocate, ensure_budget_change_allowed,
             ensure_reparent_allowed,
@@ -125,19 +125,25 @@ async fn ensure_retention_allowed(
         })
 }
 
-async fn ensure_budgets_stay_closed(
+// Taking spending out of a budget raises what is left of it, so it needs the right to raise that
+// budget. One that is used up has to be raised openly first, whoever moves the department.
+async fn ensure_spending_may_leave(
     txn: &DatabaseTransaction,
+    actor_id: Uuid,
     department_id: Uuid,
     new_parent_id: Uuid,
     allocated: Decimal,
 ) -> Result<(), AuthError> {
-    let reopens = move_reopens_a_budget(txn, department_id, new_parent_id, allocated)
+    let losing = blocking_budgets_losing_spending(txn, department_id, new_parent_id, allocated)
         .await
         .map_err(|e| {
             eprintln!("department move spending error: {e}");
             AuthError::DbTimeout
         })?;
-    if reopens {
+    for budget in &losing {
+        ensure_budget_change_allowed(txn, actor_id, budget.department, budget.allocator).await?;
+    }
+    if losing.iter().any(|budget| budget.lifts_block) {
         return Err(AuthError::MoveReopensBudget);
     }
     Ok(())
@@ -252,7 +258,7 @@ pub async fn check_department_update(
         ensure_allocation_covers_children(txn, dept.id, budget_allocated).await?;
     }
     if parent_changed && let Some(parent_id) = parent_id {
-        ensure_budgets_stay_closed(txn, dept.id, parent_id, budget_allocated).await?;
+        ensure_spending_may_leave(txn, actor_id, dept.id, parent_id, budget_allocated).await?;
     }
 
     if let Some(models) = req.allowed_models.as_deref() {
@@ -305,5 +311,5 @@ pub async fn check_department_move(
     if dept.budget_allocated > Decimal::ZERO {
         ensure_allocation_fits_parent(txn, new_parent_id, dept.id, dept.budget_allocated).await?;
     }
-    ensure_budgets_stay_closed(txn, dept.id, new_parent_id, dept.budget_allocated).await
+    ensure_spending_may_leave(txn, actor_id, dept.id, new_parent_id, dept.budget_allocated).await
 }

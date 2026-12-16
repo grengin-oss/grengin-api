@@ -433,6 +433,60 @@ async fn moving_a_department_away_cannot_reopen_a_used_up_budget() {
 
 #[tokio::test]
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn taking_spending_out_of_a_budget_needs_the_right_to_raise_it() {
+    let org = Organization::create().await;
+    let sales = org.add(org.owner, None, vec![org.manager]).await.unwrap();
+    let support = org.add(org.owner, None, vec![]).await.unwrap();
+    org.fund(sales, 100.0, BudgetPeriod::Yearly).await;
+    let spent = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    let idle = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    org.spend(org.manager, sales, 60).await;
+    org.spend(org.member, spent, 30).await;
+
+    let to_support = DepartmentUpdate {
+        parent_id: Some(support),
+        ..no_change()
+    };
+    for result in [
+        org.relocate(org.mover, spent, support).await,
+        org.update(org.mover, spent, to_support).await,
+    ] {
+        assert!(matches!(result, Err(AuthError::PermissionDenied)));
+    }
+    assert_eq!(org.refusals(org.mover).await, 2, "both refusals are logged");
+    assert_eq!(org.budget(sales).await.budget_used, 90.0);
+
+    org.relocate(org.mover, idle, support)
+        .await
+        .expect("a department that spent nothing");
+    let inner = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    org.relocate(org.manager, spent, inner)
+        .await
+        .expect("a move inside the same budget");
+    org.relocate(org.owner, spent, support)
+        .await
+        .expect("someone who may raise the budget");
+    assert_eq!(org.budget(sales).await.budget_used, 60.0);
+
+    org.relocate(org.owner, spent, sales).await.expect("back");
+    org.update(
+        org.owner,
+        sales,
+        DepartmentUpdate {
+            action_on_exceed: Some(ActionOnExceed::Warn),
+            ..no_change()
+        },
+    )
+    .await
+    .expect("only warn");
+    org.relocate(org.mover, spent, support)
+        .await
+        .expect("a budget that only warns has no limit to protect");
+    org.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
 async fn a_sub_departments_spending_covers_the_period_of_the_budget_it_spends() {
     let org = Organization::create().await;
     let sales = org.add(org.owner, None, vec![]).await.unwrap();
