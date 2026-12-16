@@ -36,7 +36,8 @@ use crate::{
     services::{
         project_helpers::*,
         project_source_processing::{
-            delete_source_chunks, process_source_before_response, write_artifact_file,
+            delete_source_chunks, process_source_before_response, save_artifact_edit,
+            write_artifact_file,
         },
     },
     state::SharedState,
@@ -1181,10 +1182,9 @@ pub async fn update_project_artifact(
         retrigger_file_id = Some(file_uuid);
     }
 
-    let updated = active.update(&app_state.database).await.map_err(|e| {
-        eprintln!("db artifact update error: {e}");
-        AuthError::DbTimeout
-    })?;
+    let updated = save_artifact_edit(&app_state.database, active)
+        .await
+        .map_err(|_| AuthError::DbTimeout)?;
 
     let source = match retrigger_file_id {
         Some(fid) => process_source_before_response(app_state, claims.user_id, updated, fid).await,

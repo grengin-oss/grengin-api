@@ -980,14 +980,7 @@ async fn a_deleted_files_text_leaves_project_chats() {
         let before = project_requests(&fixture);
         let conversation = user_conversations(&fixture).await[0].id;
 
-        let file = fixture.source_status(removed).await.file_id.unwrap();
-        crate::handlers::file::delete_file_by_id(
-            claims(fixture.user),
-            axum::extract::Path(file),
-            axum::extract::State(fixture.state.clone()),
-        )
-        .await
-        .expect("file deleted");
+        delete_source_file(&fixture, removed).await;
         let embeds = fixture.calls.embed.load(Ordering::SeqCst);
         if !embeddings {
             fixture.set_embeddings_enabled(true).await;
@@ -1015,6 +1008,139 @@ async fn a_deleted_files_text_leaves_project_chats() {
             "only the remaining file is sent to the embedding model"
         );
     }
+}
+
+// What happens to a file while a job that would send its text is waiting.
+#[derive(Clone, Copy, Debug)]
+enum WhileWaiting {
+    Nothing,
+    Deleted,
+    Replaced,
+}
+
+impl WhileWaiting {
+    async fn happen(self, fixture: &Fixture, source: Uuid) {
+        match self {
+            Self::Nothing => {}
+            Self::Deleted => delete_source_file(fixture, source).await,
+            Self::Replaced => {
+                let mut edit: project_sources::ActiveModel =
+                    fixture.source_status(source).await.into();
+                let other = fixture
+                    .text_source(
+                        edit.project_id.clone().unwrap(),
+                        "new.txt",
+                        "New text.",
+                        "ready",
+                    )
+                    .await;
+                edit.file_id =
+                    sea_orm::ActiveValue::Set(fixture.source_status(other).await.file_id);
+                crate::services::project_source_processing::save_artifact_edit(&fixture.db, edit)
+                    .await
+                    .expect("edit");
+            }
+        }
+    }
+}
+
+async fn delete_source_file(fixture: &Fixture, source: Uuid) {
+    let file = fixture.source_status(source).await.file_id.unwrap();
+    crate::handlers::file::delete_file_by_id(
+        claims(fixture.user),
+        axum::extract::Path(file),
+        axum::extract::State(fixture.state.clone()),
+    )
+    .await
+    .expect("file deleted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_file_deleted_or_replaced_while_its_job_waits_is_not_sent() {
+    for (change, when_queued, between_batches) in [
+        (WhileWaiting::Nothing, 3, 3),
+        (WhileWaiting::Deleted, 0, 1),
+        (WhileWaiting::Replaced, 0, 1),
+    ] {
+        let fixture = Fixture::with_memory(false, false, 8000).await;
+        fixture.set_embeddings_enabled(false).await;
+        let project = Uuid::new_v4();
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                     VALUES ('{project}', 'Queue', 'general', 'private', '{}', now(), now())"#,
+                fixture.user
+            ))
+            .await
+            .expect("project");
+        // 250 chunks: three embedding requests.
+        let text = "a".repeat(1050 * 250);
+        let queued = fixture
+            .text_source(project, "queued.txt", &text, "pending")
+            .await;
+        fixture.set_embeddings_enabled(true).await;
+        let backfill = || {
+            let state = fixture.state.clone();
+            tokio::spawn(async move {
+                crate::services::project_source_processing::embed_pending_project_sources(&state)
+                    .await
+            })
+        };
+        let lock = fixture.state.source_embedding_locks.lock(queued).await;
+        let run = backfill();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!run.is_finished(), "the backfill waits for the source");
+        change.happen(&fixture, queued).await;
+        drop(lock);
+        run.await.expect("backfill");
+        let sent_when_queued = fixture.calls.embed.swap(0, Ordering::SeqCst);
+
+        fixture.set_embeddings_enabled(false).await;
+        let sending = fixture
+            .text_source(project, "sending.txt", &text, "pending")
+            .await;
+        fixture.set_embeddings_enabled(true).await;
+        fixture.calls.pause_embed.store(true, Ordering::SeqCst);
+        let run = backfill();
+        fixture.calls.embed_started.notified().await;
+        fixture.calls.pause_embed.store(false, Ordering::SeqCst);
+        change.happen(&fixture, sending).await;
+        fixture.calls.embed_release.notify_one();
+        run.await.expect("backfill");
+        let sent_between_batches = fixture.calls.embed.load(Ordering::SeqCst);
+        fixture.cleanup().await;
+        assert_eq!(sent_when_queued, when_queued, "{change:?}");
+        assert_eq!(sent_between_batches, between_batches, "{change:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_deleted_file_is_not_sent_for_reading() {
+    let fixture = Fixture::new(false).await;
+    let source = fixture.project_source().await;
+    let row = fixture.source_status(source).await;
+    let sent = fixture.calls.chat.load(Ordering::SeqCst);
+    delete_source_file(&fixture, source).await;
+    process_project_source(
+        fixture.state.clone(),
+        fixture.user,
+        source,
+        row.project_id,
+        row.file_id.unwrap(),
+    )
+    .await;
+    let status = fixture.source_status(source).await;
+    let sent_after = fixture.calls.chat.load(Ordering::SeqCst);
+    fixture.cleanup().await;
+    assert_eq!((sent, sent_after), (1, 1));
+    assert_eq!(status.processing_status, "error");
+    assert_eq!(
+        status.processing_error.as_deref(),
+        Some("This file was deleted.")
+    );
 }
 
 // Chat requests that carry the project's file list, leaving out the title call.
