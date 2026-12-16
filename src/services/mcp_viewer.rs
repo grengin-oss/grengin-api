@@ -17,10 +17,10 @@ use crate::{
     services::visible_departments::VisibleDepartments,
 };
 
-// connection_config may hold plaintext headers and the url or status may embed a key, so a
-// department-scoped viewer gets only what identifies the connector.
-pub fn visible_server_dto(visible: &VisibleDepartments, server: McpServer) -> McpServer {
-    if *visible == VisibleDepartments::All {
+// connection_config may hold plaintext headers and the url or status may embed a key, so someone
+// who may only look at connectors gets only what identifies them.
+pub fn visible_server_dto(may_see_settings: bool, server: McpServer) -> McpServer {
+    if may_see_settings {
         return server;
     }
     McpServer {

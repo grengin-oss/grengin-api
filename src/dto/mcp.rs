@@ -194,10 +194,6 @@ pub struct McpToolExecution {
     pub conversation_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
     pub user_email: Option<String>,
-    #[schema(value_type = Object)]
-    pub arguments: Option<JsonValue>,
-    #[schema(value_type = Object)]
-    pub result: Option<JsonValue>,
     pub is_error: bool,
     pub duration_ms: Option<i32>,
     pub executed_at: DateTime<Utc>,

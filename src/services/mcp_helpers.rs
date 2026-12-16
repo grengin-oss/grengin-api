@@ -56,6 +56,12 @@ pub fn encrypt_db_url_in_config(
     Ok(())
 }
 
+// The web app fills the secret field with the preview and sends it back when anything else is
+// saved, which would replace the real secret with its preview.
+pub fn is_secret_preview(state: &SharedState, stored: &Option<String>, submitted: &str) -> bool {
+    state.get_decrypted_api_key_preview(stored).as_deref() == Some(submitted)
+}
+
 pub fn to_server_dto(state: &SharedState, model: mcp_servers::Model, connected: bool) -> McpServer {
     McpServer {
         id: model.id,
@@ -115,6 +121,7 @@ pub fn to_tool_dto(model: &mcp_tools::Model) -> McpTool {
     }
 }
 
+// What people ask a connector for and what it answers is chat content, so nobody else sees it.
 pub fn to_execution_dto(model: mcp_executions::Model) -> McpToolExecution {
     McpToolExecution {
         id: model.id,
@@ -124,8 +131,6 @@ pub fn to_execution_dto(model: mcp_executions::Model) -> McpToolExecution {
         conversation_id: model.conversation_id,
         user_id: model.user_id,
         user_email: model.user_email,
-        arguments: model.arguments,
-        result: model.result,
         is_error: model.is_error,
         duration_ms: model.duration_ms,
         executed_at: model.executed_at,

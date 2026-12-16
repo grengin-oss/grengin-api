@@ -69,6 +69,11 @@ pub async fn get_ai_engines(
             None,
         )
         .await?;
+    // A custom engine's manifest can carry literal header values, so someone who may only look at
+    // engines gets neither the manifest nor a preview of the key.
+    let manages = authz
+        .holds_org_wide(claims.user_id, PERMISSION_AI_PLATFORM_MANAGE)
+        .await?;
     let ai_models = load_models_response_refreshed(&app_state).await.ok();
     let selector = ai_engines::Entity::find();
     let mut ai_engines = selector
@@ -94,6 +99,7 @@ pub async fn get_ai_engines(
             let plugin_config = model
                 .plugin_config
                 .as_ref()
+                .filter(|_| manages)
                 .and_then(|value| serde_json::from_value(value.clone()).ok());
             let (icon, icon_dark) = ai_models
                 .as_ref()
@@ -108,7 +114,9 @@ pub async fn get_ai_engines(
                 is_enabled: model.is_enabled,
                 api_key_configured: model.api_key.is_some(),
                 api_key_status: model.api_key_status,
-                api_key_preview: app_state.get_decrypted_api_key_preview(&model.api_key),
+                api_key_preview: app_state
+                    .get_decrypted_api_key_preview(&model.api_key)
+                    .filter(|_| manages),
                 api_key_last_validated_at: model.api_key_validated_at,
                 whitelisted_models: model.whitelist_models,
                 default_model: Some(model.default_model).filter(|model| !model.is_empty()),
@@ -153,6 +161,11 @@ pub async fn get_ai_engines_by_key(
             None,
         )
         .await?;
+    // A custom engine's manifest can carry literal header values, so someone who may only look at
+    // engines gets neither the manifest nor a preview of the key.
+    let manages = authz
+        .holds_org_wide(claims.user_id, PERMISSION_AI_PLATFORM_MANAGE)
+        .await?;
     let model = ai_engines::Entity::find()
         .filter(ai_engines::Column::EngineKey.eq(ai_engine_key))
         .order_by_desc(ai_engines::Column::CreatedAt)
@@ -166,6 +179,7 @@ pub async fn get_ai_engines_by_key(
     let plugin_config = model
         .plugin_config
         .as_ref()
+        .filter(|_| manages)
         .and_then(|value| serde_json::from_value(value.clone()).ok());
     let (icon, icon_dark) = if model.plugin_config.is_some() {
         (None, None)
@@ -185,7 +199,9 @@ pub async fn get_ai_engines_by_key(
         is_enabled: model.is_enabled,
         api_key_configured: model.api_key.is_some(),
         api_key_status: model.api_key_status,
-        api_key_preview: app_state.get_decrypted_api_key_preview(&model.api_key),
+        api_key_preview: app_state
+            .get_decrypted_api_key_preview(&model.api_key)
+            .filter(|_| manages),
         api_key_last_validated_at: model.api_key_validated_at,
         whitelisted_models: model.whitelist_models,
         default_model: Some(model.default_model).filter(|model| !model.is_empty()),

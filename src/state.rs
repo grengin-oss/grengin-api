@@ -46,6 +46,9 @@ use uuid::Uuid;
 
 pub type StreamCancellations = Arc<RwLock<StreamRegistry>>;
 
+// Shown for a secret that is too short to abbreviate or that the viewer may not see part of.
+pub const HIDDEN_SECRET: &str = "••••";
+
 // What an edit's reply shows while it generates: its new turn in place of the conversation from
 // the edited message on. The turn is still hidden in the database until the edit commits.
 #[derive(Clone, Debug, PartialEq)]
@@ -802,7 +805,7 @@ impl AppState {
                 let chars: Vec<char> = key.chars().collect();
                 let len = chars.len();
                 if len <= keep * 2 {
-                    Some(key.to_string())
+                    Some(HIDDEN_SECRET.to_string())
                 } else {
                     let start: String = chars.iter().take(keep).collect();
                     let end: String = chars.iter().skip(len - keep).collect();

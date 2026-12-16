@@ -23,10 +23,9 @@ use crate::{
         authorization::{AuthorizationService, PermissionScopeMode},
         sso_provider_change::{LockedSsoProviders, ProviderChange},
         sso_provider_update::{
-            GrenginProxySettings, ProxyModeChange, direct_update, disable_proxy_update,
-            proxy_update,
+            GrenginProxySettings, ProxyModeChange, client_secret_preview, direct_update,
+            disable_proxy_update, proxy_update,
         },
-        sso_seed::EMPTY_VALUE,
         sso_validation::{
             build_draft_config, issue_validation_token, issue_validation_token_for_hash,
             validate_grengin_proxy, validate_sso_draft, validate_validation_token,
@@ -53,7 +52,11 @@ fn configuration_from_model(model: &sso_providers::Model) -> OidcProviderConfigu
     .unwrap_or_default()
 }
 
-fn provider_response(app_state: &SharedState, model: sso_providers::Model) -> SsoProvider {
+fn provider_response(
+    app_state: &SharedState,
+    model: sso_providers::Model,
+    manages: bool,
+) -> SsoProvider {
     let configuration = configuration_from_model(&model);
     SsoProvider {
         id: model.id,
@@ -61,9 +64,7 @@ fn provider_response(app_state: &SharedState, model: sso_providers::Model) -> Ss
         provider: model.provider,
         name: model.name,
         client_id: model.client_id,
-        client_secret: app_state
-            .get_decrypted_api_key_preview(&Some(model.client_secret))
-            .unwrap_or(EMPTY_VALUE.to_string()),
+        client_secret: client_secret_preview(app_state, model.client_secret, manages),
         issuer_url: model.issuer_url,
         tenant_id: model.tenant_id,
         allowed_domains: model.allowed_domains,
@@ -108,6 +109,9 @@ pub async fn get_sso_providers(
             None,
         )
         .await?;
+    let manages = authz
+        .holds_org_wide(claims.user_id, PERMISSION_SSO_PROVIDERS_MANAGE)
+        .await?;
     let models = sso_providers::Entity::find()
         .all(&app_state.database)
         .await
@@ -117,7 +121,7 @@ pub async fn get_sso_providers(
         })?;
     let response = models
         .into_iter()
-        .map(|model| provider_response(&app_state, model))
+        .map(|model| provider_response(&app_state, model, manages))
         .collect();
     Ok((StatusCode::OK, Json(response)))
 }
@@ -231,7 +235,7 @@ pub async fn create_sso_provider(
         })?;
     Ok((
         StatusCode::CREATED,
-        Json(provider_response(&app_state, model)),
+        Json(provider_response(&app_state, model, true)),
     ))
 }
 
@@ -260,6 +264,9 @@ pub async fn get_sso_provider_by_id(
             PermissionScopeMode::RequireOrgWide,
             Some(provider_id),
         )
+        .await?;
+    let manages = authz
+        .holds_org_wide(claims.user_id, PERMISSION_SSO_PROVIDERS_MANAGE)
         .await?;
     let model = sso_providers::Entity::find_by_id(provider_id)
         .one(&app_state.database)
@@ -294,12 +301,10 @@ pub async fn get_sso_provider_by_id(
                     editable: true,
                     value: model.client_id,
                 },
-                client_secret: app_state
-                    .get_decrypted_api_key_preview(&Some(model.client_secret))
-                    .map(|preview| EditableField {
-                        editable: true,
-                        value: preview,
-                    }),
+                client_secret: Some(EditableField {
+                    editable: true,
+                    value: client_secret_preview(&app_state, model.client_secret, manages),
+                }),
                 issuer_url: EditableField {
                     editable,
                     value: model.issuer_url,
@@ -487,7 +492,7 @@ pub async fn update_sso_provider_by_id(
     locked
         .commit(&app_state, ProviderChange::Replace(&updated_model))
         .await?;
-    let response = provider_response(&app_state, updated_model);
+    let response = provider_response(&app_state, updated_model, true);
     Ok((StatusCode::OK, Json(response)))
 }
 
