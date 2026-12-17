@@ -13,6 +13,12 @@ use utoipa::ToSchema;
 #[serde(rename_all = "camelCase")]
 pub struct ProviderIdentity {
     pub subject: String,
+    // Microsoft only. Unlike the subject, which Microsoft issues per app, these two stay the same
+    // when the provider moves to another app; see [`MicrosoftIds`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     // Whether the provider verified `email` at the last sign-in; absent on older links.
@@ -20,6 +26,44 @@ pub struct ProviderIdentity {
     pub email_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_at: Option<DateTime<Utc>>,
+}
+
+impl ProviderIdentity {
+    /// The stored Microsoft tenant and object IDs, when both are present and well formed.
+    pub fn microsoft_ids(&self) -> Option<MicrosoftIds> {
+        MicrosoftIds::new(self.tenant_id.as_deref()?, self.object_id.as_deref()?)
+    }
+}
+
+/// A Microsoft account's tenant (`tid`) and object (`oid`) IDs. Microsoft issues each app its own
+/// `sub` for a person, but documents `oid` as the same for every app and the pair as the key for
+/// services that share users, so it finds the account again after the provider moves between
+/// Grengin's SSO proxy and the organization's own app. An object ID means nothing outside its
+/// tenant: the two are only ever compared together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MicrosoftIds {
+    pub tenant_id: String,
+    pub object_id: String,
+}
+
+impl MicrosoftIds {
+    /// Both must be canonical lowercase GUIDs; anything else counts as absent.
+    pub fn new(tenant_id: &str, object_id: &str) -> Option<Self> {
+        let canonical = |value: &str| {
+            Uuid::try_parse(value).is_ok_and(|parsed| parsed.hyphenated().to_string() == value)
+        };
+        (canonical(tenant_id) && canonical(object_id)).then(|| Self {
+            tenant_id: tenant_id.to_string(),
+            object_id: object_id.to_string(),
+        })
+    }
+
+    /// The `identities @>` document for an account with these IDs.
+    pub fn identities_match(&self) -> serde_json::Value {
+        serde_json::json!({
+            "azure": { "tenantId": self.tenant_id, "objectId": self.object_id }
+        })
+    }
 }
 
 /// Contents of `users.identities`. Keyed by provider slug so a runtime-configured
@@ -173,3 +217,43 @@ impl Related<super::departments::Entity> for Entity {
 }
 
 impl ActiveModelBehavior for ActiveModel {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TENANT: &str = "11111111-2222-4333-8444-555555555555";
+    const OBJECT: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+
+    #[test]
+    fn microsoft_ids_accept_only_canonical_lowercase_guids() {
+        assert!(MicrosoftIds::new(TENANT, OBJECT).is_some());
+        for malformed in [
+            OBJECT.to_uppercase(),
+            format!("{{{TENANT}}}"),
+            TENANT.replace('-', ""),
+            format!(" {TENANT}"),
+            "not-a-guid".to_string(),
+        ] {
+            assert_eq!(MicrosoftIds::new(&malformed, OBJECT), None, "{malformed:?}");
+            assert_eq!(MicrosoftIds::new(TENANT, &malformed), None, "{malformed:?}");
+        }
+    }
+
+    // The website and webapp are built against these names (spec section 4).
+    #[test]
+    fn stored_identity_uses_the_contract_names() {
+        let stored = serde_json::json!({
+            "subject": "pairwise-subject",
+            "tenantId": TENANT,
+            "objectId": OBJECT,
+            "email": "ada@acme.com",
+            "emailVerified": true,
+            "linkedAt": "2026-12-12T10:00:00Z"
+        });
+        let identity: ProviderIdentity =
+            serde_json::from_value(stored.clone()).expect("stored identity");
+        assert_eq!(identity.microsoft_ids(), MicrosoftIds::new(TENANT, OBJECT));
+        assert_eq!(serde_json::to_value(&identity).expect("serialized"), stored);
+    }
+}

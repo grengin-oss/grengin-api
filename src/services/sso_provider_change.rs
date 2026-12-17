@@ -537,6 +537,34 @@ mod tests {
         assert_eq!(carried(github("/id"), github("/login")), [false]);
     }
 
+    #[test]
+    fn a_stored_microsoft_pair_is_not_a_working_sign_in_on_a_new_app() {
+        let tenant = "11111111-2222-4333-8444-555555555555";
+        let old = sso_providers::Model {
+            client_id: "old-app".into(),
+            tenant_id: Some(tenant.into()),
+            ..provider_model("azure", true)
+        };
+        let new = sso_providers::Model {
+            client_id: "new-app".into(),
+            ..old.clone()
+        };
+        let admin = user_with(serde_json::json!({ "azure": {
+            "subject": "old-subject",
+            "tenantId": tenant,
+            "objectId": "66666666-7777-4888-8999-aaaaaaaaaaaa"
+        }}));
+        let before = sign_in_paths(&[old]);
+        assert!(before[0].admits(&admin));
+        assert!(
+            !sign_in_paths(&[new])
+                .pop()
+                .unwrap()
+                .carried_over_from(&before)
+                .admits(&admin)
+        );
+    }
+
     #[tokio::test]
     #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
     async fn a_provider_change_needs_an_admin_who_can_still_sign_in() {

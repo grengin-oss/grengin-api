@@ -4,6 +4,7 @@
 use crate::{
     auth::{error::AuthError, sso_proxy::sso_proxy_jwks_url},
     dto::oauth::AuthProvider,
+    models::users::MicrosoftIds,
     state::SharedState,
 };
 use jsonwebtoken::{
@@ -27,6 +28,26 @@ pub struct ProxyAssertionClaims {
     pub picture: Option<String>,
     pub provider: String,
     pub provider_sub: Option<String>,
+    // Microsoft only: the token's `tid` and `oid`. Older proxies omit them, and any JSON type is
+    // accepted so a malformed value drops the IDs instead of the sign-in.
+    #[serde(default)]
+    pub provider_tenant_id: Option<serde_json::Value>,
+    #[serde(default)]
+    pub provider_object_id: Option<serde_json::Value>,
+}
+
+impl ProxyAssertionClaims {
+    /// The Microsoft IDs the proxy read from its validated token. Only call this on claims that
+    /// [`verify_proxy_assertion`] returned.
+    pub fn microsoft_ids(&self) -> Option<MicrosoftIds> {
+        if !self.provider.eq_ignore_ascii_case("azure") {
+            return None;
+        }
+        MicrosoftIds::new(
+            self.provider_tenant_id.as_ref()?.as_str()?,
+            self.provider_object_id.as_ref()?.as_str()?,
+        )
+    }
 }
 
 pub async fn provider_uses_proxy(app_state: &SharedState, provider: &AuthProvider) -> bool {
@@ -110,4 +131,36 @@ pub async fn verify_proxy_assertion(
     }
 
     Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_malformed_microsoft_ids_keep_the_assertion_usable() {
+        let tenant = "11111111-2222-4333-8444-555555555555";
+        let object = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+        let claims = |provider: &str, tenant_id: serde_json::Value| -> ProxyAssertionClaims {
+            serde_json::from_value(serde_json::json!({
+                "aud": "https://chat.example.com", "exp": 4_102_444_800_u64,
+                "iat": 1_700_000_000_u64, "iss": "https://sso.example.com",
+                "provider": provider, "provider_sub": "proxy-subject",
+                "provider_tenant_id": tenant_id, "provider_object_id": object
+            }))
+            .expect("assertion claims")
+        };
+        assert_eq!(
+            claims("azure", tenant.into()).microsoft_ids(),
+            MicrosoftIds::new(tenant, object)
+        );
+        assert_eq!(claims("google", tenant.into()).microsoft_ids(), None);
+        for malformed in [
+            serde_json::json!(null),
+            serde_json::json!(7),
+            tenant.replace('-', "").into(),
+        ] {
+            assert_eq!(claims("azure", malformed).microsoft_ids(), None);
+        }
+    }
 }
