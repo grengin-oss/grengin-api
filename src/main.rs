@@ -19,8 +19,15 @@ pub mod services;
 pub mod state;
 pub mod utils;
 
+fn main() -> Result<(), Error> {
+    if services::pdf_text::is_child_invocation() {
+        services::pdf_text::child_main();
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Error> {
+async fn serve() -> Result<(), Error> {
     init_app().await?;
     Ok(())
 }

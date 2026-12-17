@@ -22,6 +22,7 @@ use crate::{
     services::{
         file_storage::{FileWrite, StorageCategory, store_file_bytes},
         llm_usage_gate::{TokenCounts, UsagePurpose, UsageSubject, authorize_usage},
+        pdf_text,
         provider_chat::{generate_provider_response, provider_error_class},
         provider_resolver::resolve_provider,
         rag::{format_pgvector, generate_embeddings},
@@ -151,8 +152,8 @@ fn extract_spreadsheet_text(bytes: &[u8]) -> Result<String, String> {
     Ok(all_text.join("\n\n"))
 }
 
-fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
-    match pdf_extract::extract_text_from_mem(bytes) {
+async fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
+    match pdf_text::extract(bytes.to_vec()).await {
         Ok(text) => {
             let trimmed = text.trim().to_string();
             // Below 50 chars is likely a scan-only PDF with no extractable text
@@ -162,8 +163,8 @@ fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
                 None
             }
         }
-        Err(e) => {
-            eprintln!("pdf-extract error: {e}");
+        Err(failure) => {
+            eprintln!("pdf text extraction failed: {failure:?}");
             None
         }
     }
@@ -303,7 +304,7 @@ async fn extract_text_from_file(
                 eprintln!("spreadsheet extraction failed: {e}");
                 String::new()
             }),
-        "application/pdf" => match extract_pdf_text(&bytes) {
+        "application/pdf" => match extract_pdf_text(&bytes).await {
             Some(text) => text,
             None => extract_text_via_llm(app_state, user_id, bytes, "application/pdf").await?,
         },
