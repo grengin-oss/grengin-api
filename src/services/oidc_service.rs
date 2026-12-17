@@ -5,7 +5,7 @@ use crate::{
     auth::{
         azure::{
             AzureMultitenantValidation, AzureOidcClient, azure_email_domain_owner_verified,
-            build_azure_public_client, invalidate_azure_multitenant_cache,
+            azure_id_token_user_ids, build_azure_public_client, invalidate_azure_multitenant_cache,
             validate_azure_multitenant_id_token,
         },
         claims::{ACCESS_TOKEN_TTL_SECS, Claiming as _, Claims, RefreshClaims},
@@ -22,7 +22,7 @@ use crate::{
     },
     models::{
         oauth_sessions, roles, user_role_assignments,
-        users::{self, TourGuideMetadata, UserStatus},
+        users::{self, MicrosoftIds, TourGuideMetadata, UserStatus},
     },
     services::{
         ai_engine_defaults::GatewayStarter, authorization::AuthorizationService,
@@ -155,12 +155,25 @@ fn merged_identities(
     subject: &str,
     email: Option<&str>,
     email_verified: bool,
+    microsoft_ids: Option<&MicrosoftIds>,
 ) -> Option<serde_json::Value> {
+    let provider = provider.to_ascii_lowercase();
+    // A sign-in without usable IDs leaves the ones an earlier sign-in of this subject stored.
+    let (tenant_id, object_id) = match microsoft_ids {
+        Some(ids) => (Some(ids.tenant_id.clone()), Some(ids.object_id.clone())),
+        None => existing
+            .get(&provider)
+            .filter(|previous| previous.subject == subject)
+            .map(|previous| (previous.tenant_id.clone(), previous.object_id.clone()))
+            .unwrap_or_default(),
+    };
     let mut map = existing.clone();
     map.insert(
-        provider.to_ascii_lowercase(),
+        provider,
         users::ProviderIdentity {
             subject: subject.to_string(),
+            tenant_id,
+            object_id,
             email: email.map(str::to_string),
             email_verified: Some(email_verified),
             linked_at: Some(Utc::now()),
@@ -414,6 +427,8 @@ struct SsoLogin<'a> {
     proxy_assertion: bool,
     // Claiming an account by email needs the proxy's explicit `true`; older proxies omit the claim.
     email_link_verified: bool,
+    // Microsoft only, from the verified proxy assertion or the validated ID token.
+    microsoft_ids: Option<&'a MicrosoftIds>,
     managed_starter: &'a GatewayStarter,
 }
 
@@ -433,13 +448,16 @@ impl SsoLogin<'_> {
             self.subject,
             self.email,
             self.email_verified,
+            self.microsoft_ids,
         )
     }
 }
 
 fn ensure_login_status(status: &UserStatus) -> Result<(), AuthError> {
     match status {
-        UserStatus::Deactivated | UserStatus::Suspended => Err(AuthError::AccountDeactivated),
+        UserStatus::Deactivated | UserStatus::Suspended | UserStatus::Deleted => {
+            Err(AuthError::AccountDeactivated)
+        }
         UserStatus::Pending => Err(AuthError::AccountPendingApproval),
         _ => Ok(()),
     }
@@ -509,12 +527,135 @@ async fn find_user_by_email(
         })
 }
 
+// The person only sees an invalid token, so the log says why, without the person or their tenant.
+fn microsoft_sign_in_refused(reason: &str) -> AuthError {
+    eprintln!("Microsoft sign-in refused: {reason}");
+    AuthError::InvalidToken
+}
+
+async fn find_user_by_microsoft_ids(
+    txn: &DatabaseTransaction,
+    ids: &MicrosoftIds,
+) -> Result<Option<Uuid>, AuthError> {
+    let users = users::Entity::find()
+        .select_only()
+        .column(users::Column::Id)
+        .filter(Expr::cust_with_values(
+            r#""identities" @> $1::jsonb"#,
+            [ids.identities_match()],
+        ))
+        .filter(users::Column::Status.ne(UserStatus::Deleted))
+        .limit(2)
+        .into_tuple::<Uuid>()
+        .all(txn)
+        .await
+        .map_err(|_| {
+            eprintln!("db error while fetching user by Microsoft IDs");
+            AuthError::ServiceTemporarilyUnavailable
+        })?;
+    match users.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        _ => Err(microsoft_sign_in_refused("several accounts hold these IDs")),
+    }
+}
+
+// The legacy columns are unique and a deleted account keeps its subject there. A live account
+// signing in with a subject a deleted one still holds keeps it in `identities` only, which sign-in
+// reads first. Checked up front because the unique violation's message would log the subject.
+async fn unless_held_elsewhere(
+    txn: &DatabaseTransaction,
+    column: users::Column,
+    subject: String,
+    user_id: Uuid,
+) -> Result<Option<String>, AuthError> {
+    let held = users::Entity::find()
+        .filter(column.eq(subject.as_str()))
+        .filter(users::Column::Id.ne(user_id))
+        .count(txn)
+        .await
+        .map_err(|_| {
+            eprintln!("db error while checking a legacy subject column");
+            AuthError::ServiceTemporarilyUnavailable
+        })?;
+    Ok((held == 0).then_some(subject))
+}
+
+// Microsoft issues every app its own subject for a person, so moving the provider between
+// Grengin's SSO proxy and the organization's own app changes everyone's subject. Their tenant and
+// object IDs stay the same, so an account with both re-links to the new subject.
+async fn claim_by_microsoft_ids(
+    txn: &DatabaseTransaction,
+    login: &SsoLogin<'_>,
+) -> Result<Option<users::Model>, AuthError> {
+    let Some(ids) = login.microsoft_ids else {
+        return Ok(None);
+    };
+    let Some(user_id) = find_user_by_microsoft_ids(txn, ids).await? else {
+        return Ok(None);
+    };
+    let user = lock_user_for_login(txn, user_id).await?;
+    // The account may have been re-linked between the lookup and the lock.
+    let stored = user
+        .identity_for("azure")
+        .and_then(|identity| identity.microsoft_ids());
+    if stored.as_ref() != Some(ids) {
+        return Err(microsoft_sign_in_refused(
+            "the account was re-linked during the sign-in",
+        ));
+    }
+    if user
+        .identity_for("azure")
+        .is_some_and(|identity| identity.subject != login.subject)
+        && find_user_by_identity(txn, login)
+            .await?
+            .is_some_and(|subject_user_id| subject_user_id != user_id)
+    {
+        return Err(microsoft_sign_in_refused(
+            "the subject and the IDs belong to different accounts",
+        ));
+    }
+    ensure_login_status(&user.status)?;
+    let now = Utc::now();
+    let mut active_user: users::ActiveModel = user.clone().into();
+    if user.azure_id.as_deref() != Some(login.subject) {
+        active_user.azure_id = Set(unless_held_elsewhere(
+            txn,
+            users::Column::AzureId,
+            login.subject.to_string(),
+            user.id,
+        )
+        .await?);
+    }
+    active_user.identities = Set(login.identities_with(&user.identity_map()));
+    active_user.updated_at = Set(now);
+    active_user.last_login_at = Set(now);
+    active_user.update(txn).await.map_err(|_| {
+        eprintln!("db error while re-linking a Microsoft account");
+        AuthError::ServiceTemporarilyUnavailable
+    })?;
+    Ok(Some(user))
+}
+
 async fn claim_existing_user(
     txn: &DatabaseTransaction,
     login: &SsoLogin<'_>,
 ) -> Result<Option<users::Model>, AuthError> {
+    if let Some(user) = claim_by_microsoft_ids(txn, login).await? {
+        return Ok(Some(user));
+    }
     if let Some(user_id) = find_user_by_identity(txn, login).await? {
         let user = lock_user_for_login(txn, user_id).await?;
+        if let Some(incoming) = login.microsoft_ids
+            && user
+                .identity_for("azure")
+                .and_then(|identity| identity.microsoft_ids())
+                .is_some_and(|stored| &stored != incoming)
+        {
+            return Err(microsoft_sign_in_refused(
+                "the account is linked to other IDs",
+            ));
+        }
         ensure_login_status(&user.status)?;
         let mut active_user: users::ActiveModel = user.clone().into();
         active_user.identities = Set(login.identities_with(&user.identity_map()));
@@ -557,12 +698,14 @@ async fn claim_existing_user(
     if user.google_id.is_none()
         && let Some(google_id) = login.legacy_subject("google")
     {
-        active_user.google_id = Set(Some(google_id));
+        active_user.google_id =
+            Set(unless_held_elsewhere(txn, users::Column::GoogleId, google_id, user.id).await?);
     }
     if user.azure_id.is_none()
         && let Some(azure_id) = login.legacy_subject("azure")
     {
-        active_user.azure_id = Set(Some(azure_id));
+        active_user.azure_id =
+            Set(unless_held_elsewhere(txn, users::Column::AzureId, azure_id, user.id).await?);
     }
     active_user.identities = Set(login.identities_with(&user.identity_map()));
     active_user.updated_at = Set(Utc::now());
@@ -592,6 +735,13 @@ async fn ensure_not_deleted_account(
     }
     if let Some(subject) = login.legacy_subject("azure") {
         holder = holder.add(users::Column::AzureId.eq(subject));
+    }
+    // A new app means a new subject, so a deleted account is also recognised by its Microsoft IDs.
+    if let Some(ids) = login.microsoft_ids {
+        holder = holder.add(Expr::cust_with_values(
+            r#""identities" @> $1::jsonb"#,
+            [ids.identities_match()],
+        ));
     }
     let deleted = users::Entity::find()
         .filter(users::Column::Status.eq(UserStatus::Deleted))
@@ -811,6 +961,9 @@ pub async fn oidc_oauth_callback(
         }
     })?;
     let mut proxy_email_verified_claim = None;
+    // Read only from the verified proxy assertion or the validated ID token, never the request
+    // or UserInfo.
+    let mut microsoft_ids = None;
     let identity = if let Some(assertion) = cb.assertion.clone() {
         ensure_proxy_assertion_expected(runtime.use_grengin_proxy)?;
         let expected_audience =
@@ -826,6 +979,7 @@ pub async fn oidc_oauth_callback(
         )
         .await?;
         proxy_email_verified_claim = Some(claims.email_verified);
+        microsoft_ids = claims.microsoft_ids();
         VerifiedIdentity {
             subject: claims.provider_sub.ok_or(AuthError::InvalidToken)?,
             email: claims.email,
@@ -975,6 +1129,9 @@ pub async fn oidc_oauth_callback(
                 .website()
                 .and_then(|website_claim| website_claim.get(None))
                 .map(|url| url.as_str().to_owned());
+            if azure_email_evidence.is_some() {
+                microsoft_ids = azure_id_token_user_ids(id_token);
+            }
             let mut display_name = claims
                 .name()
                 .and_then(|n| n.get(None).map(|s| s.to_string()))
@@ -1033,6 +1190,7 @@ pub async fn oidc_oauth_callback(
         proxy_assertion: cb.assertion.is_some(),
         email_link_verified: proxy_email_verified_claim
             .map_or(email_verified, proxy_assertion_email_link_verified),
+        microsoft_ids: microsoft_ids.as_ref(),
         managed_starter: &managed_starter,
     };
     let user = resolve_sso_user(&app_state.database, &login).await?;
@@ -1295,11 +1453,12 @@ mod tests {
             "old-subject",
             None,
             true,
+            None,
         )
         .expect("first identity map");
         let first: users::IdentityMap =
             serde_json::from_value(first).expect("parsed first identity map");
-        let second = merged_identities(&first, "OKTA", "new-subject", None, true)
+        let second = merged_identities(&first, "OKTA", "new-subject", None, true, None)
             .expect("second identity map");
         let second: users::IdentityMap =
             serde_json::from_value(second).expect("parsed second identity map");
@@ -1710,6 +1869,7 @@ mod tests {
             jit_provisioning: true,
             proxy_assertion: false,
             email_link_verified: true,
+            microsoft_ids: None,
             managed_starter: &NO_STARTER,
         }
     }
@@ -2139,10 +2299,12 @@ mod tests {
         fresh.remove().await;
     }
 
-    async fn wait_for_row_lock_waiter(db: &DatabaseConnection) {
+    // A second waiter on the same row queues on its tuple lock behind the first.
+    async fn wait_for_row_lock_waiters(db: &DatabaseConnection, expected: i64) {
         let query = sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
-            "SELECT COUNT(*) AS n FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted \
+            "SELECT COUNT(*) AS n FROM pg_locks WHERE locktype IN ('transactionid', 'tuple') \
+             AND NOT granted \
              AND pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())",
         );
         for _ in 0..200 {
@@ -2152,12 +2314,12 @@ mod tests {
                 .expect("lock waiters")
                 .map(|row| row.try_get::<i64>("", "n").expect("waiter count"))
                 .unwrap_or_default();
-            if waiting == 1 {
+            if waiting == expected {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        panic!("the login never queued on the invitation's row lock");
+        panic!("{expected} logins never queued on the row lock");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2200,7 +2362,7 @@ mod tests {
                 .await
                 .map(|user| user.id)
         });
-        wait_for_row_lock_waiter(&db).await;
+        wait_for_row_lock_waiters(&db, 1).await;
         admin.commit().await.expect("commit correction");
 
         assert!(matches!(
@@ -2256,6 +2418,405 @@ mod tests {
             .expect("explicitly verified proxy email links the owner");
         assert_eq!(owner.email, "owner@example.com");
         assert_eq!(user_count(db).await, 1);
+        fresh.remove().await;
+    }
+
+    const TENANT: &str = "11111111-2222-4333-8444-555555555555";
+    const OBJECT: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+
+    // Email linking off and no self-registration, as on hosted workspaces.
+    fn hosted_login(
+        provider: &'static str,
+        subject: &'static str,
+        email: &'static str,
+    ) -> SsoLogin<'static> {
+        static DISABLED: EmailLinkingMode = EmailLinkingMode::Disabled;
+        SsoLogin {
+            provider,
+            jit_provisioning: false,
+            ..keycloak_login(subject, email, &DISABLED)
+        }
+    }
+
+    async fn reload(db: &DatabaseConnection, id: Uuid) -> users::Model {
+        users::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .expect("user lookup")
+            .expect("user row")
+    }
+
+    async fn insert_user(db: &DatabaseConnection, user: users::Model) {
+        let user: users::ActiveModel = user.into();
+        user.insert(db).await.expect("insert user");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_microsoft_account_follows_the_provider_between_apps() {
+        let fresh = FreshDatabase::create().await;
+        let db = &fresh.db;
+        let ids = MicrosoftIds::new(TENANT, OBJECT).expect("ids");
+        let proxy = |ids| SsoLogin {
+            proxy_assertion: true,
+            microsoft_ids: ids,
+            ..hosted_login("azure", "proxy-subject", "ada@acme.com")
+        };
+        let ada = resolve_sso_user_with_attachment(db, &proxy(None), || Ok(false))
+            .await
+            .expect("first sign-in through a proxy that sends no IDs");
+        insert_user(
+            db,
+            users::Model {
+                email: "grace@acme.com".to_string(),
+                identities: Some(serde_json::json!({ "azure": { "subject": "grace-proxy" } })),
+                ..invited_user()
+            },
+        )
+        .await;
+        let stored = |user: users::Model| user.identity_for("azure").expect("azure identity");
+
+        // 1, 7: the proxy's IDs are stored, and one without them leaves them.
+        for sent in [Some(&ids), None] {
+            assert_eq!(resolve_sso_user(db, &proxy(sent)).await.unwrap().id, ada.id);
+            let identity = stored(reload(db, ada.id).await);
+            assert_eq!(identity.microsoft_ids().as_ref(), Some(&ids));
+        }
+
+        // 2: the organization's own app issues another subject.
+        let own_app = SsoLogin {
+            microsoft_ids: Some(&ids),
+            ..hosted_login("azure", "own-app-subject", "ada@acme.com")
+        };
+        assert_eq!(resolve_sso_user(db, &own_app).await.unwrap().id, ada.id);
+        let relinked = reload(db, ada.id).await;
+        assert_eq!(relinked.azure_id.as_deref(), Some("own-app-subject"));
+        assert_eq!(stored(relinked).subject, "own-app-subject");
+        assert_eq!(role_names(db, ada.id).await, vec![ROLE_SUPER_ADMIN]);
+
+        // 3: and back.
+        assert_eq!(
+            resolve_sso_user(db, &proxy(Some(&ids))).await.unwrap().id,
+            ada.id
+        );
+        assert_eq!(stored(reload(db, ada.id).await).subject, "proxy-subject");
+
+        // 4, 5: the same object ID in another tenant, with Ada's email, is someone else.
+        let other_tenant =
+            MicrosoftIds::new("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", OBJECT).expect("ids");
+        let before = reload(db, ada.id).await;
+        let intruder = SsoLogin {
+            microsoft_ids: Some(&other_tenant),
+            ..hosted_login("azure", "intruder-subject", "ada@acme.com")
+        };
+        assert!(matches!(
+            resolve_sso_user(db, &intruder).await,
+            Err(AuthError::InvalidToken)
+        ));
+        assert_eq!(reload(db, ada.id).await, before);
+        assert!(matches!(
+            resolve_sso_user(db, &proxy(Some(&other_tenant))).await,
+            Err(AuthError::InvalidToken)
+        ));
+        assert_eq!(reload(db, ada.id).await, before);
+
+        // 6: an account without stored IDs is refused after a switch, as before.
+        let grace_ids =
+            MicrosoftIds::new(TENANT, "77777777-8888-4999-8aaa-bbbbbbbbbbbb").expect("ids");
+        let grace = SsoLogin {
+            microsoft_ids: Some(&grace_ids),
+            ..hosted_login("azure", "grace-own-app", "grace@acme.com")
+        };
+        assert!(matches!(
+            resolve_sso_user(db, &grace).await,
+            Err(AuthError::InvalidToken)
+        ));
+        assert_eq!(user_count(db).await, 2);
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn microsoft_relink_refuses_ambiguous_identity() {
+        let fresh = FreshDatabase::create().await;
+        let db = &fresh.db;
+        let ids = MicrosoftIds::new(TENANT, OBJECT).expect("ids");
+        for (email, subject) in [("ada@acme.com", "proxy-sub"), ("grace@acme.com", "own-sub")] {
+            insert_user(
+                db,
+                users::Model {
+                    email: email.to_string(),
+                    identities: Some(serde_json::json!({ "azure": {
+                    "subject": subject, "tenantId": TENANT, "objectId": OBJECT
+                } })),
+                    ..invited_user()
+                },
+            )
+            .await;
+        }
+        for subject in ["own-sub", "new-sub"] {
+            let login = SsoLogin {
+                microsoft_ids: Some(&ids),
+                ..hosted_login("azure", subject, "grace@acme.com")
+            };
+            assert!(matches!(
+                resolve_sso_user(db, &login).await,
+                Err(AuthError::InvalidToken)
+            ));
+        }
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_microsoft_subject_and_ids_of_two_accounts_open_neither() {
+        let fresh = FreshDatabase::create().await;
+        let db = &fresh.db;
+        let by_subject = users::Model {
+            email: "ada@acme.com".to_string(),
+            azure_id: Some("proxy-sub".to_string()),
+            identities: Some(serde_json::json!({ "azure": { "subject": "proxy-sub" } })),
+            ..invited_user()
+        };
+        let by_ids = users::Model {
+            email: "ada.lovelace@acme.com".to_string(),
+            azure_id: Some("own-sub".to_string()),
+            identities: Some(serde_json::json!({ "azure": {
+                "subject": "own-sub", "tenantId": TENANT, "objectId": OBJECT
+            }})),
+            ..invited_user()
+        };
+        let accounts = [by_subject.id, by_ids.id];
+        insert_user(db, by_subject).await;
+        insert_user(db, by_ids).await;
+        let before = [reload(db, accounts[0]).await, reload(db, accounts[1]).await];
+        let ids = MicrosoftIds::new(TENANT, OBJECT).expect("ids");
+        let login = SsoLogin {
+            microsoft_ids: Some(&ids),
+            ..hosted_login("azure", "proxy-sub", "ada@acme.com")
+        };
+        assert!(matches!(
+            resolve_sso_user(db, &login).await,
+            Err(AuthError::InvalidToken)
+        ));
+        let after = [reload(db, accounts[0]).await, reload(db, accounts[1]).await];
+        assert_eq!(after, before);
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_relink_to_a_subject_a_deleted_account_holds_succeeds() {
+        let fresh = FreshDatabase::create().await;
+        let db = &fresh.db;
+        let deleted = users::Model {
+            status: UserStatus::Deleted,
+            email: "ada@acme.com".to_string(),
+            azure_id: Some("own-sub".to_string()),
+            ..invited_user()
+        };
+        let live = users::Model {
+            email: "ada@acme.com".to_string(),
+            azure_id: Some("proxy-sub".to_string()),
+            identities: Some(serde_json::json!({ "azure": {
+                "subject": "proxy-sub", "tenantId": TENANT, "objectId": OBJECT
+            }})),
+            ..invited_user()
+        };
+        let (deleted_id, live_id) = (deleted.id, live.id);
+        insert_user(db, deleted).await;
+        insert_user(db, live).await;
+        let before = reload(db, deleted_id).await;
+        let ids = MicrosoftIds::new(TENANT, OBJECT).expect("ids");
+        let login = SsoLogin {
+            microsoft_ids: Some(&ids),
+            ..hosted_login("azure", "own-sub", "ada@acme.com")
+        };
+        for _ in 0..2 {
+            assert_eq!(resolve_sso_user(db, &login).await.unwrap().id, live_id);
+        }
+        let relinked = reload(db, live_id).await;
+        assert_eq!(relinked.identity_for("azure").unwrap().subject, "own-sub");
+        assert_eq!(relinked.azure_id, None);
+        assert_eq!(reload(db, deleted_id).await, before);
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_deleted_person_signs_in_again_only_once_invited_again() {
+        let ids = MicrosoftIds::new(TENANT, OBJECT).expect("ids");
+        for (provider, microsoft_ids) in [("google", None), ("azure", None), ("azure", Some(&ids))]
+        {
+            let fresh = FreshDatabase::create().await;
+            let db = &fresh.db;
+            let login = SsoLogin {
+                proxy_assertion: true,
+                jit_provisioning: true,
+                microsoft_ids,
+                ..hosted_login(provider, "ada-subject", "ada@acme.com")
+            };
+            let removed = resolve_sso_user_with_attachment(db, &login, || Ok(false))
+                .await
+                .expect("first sign-in, which is the Super Admin");
+            let mut deleted: users::ActiveModel = removed.into();
+            deleted.status = Set(UserStatus::Deleted);
+            let deleted = deleted.update(db).await.expect("delete");
+
+            assert!(matches!(
+                resolve_sso_user(db, &login).await,
+                Err(AuthError::AccountDeactivated)
+            ));
+            assert_eq!(user_count(db).await, 1);
+
+            let invited = users::Model {
+                email: "ada@acme.com".to_string(),
+                ..invited_user()
+            };
+            let invited_id = invited.id;
+            insert_user(db, invited).await;
+            for _ in 0..2 {
+                let user = resolve_sso_user(db, &login)
+                    .await
+                    .unwrap_or_else(|error| panic!("{provider}: {error:?}"));
+                assert_eq!(user.id, invited_id, "{provider}");
+            }
+            let accepted = reload(db, invited_id).await;
+            let identity = accepted.identity_for(provider).expect("linked identity");
+            assert_eq!(identity.subject, "ada-subject");
+            assert_eq!(identity.microsoft_ids().as_ref(), microsoft_ids);
+            assert!(role_names(db, invited_id).await.is_empty());
+            assert_eq!(reload(db, deleted.id).await, deleted);
+            fresh.remove().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_deleted_microsoft_account_stays_deleted_after_a_switch() {
+        let fresh = FreshDatabase::create().await;
+        let db = &fresh.db;
+        insert_user(
+            db,
+            users::Model {
+                status: UserStatus::Deleted,
+                email: "ada@acme.com".to_string(),
+                azure_id: Some("proxy-subject".to_string()),
+                identities: Some(serde_json::json!({ "azure": {
+                    "subject": "proxy-subject", "tenantId": TENANT, "objectId": OBJECT
+                }})),
+                ..invited_user()
+            },
+        )
+        .await;
+        let ids = MicrosoftIds::new(TENANT, OBJECT).expect("ids");
+        // A new email gets past the deleted account's address; its IDs don't.
+        let login = SsoLogin {
+            microsoft_ids: Some(&ids),
+            jit_provisioning: true,
+            ..hosted_login("azure", "own-app-subject", "ada.lovelace@acme.com")
+        };
+        assert!(matches!(
+            resolve_sso_user(db, &login).await,
+            Err(AuthError::AccountDeactivated)
+        ));
+        assert_eq!(user_count(db).await, 1);
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_microsoft_sign_in_waiting_on_the_row_honors_deletion() {
+        let fresh = FreshDatabase::create().await;
+        let db = fresh.db.clone();
+        let ids = MicrosoftIds::new(TENANT, OBJECT).expect("ids");
+        let proxy = SsoLogin {
+            proxy_assertion: true,
+            microsoft_ids: Some(&ids),
+            ..hosted_login("azure", "proxy-subject", "ada@acme.com")
+        };
+        let user = resolve_sso_user_with_attachment(&db, &proxy, || Ok(false))
+            .await
+            .expect("owner");
+        let admin = db.begin().await.expect("account change");
+        users::ActiveModel {
+            id: Set(user.id),
+            status: Set(UserStatus::Deleted),
+            ..Default::default()
+        }
+        .update(&admin)
+        .await
+        .expect("soft delete");
+        let login_db = db.clone();
+        let pending = tokio::spawn(async move {
+            let own_app = SsoLogin {
+                microsoft_ids: Some(&ids),
+                ..hosted_login("azure", "own-app-subject", "ada@acme.com")
+            };
+            resolve_sso_user(&login_db, &own_app).await
+        });
+        wait_for_row_lock_waiters(&db, 1).await;
+        admin.commit().await.expect("finish deletion");
+        assert!(matches!(
+            pending.await.expect("sign-in task"),
+            Err(AuthError::InvalidToken)
+        ));
+        assert_eq!(user_count(&db).await, 1);
+        let deleted = reload(&db, user.id).await;
+        assert_eq!(deleted.status, UserStatus::Deleted);
+        assert_eq!(deleted.azure_id.as_deref(), Some("proxy-subject"));
+        fresh.remove().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn concurrent_first_sign_ins_after_a_switch_relink_one_account() {
+        let fresh = FreshDatabase::create().await;
+        let db = fresh.db.clone();
+        let ids = MicrosoftIds::new(TENANT, OBJECT).expect("ids");
+        let proxy = SsoLogin {
+            proxy_assertion: true,
+            microsoft_ids: Some(&ids),
+            ..hosted_login("azure", "proxy-subject", "ada@acme.com")
+        };
+        let ada = resolve_sso_user_with_attachment(&db, &proxy, || Ok(false))
+            .await
+            .expect("owner");
+        // Holding Ada's row lets both sign-ins find her by her IDs before either re-links her.
+        let holder = db.begin().await.expect("lock holder");
+        users::Entity::find_by_id(ada.id)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .expect("hold row");
+        let sign_ins: Vec<_> = (0..2)
+            .map(|_| {
+                let (db, ids) = (db.clone(), ids.clone());
+                tokio::spawn(async move {
+                    let own_app = SsoLogin {
+                        microsoft_ids: Some(&ids),
+                        ..hosted_login("azure", "own-app-subject", "ada@acme.com")
+                    };
+                    resolve_sso_user(&db, &own_app).await.map(|user| user.id)
+                })
+            })
+            .collect();
+        wait_for_row_lock_waiters(&db, 2).await;
+        holder.commit().await.expect("release row");
+        for sign_in in sign_ins {
+            let id = tokio::time::timeout(std::time::Duration::from_secs(20), sign_in)
+                .await
+                .expect("no sign-in may hang")
+                .expect("sign-in task");
+            assert_eq!(id.expect("both sign-ins complete"), ada.id);
+        }
+        assert_eq!(user_count(&db).await, 1);
+        let relinked = reload(&db, ada.id).await;
+        assert_eq!(relinked.azure_id.as_deref(), Some("own-app-subject"));
+        assert_eq!(
+            relinked.identity_for("azure").unwrap().subject,
+            "own-app-subject"
+        );
         fresh.remove().await;
     }
 }

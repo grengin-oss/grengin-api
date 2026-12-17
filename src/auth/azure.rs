@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::config::setting::OidcClient;
+use crate::models::users::MicrosoftIds;
 use crate::services::sso_egress::SsoHttpClient;
 use anyhow::Error;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -122,6 +123,13 @@ struct AzureTokenTenantClaims {
 struct AzureEmailOwnershipClaims {
     #[serde(default)]
     xms_edov: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AzureUserIdClaims {
+    iss: String,
+    tid: Option<String>,
+    oid: Option<String>,
 }
 
 pub fn is_azure_multitenant_authority(tenant_id: &str) -> bool {
@@ -364,6 +372,14 @@ pub fn validate_azure_multitenant_id_token(
     Ok(tenant_id)
 }
 
+// Call only after the ID token was validated. Bind the stable pair to that token's tenant issuer.
+pub fn azure_id_token_user_ids(id_token: &CoreIdToken) -> Option<MicrosoftIds> {
+    let claims: AzureUserIdClaims = decode_jwt_segment(&id_token.to_string(), 1).ok()?;
+    let ids = MicrosoftIds::new(&claims.tid?, &claims.oid?)?;
+    (claims.iss == format!("https://login.microsoftonline.com/{}/v2.0", ids.tenant_id))
+        .then_some(ids)
+}
+
 pub fn azure_email_domain_owner_verified(id_token: &CoreIdToken) -> Option<bool> {
     let claims: AzureEmailOwnershipClaims = decode_jwt_segment(&id_token.to_string(), 1).ok()?;
     match claims.xms_edov? {
@@ -543,6 +559,43 @@ mod tests {
         }
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("payload"));
         CoreIdToken::from_str(&format!("{header}.{payload}.c2lnbmF0dXJl")).expect("ID token")
+    }
+
+    fn token_with_ids(tid: serde_json::Value, oid: serde_json::Value) -> CoreIdToken {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","kid":"kid"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "iss": "https://login.microsoftonline.com/ff507be6-32aa-4573-99a0-185d88089a7e/v2.0",
+                "sub": "subject", "aud": "client-id", "exp": 4_102_444_800_i64,
+                "iat": 1_700_000_000_i64, "tid": tid, "oid": oid
+            }))
+            .expect("payload"),
+        );
+        CoreIdToken::from_str(&format!("{header}.{payload}.c2lnbmF0dXJl")).expect("ID token")
+    }
+
+    #[test]
+    fn tid_and_oid_are_read_only_as_a_well_formed_pair() {
+        let tenant = "ff507be6-32aa-4573-99a0-185d88089a7e";
+        let object = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+        assert_eq!(
+            azure_id_token_user_ids(&token_with_ids(tenant.into(), object.into())),
+            MicrosoftIds::new(tenant, object)
+        );
+        for (tid, oid) in [
+            (serde_json::json!(tenant), serde_json::Value::Null),
+            (
+                serde_json::json!(tenant.to_uppercase()),
+                serde_json::json!(object),
+            ),
+            (serde_json::json!(42), serde_json::json!(object)),
+            (
+                serde_json::json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+                serde_json::json!(object),
+            ),
+        ] {
+            assert_eq!(azure_id_token_user_ids(&token_with_ids(tid, oid)), None);
+        }
     }
 
     #[test]
