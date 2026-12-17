@@ -7,20 +7,23 @@ use crate::{
         provider_config::OidcProviderConfiguration,
     },
     models::{
-        sso_providers,
+        sso_provider_health, sso_providers,
         users::{self, UserStatus},
     },
     services::{
-        authorization::AuthorizationService, oidc_service::ensure_email_domain_allowed,
+        authorization::AuthorizationService,
+        oidc_service::ensure_email_domain_allowed,
+        sso_provider_health::{forget_failures, load_health, sign_in_known_broken},
         sso_validation::normalize_allowed_domains,
     },
     state::{AppState, OidcProviderRuntime},
 };
+use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
     TransactionTrait,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -132,6 +135,18 @@ impl LockedSsoProviders {
                 working.remove(provider);
             }
         }
+        let health = load_health(&self.transaction).await.map_err(|error| {
+            eprintln!("SSO provider health lookup failed: {error}");
+            AuthError::DbTimeout
+        })?;
+        let new_credentials = self.new_credentials(change);
+        drop_known_broken(
+            &mut working,
+            &change.apply(&self.providers),
+            &health,
+            &new_credentials,
+            Utc::now(),
+        );
         ensure_sso_change_keeps_admin_login(&self.transaction, &self.providers, change, &working)
             .await?;
         let mut installed = app_state.oidc_providers.write().await;
@@ -140,7 +155,28 @@ impl LockedSsoProviders {
             AuthError::DbTimeout
         })?;
         installed.apply_change(runtimes);
+        drop(installed);
+        // Failures recorded for credentials that are gone are history.
+        for provider_id in new_credentials {
+            forget_failures(&app_state.database, provider_id).await;
+        }
         Ok(())
+    }
+
+    fn new_credentials(&self, change: ProviderChange<'_>) -> Vec<Uuid> {
+        match change {
+            ProviderChange::Remove(id) => vec![id],
+            ProviderChange::Replace(updated) => self
+                .providers
+                .iter()
+                .filter(|before| {
+                    before.id == updated.id
+                        && (before.client_id != updated.client_id
+                            || before.client_secret != updated.client_secret)
+                })
+                .map(|before| before.id)
+                .collect(),
+        }
     }
 
     async fn build_runtimes(
@@ -175,6 +211,25 @@ impl LockedSsoProviders {
             runtimes.push((provider, runtime));
         }
         Ok(runtimes)
+    }
+}
+
+// A loaded provider whose secret expired, or that turned the workspace away since it last worked,
+// is no way in. A failure about credentials the change replaces no longer counts.
+fn drop_known_broken(
+    working: &mut HashSet<String>,
+    providers: &[sso_providers::Model],
+    health: &HashMap<Uuid, sso_provider_health::Model>,
+    new_credentials: &[Uuid],
+    now: DateTime<Utc>,
+) {
+    for provider in providers {
+        let recorded = health
+            .get(&provider.id)
+            .filter(|_| !new_credentials.contains(&provider.id));
+        if sign_in_known_broken(provider, recorded, now) {
+            working.remove(&normalized(&provider.provider));
+        }
     }
 }
 
@@ -252,6 +307,8 @@ impl SubjectIssuer {
     fn of(provider: &sso_providers::Model) -> Self {
         match provider.provider.trim().to_ascii_lowercase().as_str() {
             "google" => Self::Google,
+            // The proxy signs everyone in through Microsoft's common endpoint, whatever tenant a
+            // seeded row shows.
             "azure" => Self::AzureApp {
                 client_id: (!provider.use_grengin_proxy)
                     .then(|| provider.client_id.trim().to_string()),
@@ -259,7 +316,7 @@ impl SubjectIssuer {
                     .tenant_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|tenant| !tenant.is_empty())
+                    .filter(|tenant| !tenant.is_empty() && !provider.use_grengin_proxy)
                     .unwrap_or("common")
                     .to_ascii_lowercase(),
             },
@@ -341,8 +398,8 @@ fn sign_in_paths(providers: &[sso_providers::Model]) -> Vec<SignInPath> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProviderChange, SignInPath, SubjectIssuer, ensure_sso_change_keeps_admin_login,
-        sign_in_paths,
+        ProviderChange, SignInPath, SubjectIssuer, drop_known_broken,
+        ensure_sso_change_keeps_admin_login, sign_in_paths,
     };
     use crate::{
         auth::error::AuthError,
@@ -351,6 +408,59 @@ mod tests {
     use chrono::Utc;
     use std::collections::HashSet;
     use uuid::Uuid;
+
+    #[test]
+    fn a_provider_known_not_to_work_is_no_way_in() {
+        use crate::models::sso_provider_health;
+        let now = Utc::now();
+        let expired = sso_providers::Model {
+            client_secret_expires_at: Some(now - chrono::Duration::days(1)),
+            ..provider_model("okta", true)
+        };
+        let expired_proxy = sso_providers::Model {
+            use_grengin_proxy: true,
+            client_secret_expires_at: Some(now - chrono::Duration::days(1)),
+            ..provider_model("google", true)
+        };
+        let rejected = provider_model("keycloak", true);
+        let unreachable = provider_model("azure", true);
+        let failed = |provider: &sso_providers::Model, reason: &str| {
+            (
+                provider.id,
+                sso_provider_health::Model {
+                    provider_id: provider.id,
+                    last_success_at: Some(now - chrono::Duration::hours(2)),
+                    last_failure_at: Some(now - chrono::Duration::hours(1)),
+                    last_failure_reason: Some(reason.to_string()),
+                    updated_at: now,
+                },
+            )
+        };
+        let health: std::collections::HashMap<_, _> = [
+            failed(&rejected, "client_credentials_rejected"),
+            failed(&unreachable, "provider_unreachable"),
+        ]
+        .into_iter()
+        .collect();
+        let providers = [expired, expired_proxy, rejected.clone(), unreachable];
+        let working_after = |new_credentials: &[Uuid]| {
+            let mut working = loaded(&["okta", "google", "keycloak", "azure"]);
+            drop_known_broken(&mut working, &providers, &health, new_credentials, now);
+            let mut names: Vec<_> = working.into_iter().collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            working_after(&[]),
+            ["azure", "google"],
+            "an expired secret and rejected credentials stop sign-in; an outage may pass"
+        );
+        assert_eq!(
+            working_after(&[rejected.id]),
+            ["azure", "google", "keycloak"],
+            "new credentials are the fix for rejected ones"
+        );
+    }
 
     #[test]
     fn only_enabled_providers_are_sign_in_paths() {
@@ -460,6 +570,15 @@ mod tests {
             [false],
             "Azure issues a new subject for the proxy's app"
         );
+        let seeded_proxy = sso_providers::Model {
+            tenant_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            ..proxy.clone()
+        };
+        assert_eq!(
+            carried(seeded_proxy, proxy.clone()),
+            [true],
+            "the proxy's tenant changes nobody's subject"
+        );
         let azure_other_app = sso_providers::Model {
             client_id: "other-client".to_string(),
             ..azure.clone()
@@ -492,7 +611,7 @@ mod tests {
             tenant_id: Some("organizations".to_string()),
             ..proxy.clone()
         };
-        assert_eq!(carried(proxy, proxy_tenant), [false]);
+        assert_eq!(carried(proxy, proxy_tenant), [true]);
 
         let google = provider_model("google", true);
         let google_proxy = sso_providers::Model {

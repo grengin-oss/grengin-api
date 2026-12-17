@@ -9,22 +9,24 @@ use axum::{
 };
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait, sea_query::LockType,
 };
 use uuid::Uuid;
 
 use crate::{
     auth::{
         error::{AuthError, AuthErrorDetailVariant},
-        permissions::{PERMISSION_ROLES_ASSIGN, ROLE_DEPARTMENT_ADMIN, ROLE_SUPER_ADMIN},
+        permissions::{
+            PERMISSION_ROLES_ASSIGN, PERMISSION_ROLES_VIEW, ROLE_DEPARTMENT_ADMIN, ROLE_SUPER_ADMIN,
+        },
     },
     dto::admin_roles::{
         FailedRoleOperation, RoleAssignmentPayload, RoleBatchError, RoleBatchFailureReason,
         RoleBatchOperationType, UserRoleAssignmentBatchRequest, UserRoleAssignmentBatchResponse,
         UserRoleAssignmentDto,
     },
-    models::{departments, roles, user_role_assignments, users},
+    models::{departments, roles, user_role_assignments, users, users::UserStatus},
     services::{
         auth_audit::record_required_auth_event,
         authorization::{AuthorizationService, PermissionScopeMode},
@@ -118,11 +120,15 @@ impl Operation {
     }
 }
 
+// Every operation the caller may perform, checked before anything is locked or written.
+struct Checked {
+    adds: Vec<(roles::Model, Option<Uuid>)>,
+    removes: Vec<(user_role_assignments::Model, roles::Model)>,
+}
+
+// What the batch writes, decided under the user's lock against what they hold now.
 struct Plan {
     adds: Vec<(roles::Model, Option<Uuid>)>,
-    // Already held: nothing to write, but checked like an add so a refused one can't tell
-    // whether the user holds it.
-    held_adds: Vec<(roles::Model, Option<Uuid>)>,
     removes: Vec<(user_role_assignments::Model, roles::Model)>,
 }
 
@@ -141,14 +147,16 @@ fn unique<T: Copy + Eq + std::hash::Hash>(items: impl IntoIterator<Item = T>) ->
         .collect()
 }
 
-// The checks of the single add and remove endpoints, for every operation, before anything is
-// written: a batch either passes all of them or changes nothing.
-async fn plan(
+// The checks of the single add and remove endpoints, for every operation; each includes whether
+// the caller may manage this user. They run before any check of what the user holds, so a caller
+// who may not make a change learns nothing about the user's roles from the answer. Denials are
+// audited, so they run on the pool, not the batch's transaction.
+async fn check(
     db: &DatabaseConnection,
     actor_id: Uuid,
     user_id: Uuid,
     request: UserRoleAssignmentBatchRequest,
-) -> Result<Plan, RoleBatchFailure> {
+) -> Result<Checked, RoleBatchFailure> {
     let adds = unique(
         request
             .add
@@ -156,10 +164,11 @@ async fn plan(
             .map(|add| (add.role_id, add.scope_department_id)),
     );
     let removes = unique(request.remove.iter().copied());
-    if adds.len() + removes.len() > MAX_OPERATIONS {
+    if (adds.is_empty() && removes.is_empty()) || adds.len() + removes.len() > MAX_OPERATIONS {
         return Err(AuthError::InvalidRequest { field: "add" }.into());
     }
-    AuthorizationService::new(db)
+    let authz = AuthorizationService::new(db);
+    authz
         .ensure_permission(
             actor_id,
             PERMISSION_ROLES_ASSIGN,
@@ -168,24 +177,22 @@ async fn plan(
             Some(user_id),
         )
         .await?;
-    users::Entity::find_by_id(user_id)
-        .one(db)
-        .await
-        .map_err(db_error("batch user lookup"))?
-        .ok_or(AuthError::ResourceNotFound)?;
+    find_user(db, user_id).await?;
 
-    let held: HashMap<Uuid, user_role_assignments::Model> = user_role_assignments::Entity::find()
-        .filter(user_role_assignments::Column::UserId.eq(user_id))
-        .all(db)
-        .await
-        .map_err(db_error("batch assignments lookup"))?
-        .into_iter()
-        .map(|assignment| (assignment.id, assignment))
-        .collect();
+    let assignments: HashMap<Uuid, user_role_assignments::Model> =
+        user_role_assignments::Entity::find()
+            .filter(user_role_assignments::Column::UserId.eq(user_id))
+            .filter(user_role_assignments::Column::Id.is_in(removes.clone()))
+            .all(db)
+            .await
+            .map_err(db_error("batch assignments lookup"))?
+            .into_iter()
+            .map(|assignment| (assignment.id, assignment))
+            .collect();
     let role_ids = unique(
         adds.iter()
             .map(|(role_id, _)| *role_id)
-            .chain(held.values().map(|assignment| assignment.role_id)),
+            .chain(assignments.values().map(|assignment| assignment.role_id)),
     );
     let roles: HashMap<Uuid, roles::Model> = roles::Entity::find()
         .filter(roles::Column::Id.is_in(role_ids))
@@ -206,13 +213,12 @@ async fn plan(
         .into_iter()
         .collect();
 
-    let mut planned = Plan {
+    let mut checked = Checked {
         adds: Vec::new(),
-        held_adds: Vec::new(),
         removes: Vec::new(),
     };
     for assignment_id in removes {
-        let Some(assignment) = held.get(&assignment_id) else {
+        let Some(assignment) = assignments.get(&assignment_id) else {
             let operation = Operation::Remove {
                 assignment_id,
                 role_id: None,
@@ -223,10 +229,11 @@ async fn plan(
                 RoleBatchFailureReason::AssignmentNotFound,
             ));
         };
+        let scope = assignment.scope_department_id;
         let operation = Operation::Remove {
             assignment_id,
             role_id: Some(assignment.role_id),
-            scope: assignment.scope_department_id,
+            scope,
         };
         let role = roles.get(&assignment.role_id).ok_or_else(|| {
             operation.failed(
@@ -234,9 +241,22 @@ async fn plan(
                 RoleBatchFailureReason::RoleNotFound,
             )
         })?;
-        planned.removes.push((assignment.clone(), role.clone()));
+        let checks = async {
+            authz
+                .ensure_permission(
+                    actor_id,
+                    PERMISSION_ROLES_ASSIGN,
+                    scope,
+                    PermissionScopeMode::RequireOrgWide,
+                    Some(user_id),
+                )
+                .await?;
+            ensure_role_assignment_allowed(db, actor_id, role, scope, &[user_id]).await?;
+            ensure_role_holder_change_allowed(db, actor_id, role, scope, user_id).await
+        };
+        checks.await.map_err(|error| operation.checked(error))?;
+        checked.removes.push((assignment.clone(), role.clone()));
     }
-    let removed: HashSet<Uuid> = planned.removes.iter().map(|(a, _)| a.id).collect();
     for (role_id, scope) in adds {
         let operation = Operation::Add { role_id, scope };
         let role = roles.get(&role_id).ok_or_else(|| {
@@ -257,64 +277,6 @@ async fn plan(
                 RoleBatchFailureReason::DepartmentRequired,
             ));
         }
-        match held
-            .values()
-            .find(|held| held.role_id == role_id && held.scope_department_id == scope)
-        {
-            Some(existing) if removed.contains(&existing.id) => {
-                return Err(operation.failed(
-                    AuthError::DbConflict,
-                    RoleBatchFailureReason::AddedAndRemoved,
-                ));
-            }
-            Some(_) => planned.held_adds.push((role.clone(), scope)),
-            None => planned.adds.push((role.clone(), scope)),
-        }
-    }
-
-    let remaining = held
-        .values()
-        .filter(|assignment| !removed.contains(&assignment.id))
-        .map(|assignment| (assignment.role_id, assignment.scope_department_id))
-        .chain(planned.adds.iter().map(|(role, scope)| (role.id, *scope)));
-    if let Some(role_id) = scope_conflict(remaining, &planned) {
-        let scope = planned
-            .adds
-            .iter()
-            .find(|(role, _)| role.id == role_id)
-            .and_then(|(_, scope)| *scope);
-        return Err(Operation::Add { role_id, scope }
-            .failed(AuthError::DbConflict, RoleBatchFailureReason::ScopeConflict));
-    }
-
-    let authz = AuthorizationService::new(db);
-    for (role, scope) in planned.adds.iter().chain(&planned.held_adds) {
-        let operation = Operation::Add {
-            role_id: role.id,
-            scope: *scope,
-        };
-        let checks = async {
-            authz
-                .ensure_permission(
-                    actor_id,
-                    PERMISSION_ROLES_ASSIGN,
-                    *scope,
-                    PermissionScopeMode::RequireOrgWide,
-                    Some(user_id),
-                )
-                .await?;
-            ensure_role_grant_allowed(db, actor_id, role, *scope, &[user_id]).await?;
-            ensure_role_holder_change_allowed(db, actor_id, role, *scope, user_id).await
-        };
-        checks.await.map_err(|error| operation.checked(error))?;
-    }
-    for (assignment, role) in &planned.removes {
-        let scope = assignment.scope_department_id;
-        let operation = Operation::Remove {
-            assignment_id: assignment.id,
-            role_id: Some(role.id),
-            scope,
-        };
         let checks = async {
             authz
                 .ensure_permission(
@@ -325,12 +287,146 @@ async fn plan(
                     Some(user_id),
                 )
                 .await?;
-            ensure_role_assignment_allowed(db, actor_id, role, scope, &[user_id]).await?;
+            ensure_role_grant_allowed(db, actor_id, role, scope, &[user_id]).await?;
             ensure_role_holder_change_allowed(db, actor_id, role, scope, user_id).await
         };
         checks.await.map_err(|error| operation.checked(error))?;
+        checked.adds.push((role.clone(), scope));
+    }
+    Ok(checked)
+}
+
+async fn find_user<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<(), AuthError> {
+    users::Entity::find_by_id(user_id)
+        .filter(users::Column::Status.ne(UserStatus::Deleted))
+        .one(db)
+        .await
+        .map_err(db_error("batch user lookup"))?
+        .map(|_| ())
+        .ok_or(AuthError::ResourceNotFound)
+}
+
+// Two batches for the same user take turns here, so both can't pass the scope check below.
+async fn settle(
+    txn: &DatabaseTransaction,
+    user_id: Uuid,
+    checked: Checked,
+) -> Result<Plan, RoleBatchFailure> {
+    users::Entity::find_by_id(user_id)
+        .filter(users::Column::Status.ne(UserStatus::Deleted))
+        .lock(LockType::NoKeyUpdate)
+        .one(txn)
+        .await
+        .map_err(db_error("batch user lock"))?
+        .ok_or(AuthError::ResourceNotFound)?;
+    let held: HashMap<Uuid, user_role_assignments::Model> = user_role_assignments::Entity::find()
+        .filter(user_role_assignments::Column::UserId.eq(user_id))
+        .all(txn)
+        .await
+        .map_err(db_error("batch assignments lookup"))?
+        .into_iter()
+        .map(|assignment| (assignment.id, assignment))
+        .collect();
+    if let Some((assignment, role)) = checked
+        .removes
+        .iter()
+        .find(|(assignment, _)| !held.contains_key(&assignment.id))
+    {
+        return Err(Operation::Remove {
+            assignment_id: assignment.id,
+            role_id: Some(role.id),
+            scope: assignment.scope_department_id,
+        }
+        .failed(
+            AuthError::ResourceNotFound,
+            RoleBatchFailureReason::AssignmentNotFound,
+        ));
+    }
+    let removed: HashSet<Uuid> = checked.removes.iter().map(|(a, _)| a.id).collect();
+    let mut planned = Plan {
+        adds: Vec::new(),
+        removes: checked.removes,
+    };
+    for (role, scope) in checked.adds {
+        match held
+            .values()
+            .find(|held| held.role_id == role.id && held.scope_department_id == scope)
+        {
+            Some(existing) if removed.contains(&existing.id) => {
+                return Err(Operation::Add {
+                    role_id: role.id,
+                    scope,
+                }
+                .failed(
+                    AuthError::DbConflict,
+                    RoleBatchFailureReason::AddedAndRemoved,
+                ));
+            }
+            Some(_) => {}
+            None => planned.adds.push((role, scope)),
+        }
+    }
+    let remaining = held
+        .values()
+        .filter(|assignment| !removed.contains(&assignment.id))
+        .map(|assignment| (assignment.role_id, assignment.scope_department_id))
+        .chain(planned.adds.iter().map(|(role, scope)| (role.id, *scope)));
+    if let Some(role_id) = scope_conflict(remaining, &planned) {
+        return Err(conflict(
+            &planned,
+            role_id,
+            RoleBatchFailureReason::ScopeConflict,
+        ));
     }
     Ok(planned)
+}
+
+fn conflict(planned: &Plan, role_id: Uuid, reason: RoleBatchFailureReason) -> RoleBatchFailure {
+    let scope = planned
+        .adds
+        .iter()
+        .find(|(role, _)| role.id == role_id)
+        .and_then(|(_, scope)| *scope);
+    Operation::Add { role_id, scope }.failed(AuthError::DbConflict, reason)
+}
+
+// The answer lists only what the caller could see on their own: everything with org-wide role
+// access, otherwise the assignments in departments where they may assign roles.
+async fn visible_assignments(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+    assignments: Vec<UserRoleAssignmentDto>,
+) -> Result<Vec<UserRoleAssignmentDto>, AuthError> {
+    let authz = AuthorizationService::new(db);
+    if authz
+        .holds_org_wide(actor_id, PERMISSION_ROLES_VIEW)
+        .await?
+        || authz
+            .holds_org_wide(actor_id, PERMISSION_ROLES_ASSIGN)
+            .await?
+    {
+        return Ok(assignments);
+    }
+    let mut allowed = HashMap::new();
+    for scope in unique(assignments.iter().filter_map(|a| a.scope_department_id)) {
+        let assigns = authz
+            .user_has_permission(
+                actor_id,
+                PERMISSION_ROLES_ASSIGN,
+                Some(scope),
+                PermissionScopeMode::RequireOrgWide,
+            )
+            .await?;
+        allowed.insert(scope, assigns);
+    }
+    Ok(assignments
+        .into_iter()
+        .filter(|assignment| {
+            assignment
+                .scope_department_id
+                .is_some_and(|scope| allowed.get(&scope).copied().unwrap_or_default())
+        })
+        .collect())
 }
 
 // A role is held either for all departments or for specific ones. Only roles this batch adds
@@ -387,8 +483,9 @@ pub async fn apply_role_batch(
     user_id: Uuid,
     request: UserRoleAssignmentBatchRequest,
 ) -> Result<UserRoleAssignmentBatchResponse, RoleBatchFailure> {
-    let planned = plan(db, actor_id, user_id, request).await?;
+    let checked = check(db, actor_id, user_id, request).await?;
     let txn = db.begin().await.map_err(db_error("batch transaction"))?;
+    let planned = settle(&txn, user_id, checked).await?;
     let now = Utc::now();
     let mut added = Vec::new();
     for (role, scope) in &planned.adds {
@@ -505,12 +602,9 @@ pub async fn apply_role_batch(
             .map(|assignment| (assignment.role_id, assignment.scope_department_id)),
         &planned,
     ) {
-        return Err(Operation::Add {
+        return Err(conflict(
+            &planned,
             role_id,
-            scope: None,
-        }
-        .failed(
-            AuthError::DbConflict,
             RoleBatchFailureReason::ChangedMeanwhile,
         ));
     }
@@ -520,7 +614,7 @@ pub async fn apply_role_batch(
         .await;
 
     Ok(UserRoleAssignmentBatchResponse {
-        assignments,
+        assignments: visible_assignments(db, actor_id, assignments).await?,
         added,
         removed: planned.removes.iter().map(|(a, _)| a.id).collect(),
     })

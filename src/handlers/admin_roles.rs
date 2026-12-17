@@ -682,7 +682,10 @@ pub async fn assign_role_to_user(
     description = "Adds then removes role assignments in one transaction: either every change is applied or none is. \
         An add the user already holds is a no-op. A role is held either for all departments or for specific departments; \
         a batch that would leave a role it adds held both ways is refused with `scope_conflict`. \
-        On failure `failed_operation` names the change that was refused.",
+        On failure `failed_operation` names the change that was refused. \
+        A batch with no changes or more than 100 is refused with 400. \
+        `assignments` lists every assignment for callers who can view or assign roles organisation-wide; \
+        a department-scoped admin sees only the assignments in departments they can assign roles in.",
     request_body = UserRoleAssignmentBatchRequest,
     params(
         ("user_id" = Uuid, Path, description = "User id")

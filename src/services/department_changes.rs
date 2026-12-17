@@ -164,6 +164,20 @@ async fn ensure_share_may_return(
     }
 }
 
+// Deleting a funded team hands its share back to its parent, and a top-level one leaves its
+// members without any limit, so it takes the same right as changing that budget.
+pub async fn ensure_budget_may_close(
+    txn: &DatabaseTransaction,
+    actor_id: Uuid,
+    department_id: Uuid,
+) -> Result<(), AuthError> {
+    let dept = load_department(txn, department_id).await?;
+    if dept.budget_allocated > Decimal::ZERO {
+        ensure_budget_change_allowed(txn, actor_id, dept.id, dept.parent_id).await?;
+    }
+    Ok(())
+}
+
 // Rights are checked again here because a concurrent move, waited for on the hierarchy lock, can
 // have put the department outside the actor's scope.
 async fn ensure_manageable(
@@ -272,8 +286,13 @@ pub async fn check_department_update(
     if req.budget_allocated.is_some() {
         ensure_allocation_covers_children(txn, dept.id, budget_allocated).await?;
     }
-    if parent_changed && let Some(parent_id) = parent_id {
+    if parent_changed && parent_id.is_some() {
         ensure_share_may_return(txn, actor_id, &dept).await?;
+    }
+    // Funding a team takes its spending out of its parent's shared part just as a move does.
+    if (parent_changed || budget_allocated != dept.budget_allocated)
+        && let Some(parent_id) = parent_id
+    {
         ensure_spending_may_leave(txn, actor_id, dept.id, parent_id, budget_allocated).await?;
     }
 

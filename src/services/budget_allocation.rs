@@ -376,6 +376,8 @@ struct BudgetSpending {
     distributed: Decimal,
     used: Decimal,
     used_by_tree: Decimal,
+    // What funded children spent beyond their own shares, added up child by child.
+    overspent: Decimal,
 }
 
 impl BudgetSpending {
@@ -385,6 +387,7 @@ impl BudgetSpending {
             self.distributed,
             self.used,
             self.used_by_tree,
+            self.overspent,
         )
     }
 }
@@ -399,26 +402,61 @@ async fn spending_of<C: ConnectionTrait>(
         .get(&id)
         .ok_or_else(|| sea_orm::DbErr::Custom("department budget not found".into()))?;
     let (start, end) = period_bounds(&node.period, now);
-    let distributed = nodes
-        .values()
-        .filter(|child| child.parent == Some(id))
-        .map(|child| child.allocated)
-        .sum();
-    let members = budget_spending_members(nodes, id);
+    let funded_children: Vec<(Uuid, Decimal)> = nodes
+        .iter()
+        .filter(|(_, child)| child.parent == Some(id) && child.allocated > Decimal::ZERO)
+        .map(|(&child, node)| (child, node.allocated))
+        .collect();
     let everyone = descend(nodes, id, |_| true);
-    let shares_whole_tree = members == everyone;
-    let used = sum_spending_cost(db, members, start, end).await?;
-    let used_by_tree = if shares_whole_tree {
-        used
-    } else {
-        sum_spending_cost(db, everyone, start, end).await?
+    let spend = spend_by_department(db, &everyone, start, end).await?;
+    let total = |departments: &HashSet<Uuid>| -> Decimal {
+        departments
+            .iter()
+            .filter_map(|department| spend.get(department))
+            .copied()
+            .sum()
     };
+    let overspent = funded_children
+        .iter()
+        .map(|&(child, allocated)| {
+            (total(&descend(nodes, child, |_| true)) - allocated).max(Decimal::ZERO)
+        })
+        .sum();
     Ok(BudgetSpending {
         allocated: node.allocated,
-        distributed,
-        used,
-        used_by_tree,
+        distributed: funded_children
+            .iter()
+            .map(|(_, allocated)| *allocated)
+            .sum(),
+        used: total(&budget_spending_members(nodes, id)),
+        used_by_tree: total(&everyone),
+        overspent,
     })
+}
+
+async fn spend_by_department<C: ConnectionTrait>(
+    db: &C,
+    departments: &HashSet<Uuid>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<HashMap<Uuid, Decimal>, sea_orm::DbErr> {
+    let rows: Vec<(Option<String>, Option<Decimal>)> = usage_logs::Entity::find()
+        .filter(usage_logs::Column::Department.is_in(departments.iter().map(Uuid::to_string)))
+        .filter(usage_logs::Column::Timestamp.gte(start))
+        .filter(usage_logs::Column::Timestamp.lt(end))
+        .select_only()
+        .column(usage_logs::Column::Department)
+        .column_as(Expr::col(usage_logs::Column::CostUsd).sum(), "sum_cost")
+        .group_by(usage_logs::Column::Department)
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(department, cost)| {
+            Some((department?.parse().ok()?, cost.unwrap_or(Decimal::ZERO)))
+        })
+        .collect())
 }
 
 async fn funds_of(
@@ -435,14 +473,16 @@ async fn funds_of(
     })
 }
 
-// What a child spends beyond its reserved share comes out of this department's own share.
+// What each child spends beyond its reserved share comes out of this department's own share;
+// another child's unspent share doesn't cover it. The whole tree never spends past the allocation.
 fn budget_left(
     allocated: Decimal,
     distributed: Decimal,
     used: Decimal,
     used_by_tree: Decimal,
+    overspent: Decimal,
 ) -> Decimal {
-    (allocated - distributed - used)
+    (allocated - distributed - used - overspent)
         .min(allocated - used_by_tree)
         .max(Decimal::ZERO)
 }
@@ -550,6 +590,11 @@ mod tests {
         }
     }
 
+    // What one funded child spent past its share, for cases with a single funded child.
+    fn one_child_overspent(distributed: i64, used: i64, used_by_tree: i64) -> Decimal {
+        Decimal::from((used_by_tree - used - distributed).max(0))
+    }
+
     // Each case is (distributed, used, used by the whole tree) of a budget of 100.
     #[test]
     fn a_move_is_refused_only_when_removed_spending_lifts_a_block() {
@@ -559,6 +604,7 @@ mod tests {
                 distributed: distributed.into(),
                 used: used.into(),
                 used_by_tree: used_by_tree.into(),
+                overspent: one_child_overspent(distributed, used, used_by_tree),
             };
             spending_removed_lifts_block(&spending(old), &spending(new))
         };
@@ -596,6 +642,7 @@ mod tests {
                 Decimal::from(distributed),
                 Decimal::from(used),
                 Decimal::from(used_by_tree),
+                one_child_overspent(distributed, used, used_by_tree),
             )
         };
         assert_eq!(left(20, 30, 40), Decimal::from(50));
@@ -603,6 +650,27 @@ mod tests {
         assert_eq!(left(20, 30, 65), Decimal::from(35));
         assert_eq!(left(20, 0, 100), Decimal::ZERO);
         assert_eq!(left(20, 0, 140), Decimal::ZERO);
+    }
+
+    #[test]
+    fn one_childs_unspent_share_does_not_cover_another_childs_overspend() {
+        // 100 split 40 and 40: one child spent nothing, the other 80, twice its share.
+        let left = budget_left(
+            Decimal::from(100),
+            Decimal::from(80),
+            Decimal::ZERO,
+            Decimal::from(80),
+            Decimal::from(40),
+        );
+        assert_eq!(left, Decimal::ZERO);
+        let within = budget_left(
+            Decimal::from(100),
+            Decimal::from(80),
+            Decimal::ZERO,
+            Decimal::from(30),
+            Decimal::ZERO,
+        );
+        assert_eq!(within, Decimal::from(20));
     }
 
     #[test]

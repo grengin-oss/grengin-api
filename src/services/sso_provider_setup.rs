@@ -31,15 +31,15 @@ use crate::{
         authorization::{AuthorizationService, PermissionScopeMode},
         grengin_grant::GrenginGrant,
         sso_provider_change::{LockedSsoProviders, ProviderChange},
-        sso_provider_health::{HealthInputs, forget_failures, load_health, provider_health},
+        sso_provider_health::{HealthInputs, load_health, provider_health},
         sso_provider_update::{
             ProxyModeChange, client_secret_preview, direct_update, disable_proxy_update,
             proxy_update,
         },
         sso_seed::EMPTY_VALUE,
         sso_validation::{
-            new_provider_redirect_url, normalize_allowed_domains, secret_destination_changed,
-            workspace_redirect_url,
+            new_provider_redirect_url, normalize_allowed_domains, resolve_redirect_url,
+            secret_destination_changed, workspace_redirect_url,
         },
     },
     state::SharedState,
@@ -281,7 +281,6 @@ pub async fn update_provider(
         req.use_pkce,
         req.link_by_verified_email,
     )?;
-    let new_credentials = brings_new_credentials(&model, &req);
     let active_model = if req.save_as_draft {
         draft_update(app_state, model, req)?
     } else {
@@ -302,9 +301,6 @@ pub async fn update_provider(
     locked
         .commit(app_state, ProviderChange::Replace(&updated_model))
         .await?;
-    if new_credentials {
-        forget_failures(&app_state.database, provider_id).await;
-    }
     let views = ProviderViews::load(app_state, true).await?;
     Ok(views.summary(app_state, updated_model))
 }
@@ -458,10 +454,16 @@ fn draft_update(
         Some(tenant_id) => given(Some(tenant_id)),
         None => model.tenant_id.clone(),
     };
-    let issuer_url = req
-        .issuer_url
-        .map(|issuer_url| normalize_issuer_url(&issuer_url))
-        .unwrap_or_else(|| model.issuer_url.clone());
+    // An issuer nobody entered follows the tenant: an Azure draft often gets its tenant later.
+    let follows_tenant = model.issuer_url.is_empty()
+        || default_issuer_url(&provider, model.tenant_id.as_deref()).as_ref()
+            == Some(&model.issuer_url);
+    let issuer_url = match req.issuer_url {
+        Some(issuer_url) => normalize_issuer_url(&issuer_url),
+        None if follows_tenant => default_issuer_url(&provider, tenant_id.as_deref())
+            .unwrap_or_else(|| model.issuer_url.clone()),
+        None => model.issuer_url.clone(),
+    };
     if !issuer_url.is_empty() {
         validate_issuer_url_for_provider(&provider, &issuer_url).map_err(|_| {
             AuthError::InvalidProvider {
@@ -469,11 +471,18 @@ fn draft_update(
             }
         })?;
     }
+    // Apple's callback can't be derived from the frontend, so the stored one stays.
     let redirect_url = if req.redirect_url.is_some() || req.frontend_hosted_url.is_some() {
-        new_provider_redirect_url(
+        let stored = if blank(&model.redirect_url) {
+            workspace_redirect_url(&provider)
+        } else {
+            model.redirect_url.clone()
+        };
+        resolve_redirect_url(
             &provider,
             given(req.redirect_url).as_ref(),
             given(req.frontend_hosted_url).as_ref(),
+            &stored,
         )?
     } else {
         model.redirect_url.clone()
@@ -589,19 +598,6 @@ fn ensure_complete_for_enabling(
     } else {
         Err(AuthError::SsoProviderSetupIncomplete { missing })
     }
-}
-
-fn brings_new_credentials(model: &sso_providers::Model, req: &SsoProviderUpdate) -> bool {
-    req.client_secret
-        .as_deref()
-        .is_some_and(|secret| !blank(secret))
-        || req
-            .client_id
-            .as_deref()
-            .is_some_and(|client_id| !blank(client_id) && client_id.trim() != model.client_id)
-        || req
-            .use_grengin_proxy
-            .is_some_and(|proxy| proxy != model.use_grengin_proxy)
 }
 
 struct SetupFields<'a> {
@@ -797,7 +793,7 @@ fn configuration_from_model(model: &sso_providers::Model) -> OidcProviderConfigu
     .unwrap_or_default()
 }
 
-fn default_issuer_url(provider: &str, tenant_id: Option<&str>) -> Option<String> {
+pub fn default_issuer_url(provider: &str, tenant_id: Option<&str>) -> Option<String> {
     match provider {
         "google" => Some("https://accounts.google.com".to_string()),
         "azure" => {

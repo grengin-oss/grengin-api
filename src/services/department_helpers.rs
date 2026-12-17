@@ -22,7 +22,7 @@ use crate::{
         department_access::{
             department_parent, ensure_member_release_to_parent_allowed, ensure_members_manageable,
         },
-        department_changes::settle_checks,
+        department_changes::{ensure_budget_may_close, settle_checks},
         permission_grants::{DepartmentScope, PermissionGrants, load_department_path},
         role_assignment::{
             check_user_unassignment, ensure_role_assignment_allowed,
@@ -429,6 +429,7 @@ async fn check_department_delete(
             Some(department_id),
         )
         .await?;
+    ensure_budget_may_close(txn, actor_id, department_id).await?;
     plan_member_release(txn, department_id, actor_id).await
 }
 

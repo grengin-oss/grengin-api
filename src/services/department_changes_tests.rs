@@ -604,3 +604,56 @@ async fn a_sub_departments_spending_covers_the_period_of_the_budget_it_spends() 
     assert_eq!(used(sharing), 0.0, "it spends the daily budget of Sales");
     org.remove().await;
 }
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn deleting_a_funded_team_needs_the_right_to_change_its_budget() {
+    let org = Organization::create().await;
+    let sales = org.add(org.owner, None, vec![]).await.unwrap();
+    org.fund(sales, 100.0, BudgetPeriod::Yearly).await;
+    let team = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    org.fund(team, 40.0, BudgetPeriod::Yearly).await;
+    let idle = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+
+    for id in [team, sales] {
+        assert!(matches!(
+            org.delete(org.mover, id).await,
+            Err(AuthError::PermissionDenied)
+        ));
+    }
+    assert_eq!(org.refusals(org.mover).await, 2);
+    assert_eq!(org.departments().await, 3);
+    org.delete(org.mover, idle)
+        .await
+        .expect("a team without a budget");
+    org.delete(org.owner, team)
+        .await
+        .expect("someone who may change the budget");
+    assert_eq!(org.budget(sales).await.budget_distributed, 0.0);
+    org.remove().await;
+}
+
+// Sales has 100: 50 reserved for APAC, which spent nothing, and a shared 50 that Sales (10) and a
+// team without a budget (40) used up. Funding that team with 1 leaves it 39 over its share, which
+// still comes out of Sales: APAC's unspent reserve doesn't cover it.
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn funding_a_team_cannot_reopen_its_parents_used_up_share() {
+    let org = Organization::create().await;
+    let sales = org.add(org.owner, None, vec![]).await.unwrap();
+    org.fund(sales, 100.0, BudgetPeriod::Yearly).await;
+    let apac = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    org.fund(apac, 50.0, BudgetPeriod::Yearly).await;
+    let team = org.add(org.owner, Some(sales), vec![]).await.unwrap();
+    org.spend(org.manager, sales, 10).await;
+    org.spend(org.member, team, 40).await;
+    assert_eq!(org.budget(sales).await.budget_available, 0.0);
+
+    org.fund(team, 1.0, BudgetPeriod::Yearly).await;
+    let budget = org.budget(sales).await;
+    assert_eq!(
+        (budget.budget_distributed, budget.budget_available),
+        (51.0, 0.0)
+    );
+    org.remove().await;
+}

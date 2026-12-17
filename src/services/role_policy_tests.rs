@@ -880,3 +880,123 @@ async fn a_batch_cannot_remove_every_super_admin() {
     assert!(matches!(error, AuthError::LastActiveSuperAdmin));
     w.fresh.remove().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_batch_tells_a_caller_nothing_about_users_they_may_not_change() {
+    let w = Workspace::create().await;
+    let empty = w.batch("lead", "hr", &[], &[]).await;
+    assert!(matches!(
+        empty.err().map(|failure| failure.error),
+        Some(AuthError::InvalidRequest { field: "add" })
+    ));
+
+    let sales = Some(w.sales);
+    let answer = |result: Result<UserRoleAssignmentBatchResponse, RoleBatchFailure>| {
+        let failure = result.err().expect("refused");
+        (
+            format!("{:?}", failure.error),
+            serde_json::to_value(&failure.operation).expect("operation"),
+        )
+    };
+    let unheld = answer(w.batch("lead", "hr", &[(ROLE_OBSERVER, sales)], &[]).await);
+    w.assign("owner", "hr", ROLE_OBSERVER, None)
+        .await
+        .expect("observer everywhere");
+    let held = answer(w.batch("lead", "hr", &[(ROLE_OBSERVER, sales)], &[]).await);
+    assert_eq!(held.0, "PermissionDenied");
+    assert_eq!(
+        unheld, held,
+        "the answer doesn't depend on what the user holds"
+    );
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_scoped_admin_sees_only_the_assignments_they_could_change() {
+    let w = Workspace::create().await;
+    w.fresh
+        .db
+        .execute_unprepared(
+            r#"INSERT INTO role_permissions ("roleId", "permissionId")
+                 SELECT r.id, p.id FROM roles r, permissions p
+                 WHERE r.name = 'Department Admin' AND p.domain = 'roles' AND p.action = 'assign'"#,
+        )
+        .await
+        .expect("department admins assign roles");
+    let sales_admin = [(ROLE_DEPARTMENT_ADMIN, Some(w.sales))];
+    let batch = w
+        .batch("lead", "member", &sales_admin, &[])
+        .await
+        .unwrap_or_else(|f| panic!("{:?}", f.error));
+    assert!(!batch.assignments.is_empty());
+    assert!(
+        batch
+            .assignments
+            .iter()
+            .all(|a| a.scope_department_id == Some(w.sales)),
+        "{:?}",
+        batch
+            .assignments
+            .iter()
+            .map(|a| (&a.role_name, a.scope_department_id))
+            .collect::<Vec<_>>()
+    );
+    let full = w
+        .batch("owner", "member", &sales_admin, &[])
+        .await
+        .unwrap_or_else(|f| panic!("{:?}", f.error));
+    assert_eq!(full.assignments.len(), w.held("member").await.len());
+    assert!(full.assignments.len() > batch.assignments.len());
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_batch_for_a_deleted_user_is_refused() {
+    let w = Workspace::create().await;
+    w.fresh
+        .db
+        .execute_unprepared("UPDATE users SET status = 'deleted' WHERE name = 'submember'")
+        .await
+        .expect("delete");
+    let result = w
+        .batch("owner", "submember", &[(ROLE_OBSERVER, None)], &[])
+        .await;
+    assert!(matches!(
+        result.err().map(|failure| failure.error),
+        Some(AuthError::ResourceNotFound)
+    ));
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn two_batches_at_once_cannot_both_mix_scopes() {
+    let w = Workspace::create().await;
+    let everywhere_add = [(ROLE_OBSERVER, None)];
+    let sales_add = [(ROLE_OBSERVER, Some(w.sales))];
+    for _ in 0..8 {
+        let (everywhere, sales) = tokio::join!(
+            w.batch("owner", "member", &everywhere_add, &[]),
+            w.batch("owner", "member", &sales_add, &[]),
+        );
+        assert!(
+            !(everywhere.is_ok() && sales.is_ok()),
+            "only one of the two may win"
+        );
+        let observers: Vec<_> = w
+            .held("member")
+            .await
+            .into_iter()
+            .filter(|(role, ..)| role == ROLE_OBSERVER)
+            .collect();
+        assert_eq!(observers.len(), 1, "{observers:?}");
+        let ids: Vec<Uuid> = observers.iter().map(|(.., id)| *id).collect();
+        w.batch("owner", "member", &[], &ids)
+            .await
+            .unwrap_or_else(|f| panic!("{:?}", f.error));
+    }
+    w.fresh.remove().await;
+}
