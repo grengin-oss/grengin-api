@@ -21,6 +21,7 @@ use crate::{
     },
     services::mcp_tools::mcp_server_short_id,
     services::{
+        connector_tokens::IssuedToken,
         mcp_client::{
             McpClientError, McpOAuthConfig, McpOAuthTokens, build_authorization_url, exchange_code,
             oauth_config_from_connection, refresh_token,
@@ -280,6 +281,8 @@ async fn upsert_connection_with<C: ConnectionTrait>(
             .exec(db)
             .await
             .map_err(|_| AppError::DbTimeout)?;
+        crate::services::connector_chat_tools::clear_chat_preference(db, user_id, server_id)
+            .await?;
     }
     if let Some(existing) = mcp_connections::Entity::find()
         .filter(mcp_connections::Column::UserId.eq(user_id))
@@ -335,6 +338,17 @@ pub async fn resolve_mcp_oauth_token(
     server_id: Uuid,
     client_url: Option<&str>,
 ) -> Result<Option<String>, AppError> {
+    Ok(resolve_issued_token(state, user_id, server_id, client_url)
+        .await?
+        .map(|issued| issued.secret))
+}
+
+pub async fn resolve_issued_token(
+    state: &SharedState,
+    user_id: Uuid,
+    server_id: Uuid,
+    client_url: Option<&str>,
+) -> Result<Option<IssuedToken>, AppError> {
     if let Some(token) = crate::services::connectors_helpers::resolve_mcp_connection_token(
         state, user_id, server_id, client_url,
     )
@@ -384,7 +398,7 @@ pub async fn resolve_mcp_oauth_token(
         {
             eprintln!("mcp oauth legacy token sealing error: {e:?}");
         }
-        return Ok(Some(access_token.secret().to_string()));
+        return Ok(Some(IssuedToken::direct(access_token.secret())));
     }
 
     let Some(refresh_token_value) = refresh_token_value else {
@@ -401,22 +415,95 @@ pub async fn resolve_mcp_oauth_token(
         .ok_or(AppError::ResourceNotFound)?;
 
     let oauth_config = build_oauth_config(&state, &server)?;
-    let refreshed = refresh_token(
+    let refreshed = match refresh_token(
         &oauth_config,
         refresh_token_value.secret(),
         server_token_client(&server, &oauth_config)?,
     )
     .await
-    .map_err(|e| {
-        eprintln!("mcp oauth refresh error: {e}");
-        AppError::ServiceTemporarilyUnavailable
-    })?;
+    {
+        Ok(refreshed) => refreshed,
+        Err(McpClientError::OAuthGrantRejected) => {
+            if forget_rejected_tokens(&state.database, &connection, false).await? {
+                return Ok(None);
+            }
+            // A reconnect replaced the refused sign-in meanwhile; the next call uses the new one.
+            return Err(AppError::ServiceTemporarilyUnavailable);
+        }
+        Err(e) => {
+            eprintln!("mcp oauth refresh error: {e}");
+            return Err(AppError::ServiceTemporarilyUnavailable);
+        }
+    };
 
     let refreshed = retain_refresh_token(refreshed, refresh_token_value.secret());
     let refreshed_access_token = refreshed.access_token.clone();
     let saved =
         store_refreshed_oauth_tokens(&state.database, app_key, &connection, refreshed).await?;
-    Ok(saved.then_some(refreshed_access_token))
+    Ok(saved.then(|| IssuedToken::direct(&refreshed_access_token)))
+}
+
+// The connection stays connected without a usable token, which reads as needs-reconnect. Keeping
+// the refresh token only expires the access token, so the next call renews it. Applies only to
+// the sign-in that failed: a reconnect or disconnect since it was read changes updatedAt.
+async fn forget_rejected_tokens<C: ConnectionTrait>(
+    db: &C,
+    expected: &mcp_connections::Model,
+    keep_refresh_token: bool,
+) -> Result<bool, AppError> {
+    let mut active = mcp_connections::ActiveModel {
+        expires_at: Set(keep_refresh_token.then(Utc::now)),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    };
+    if !keep_refresh_token {
+        active.access_token = Set(None);
+        active.refresh_token = Set(None);
+    }
+    let updated = mcp_connections::Entity::update_many()
+        .set(active)
+        .filter(mcp_connections::Column::Id.eq(expected.id))
+        .filter(mcp_connections::Column::Connected.eq(true))
+        .filter(mcp_connections::Column::UpdatedAt.eq(expected.updated_at))
+        .exec(db)
+        .await
+        .map_err(|e| {
+            eprintln!("mcp oauth rejected token update error: {e}");
+            AppError::DbTimeout
+        })?;
+    Ok(updated.rows_affected == 1)
+}
+
+pub async fn forget_rejected_access_token(
+    state: &SharedState,
+    user_id: Uuid,
+    server_id: Uuid,
+    rejected: &str,
+) -> Result<(), AppError> {
+    let _refresh_lock = state.mcp_refresh_locks.lock(user_id, server_id).await;
+    let Some(connection) = mcp_connections::Entity::find()
+        .filter(mcp_connections::Column::UserId.eq(user_id))
+        .filter(mcp_connections::Column::ServerId.eq(server_id))
+        .filter(mcp_connections::Column::Connected.eq(true))
+        .one(&state.database)
+        .await
+        .map_err(|e| {
+            eprintln!("mcp connection lookup error: {e}");
+            AppError::DbTimeout
+        })?
+    else {
+        return Ok(());
+    };
+    let app_key = &state.settings.auth.app_key;
+    // A token renewed or replaced since the call started is not the one the provider refused.
+    if open_stored_token(app_key, connection.access_token.as_deref())
+        .is_none_or(|current| current.secret() != rejected)
+    {
+        return Ok(());
+    }
+    let can_refresh = open_stored_token(app_key, connection.refresh_token.as_deref()).is_some();
+    forget_rejected_tokens(&state.database, &connection, can_refresh).await?;
+    Ok(())
 }
 
 fn retain_refresh_token(mut tokens: McpOAuthTokens, previous: &str) -> McpOAuthTokens {

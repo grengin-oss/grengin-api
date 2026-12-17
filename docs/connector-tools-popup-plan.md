@@ -1,70 +1,78 @@
-# Tools popup: working and needs-reconnect connectors (future plan)
+# Chat Tools popup: working and needs-reconnect connectors
 
-Status: not started. Blocked by ENGG-545 (design). Recorded on 2026-11-27 so the
-backend work can start once the design lands.
+Status: backend implemented. Frontend still to build against this contract.
 
-## Goal
+The chat Tools popup lists the user's working connectors, plus those that stopped
+working without the user disconnecting them, so the user knows when to reconnect.
 
-The chat Tools popup shows only the user's working connectors, plus those that
-stopped working without the user disconnecting them, so the user knows exactly
-when to reconnect.
+## Load the popup list
 
-## Requirements
+`GET /mcp-servers?chat_tools=true` returns only connectors whose
+`connection_state` is `connected` or `needs_reconnect`. It never returns:
 
-The frontend loads the user's popup list in one call. The list contains only:
+- connectors the user disconnected, even while the disconnect is still finishing;
+- connectors the user never connected, or whose first sign-in never finished;
+- connectors an admin disabled, removed or denied to the user.
 
-- connectors that are connected and working;
-- connectors that stopped working without the user disconnecting them.
+Each entry is the existing catalog entry; the popup needs these fields:
 
-It never contains:
+| Field | Meaning |
+| --- | --- |
+| `id` | Server id; send it in `selected_mcp_servers` when switched on |
+| `name`, `icon` | Display name and logo |
+| `connection_state` | `connected` (working) or `needs_reconnect` |
+| `enabled_in_chat` | The user's on/off choice for chats; `true` unless switched off |
 
-- connectors the user disconnected in Settings, even while that disconnect is
-  still finishing;
-- connectors the user never connected;
-- connectors an admin removed or disabled.
+Connectors that need no per-user sign-in (set up by an admin for everyone) are
+listed as `connected` while the admin's connection works.
 
-"Stopped working" means the user must sign in again to use it. A temporary
-problem (network error, provider briefly down) or a sign-in that renews itself
-automatically does not count.
+## Switch a connector on or off
 
-Each connector in the list gives:
+`PUT /mcp-servers/{server_id}/chat-preference` with `{"enabled_in_chat": false}`
+returns `{"server_id": "...", "enabled_in_chat": false}`. Unknown fields are
+rejected with 422. Any connector the list can show can be switched, including one
+the user reaches only through a tool-level grant; others return 404.
 
-- its display name and logo;
-- whether it is working or needs reconnecting;
-- whether the user has it switched on for chats.
+The choice is stored per user, so it is the same on every device and in every new
+chat. Connectors start switched on. Disconnecting forgets the choice, so a new
+connection starts switched on again. The backend does not filter chats by this
+choice: the frontend sends the switched-on ids in `selected_mcp_servers`.
 
-The on/off choice is saved per user and is the same on every device and in every
-new chat. New connections start switched on. After a successful reconnect the
-connector shows as working again. When the model tries to use a connector that
-needs reconnecting, the frontend gets a signal it can recognise, so it can show
-the in-chat reconnect prompt.
+## When a connector needs reconnecting
 
-## Done when
+`needs_reconnect` is stored only when the user must sign in again:
 
-- A connector the user disconnected never appears in the list.
-- A connector whose access the user removed at the provider (for example in
-  their Google account) appears as needs-reconnect.
-- A brief network or provider error does not make a connector appear as
-  needs-reconnect.
-- A connector whose sign-in renews automatically stays working.
-- Connectors an admin removed or disabled never appear.
-- The on/off choice persists across chats and devices.
-- A reconnected connector shows as working.
-- Using a needs-reconnect connector in chat gives a signal the frontend can
-  recognise.
+- the provider refused to renew the sign-in (`invalid_grant`), for example because
+  the user removed access in their Google account;
+- the provider or remote MCP server rejected the access token (HTTP 401) on a
+  connector call and the sign-in cannot renew itself;
+- the access token expired and there is no way to renew it.
 
-## Starting points in the code (to confirm when work starts)
+A network error, a timeout or a provider outage never sets it; the connector stays
+`connected` and the chat result reads "Connector unavailable, try again". A sign-in
+that renews itself stays `connected`, including after a 401 when a renewal is
+possible: the next use renews it.
 
-- Needs-reconnect today is only discovered during a chat call: the stream sends
-  `mcp_oauth_required` and the connector result summary reads
-  `Sign-in required` (see `docs/connector-console-api.md`, Tool Results). The
-  list needs a stored state instead, set only on a definite sign-in failure
-  (revoked grant or failed refresh), never on a network error or provider outage.
-- `connection_state` in `src/services/connector_console_helpers.rs` already
-  returns `NeedsReconnect`, but only from token presence and expiry: a grant
-  revoked at the provider still looks connected until a call fails. The broker
-  reports that failure as `connector_reconnect_required` (409) in
-  `src/services/connector_broker.rs`; persisting it is the missing piece. Check
-  that a user disconnect still in progress is not mistaken for it.
-- The per-user on/off choice needs its own persisted setting; nothing stores it
-  today.
+The state is learned when the connector is next used or renewed; nothing polls
+providers in the background. A failure only ever changes the sign-in that issued the
+refused token: if the user reconnected in the meantime, the new sign-in is kept.
+
+To reconnect, call `POST /mcp/connections/{server_id}/authorize` and open the
+returned `authorization_url` (the existing `startMcpAuthorization(serverId)` does
+this). For a connection that stopped working the backend revokes it and starts a
+new one with explicit consent, keeping the on/off choice; no disconnect call is
+needed. Once the sign-in completes the connector shows as `connected`.
+
+## Signal in chat
+
+When the model tries to use a connector that needs reconnecting, the chat stream
+sends this event once per connector per reply, and the tool round ends:
+
+```text
+event: mcp_reconnect_required
+data: {"text":"Reconnect Gmail to continue.","server_id":"...","server_name":"Gmail","tool_name":"search_threads","tool_call_id":"call_1"}
+```
+
+The tool result that follows has `status: "error"` and the summary
+`Sign-in required`. A connector the user never connected keeps the existing
+`mcp_oauth_required` event, which carries an `authorization_url`.

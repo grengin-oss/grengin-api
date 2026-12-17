@@ -51,7 +51,7 @@ use crate::dto::chat::{
     PaginatedConversations, SelectBranchRequest, TokenUsage,
 };
 use crate::dto::chat_shares::*;
-use crate::dto::chat_stream::{ChatInput, ChatStream};
+use crate::dto::chat_stream::{ChatInput, ChatStream, McpReconnectRequiredEvent};
 use crate::dto::common::{PaginationQuery, SortRule};
 use crate::dto::connector_console::*;
 use crate::dto::discovery::{
@@ -61,12 +61,12 @@ use crate::dto::discovery::{
 use crate::dto::files::{Attachment, File, FileResponse, FileUploadRequest};
 use crate::dto::mcp::{
     BulkToolAccessUpdate, BulkToolAccessUpdateResponse, McpAccessRule, McpAccessRuleInput,
-    McpAuthorize, McpCredentialRequest, McpDisconnect, McpEffectiveAccessResponse,
-    McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback, McpResolvedVia, McpServer,
-    McpServerAccessList, McpServerAccessUpdate, McpServerCatalogEntry, McpServerCatalogResponse,
-    McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult, McpTool, McpToolAccess,
-    McpToolAccessUpdate, McpToolExecution, McpToolSummary, McpTools, McpUserConnection,
-    McpUserConnections, PaginatedMcpServers, PaginatedMcpToolExecutions,
+    McpAuthorize, McpChatPreference, McpChatPreferenceUpdate, McpCredentialRequest, McpDisconnect,
+    McpEffectiveAccessResponse, McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback,
+    McpResolvedVia, McpServer, McpServerAccessList, McpServerAccessUpdate, McpServerCatalogEntry,
+    McpServerCatalogResponse, McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult,
+    McpTool, McpToolAccess, McpToolAccessUpdate, McpToolExecution, McpToolSummary, McpTools,
+    McpUserConnection, McpUserConnections, PaginatedMcpServers, PaginatedMcpToolExecutions,
 };
 use crate::dto::me::EffectivePermissionsResponse;
 use crate::dto::me::MeDepartmentUsersResponse;
@@ -262,6 +262,7 @@ use utoipa::OpenApi;
         me_prompts::submit_prompt_feedback,
         mcp::list_mcp_servers,
         mcp::list_public_mcp_servers,
+        mcp::update_mcp_chat_preference,
         mcp::create_mcp_server,
         mcp::get_mcp_server,
         mcp::update_mcp_server,
@@ -487,6 +488,9 @@ use utoipa::OpenApi;
             PaginatedMcpToolExecutions,
             McpServerCatalogEntry,
             McpServerCatalogResponse,
+            McpChatPreference,
+            McpChatPreferenceUpdate,
+            McpReconnectRequiredEvent,
             McpAccessRule,
             McpAccessRuleInput,
             McpServerAccessList,

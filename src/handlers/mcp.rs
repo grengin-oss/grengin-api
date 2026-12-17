@@ -23,12 +23,13 @@ use crate::{
     dto::mcp::{
         BulkToolAccessUpdate, BulkToolAccessUpdateResponse, ListExecutionsQuery,
         ListPublicMcpServersQuery, ListServersQuery, ListToolsQuery, McpAuthorize,
-        McpAuthorizeQuery, McpCredentialRequest, McpDisconnect, McpEffectiveAccessResponse,
-        McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback, McpOauthCallbackQuery,
-        McpServer, McpServerAccessList, McpServerAccessUpdate, McpServerCatalogResponse,
-        McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult, McpTool,
-        McpToolAccess, McpToolAccessUpdate, McpTools, McpUserConnection, McpUserConnections,
-        PaginatedMcpServers, PaginatedMcpToolExecutions,
+        McpAuthorizeQuery, McpChatPreference, McpChatPreferenceUpdate, McpCredentialRequest,
+        McpDisconnect, McpEffectiveAccessResponse, McpEffectiveServerAccess,
+        McpEffectiveToolAccess, McpOauthCallback, McpOauthCallbackQuery, McpServer,
+        McpServerAccessList, McpServerAccessUpdate, McpServerCatalogResponse, McpServerCreate,
+        McpServerTestResult, McpServerUpdate, McpSyncResult, McpTool, McpToolAccess,
+        McpToolAccessUpdate, McpTools, McpUserConnection, McpUserConnections, PaginatedMcpServers,
+        PaginatedMcpToolExecutions,
     },
     error::AppError,
     models::{
@@ -39,6 +40,7 @@ use crate::{
         mcp_tools,
     },
     services::authorization::{AuthorizationService, PermissionScopeMode},
+    services::connector_chat_tools::set_chat_preference,
     services::connector_console_helpers::*,
     services::connector_sign_ins::SignIns,
     services::mcp_access::{
@@ -114,10 +116,11 @@ pub async fn list_mcp_servers(
     get,
     path = "/mcp-servers",
     tag = "mcp",
-    description = "Enabled installed servers the caller may use, with only permitted enabled tools and their own connection state. Applies the same server/tool access rules as chat; explicit tool grants are preserved. No workspace roster, client secret or account token is returned. Responses are private, no-store.",
+    description = "Enabled installed servers the caller may use, with only permitted enabled tools, their own connection state and whether they switched each one on for chats (enabled_in_chat, default true). Applies the same server/tool access rules as chat; explicit tool grants are preserved. No workspace roster, client secret or account token is returned. Responses are private, no-store.",
     params(
         ("connected" = Option<bool>, Query, description = "Filter by connection status for the current user"),
-        ("transport_type" = Option<McpTransportType>, Query, description = "Filter by transport type")
+        ("transport_type" = Option<McpTransportType>, Query, description = "Filter by transport type"),
+        ("chat_tools" = Option<bool>, Query, description = "true: only the chat Tools list, i.e. connection_state connected or needs_reconnect. Never servers the user disconnected (even while the disconnect finishes), never connected, or that an admin disabled or removed. needs_reconnect is set only when the provider rejected the sign-in, never for network errors or outages.")
     ),
     responses(
         (status = 200, body = McpServerCatalogResponse)
@@ -129,6 +132,32 @@ pub async fn list_public_mcp_servers(
     Query(query): Query<ListPublicMcpServersQuery>,
 ) -> Result<Json<McpServerCatalogResponse>, AppError> {
     Ok(Json(list_catalog(&state, claims.user_id, query).await?))
+}
+
+#[utoipa::path(
+    put,
+    path = "/mcp-servers/{server_id}/chat-preference",
+    tag = "mcp",
+    description = "Switch an accessible server on or off for this user's chats. Saved per user, so it is the same on every device and in every new chat. Servers start switched on; disconnecting forgets the choice, so a new connection starts switched on again.",
+    params(("server_id" = Uuid, Path, description = "Installed MCP server UUID")),
+    request_body = McpChatPreferenceUpdate,
+    responses(
+        (status = 200, body = McpChatPreference),
+        (status = 401, description = "Sign-in required"),
+        (status = 404, description = "Disabled, removed or inaccessible server"),
+        (status = 422, description = "Invalid JSON fields"),
+        (status = 503, description = "Database unavailable")
+    )
+)]
+pub async fn update_mcp_chat_preference(
+    claims: Claims,
+    State(state): State<SharedState>,
+    Path(server_id): Path<Uuid>,
+    Json(request): Json<McpChatPreferenceUpdate>,
+) -> Result<Json<McpChatPreference>, AppError> {
+    Ok(Json(
+        set_chat_preference(&state, claims.user_id, server_id, request).await?,
+    ))
 }
 
 #[utoipa::path(

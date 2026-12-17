@@ -170,8 +170,11 @@ impl From<McpClientError> for ToolFailure {
                 (ToolCallState::Unreachable, None)
             }
             McpClientError::AccessDenied => (ToolCallState::Blocked, None),
-            McpClientError::OAuth(_) => (ToolCallState::NeedsInput, None),
+            McpClientError::OAuth(_) | McpClientError::OAuthGrantRejected => {
+                (ToolCallState::NeedsInput, None)
+            }
             McpClientError::App(_)
+            | McpClientError::SignInRejected
             | McpClientError::Rmcp(_)
             | McpClientError::OAuthConfig(_)
             | McpClientError::ToolArgs(_)

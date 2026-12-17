@@ -14,9 +14,10 @@ use crate::{
     error::AppError,
     models::{mcp_access_policies::McpPermission, mcp_connections, mcp_servers, mcp_tools},
     services::{
+        connector_chat_tools::{chat_preferences, in_chat_tools},
         connector_console_helpers::{catalog_connection_state, integration_metadata},
         connectors_helpers::cached_mcp_statuses,
-        mcp_tools::resolve_listing_access,
+        mcp_tools::{McpListingAccess, resolve_listing_access},
     },
     state::SharedState,
 };
@@ -24,6 +25,41 @@ use crate::{
 fn database_error(error: DbErr) -> AppError {
     eprintln!("mcp catalog database error: {error}");
     AppError::DbTimeout
+}
+
+// Explicit per-tool grants keep a server usable even when the server default denies access.
+fn listed(access: &McpListingAccess, server: Uuid) -> bool {
+    access
+        .server_access
+        .get(&server)
+        .is_some_and(|resolved| resolved.permission != McpPermission::Denied)
+        || access.tools.iter().any(|tool| tool.server_id == server)
+}
+
+// A server the catalog lists for this user, by the same rule as the listing.
+pub async fn listed_server(
+    state: &SharedState,
+    user_id: Uuid,
+    server_id: Uuid,
+) -> Result<mcp_servers::Model, AppError> {
+    let server = mcp_servers::Entity::find_by_id(server_id)
+        .filter(mcp_servers::Column::Enabled.eq(true))
+        .one(&state.database)
+        .await
+        .map_err(database_error)?
+        .ok_or(AppError::ResourceNotFound)?;
+    let tools = mcp_tools::Entity::find()
+        .filter(mcp_tools::Column::ServerId.eq(server_id))
+        .filter(mcp_tools::Column::Enabled.eq(true))
+        .all(&state.database)
+        .await
+        .map_err(database_error)?;
+    let servers = [server];
+    let access = resolve_listing_access(&state.database, user_id, &servers, tools).await?;
+    let [server] = servers;
+    listed(&access, server_id)
+        .then_some(server)
+        .ok_or(AppError::ResourceNotFound)
 }
 
 pub async fn list_catalog(
@@ -55,27 +91,19 @@ pub async fn list_catalog(
         .map_err(database_error)?;
     let access = resolve_listing_access(&state.database, user_id, &servers, tools).await?;
     let mut tools_by_server: HashMap<Uuid, Vec<McpToolSummary>> = HashMap::new();
-    for tool in access.tools {
+    for tool in access.tools.iter() {
         tools_by_server
             .entry(tool.server_id)
             .or_default()
             .push(McpToolSummary {
-                name: tool.name,
-                description: tool.description,
+                name: tool.name.clone(),
+                description: tool.description.clone(),
             });
     }
-    let mut allowed_servers = Vec::new();
-    for server in servers {
-        // Explicit per-tool grants remain usable even when the server default denies access.
-        if access
-            .server_access
-            .get(&server.id)
-            .is_some_and(|resolved| resolved.permission != McpPermission::Denied)
-            || tools_by_server.contains_key(&server.id)
-        {
-            allowed_servers.push(server);
-        }
-    }
+    let allowed_servers: Vec<_> = servers
+        .into_iter()
+        .filter(|server| listed(&access, server.id))
+        .collect();
     if allowed_servers.is_empty() {
         return Ok(McpServerCatalogResponse {
             servers: Vec::new(),
@@ -90,6 +118,7 @@ pub async fn list_catalog(
     let mut connections_by_server: HashMap<_, _> =
         connections.into_iter().map(|c| (c.server_id, c)).collect();
     let broker_statuses = cached_mcp_statuses(state, user_id).await?;
+    let preferences = chat_preferences(state, user_id).await?;
     let now = Utc::now();
     let mut response = Vec::with_capacity(allowed_servers.len());
     for server in allowed_servers {
@@ -103,7 +132,9 @@ pub async fn list_catalog(
         );
         let connected =
             connection_state == crate::dto::connector_console::ConnectorConnectionState::Connected;
-        if query.connected.is_some_and(|filter| filter != connected) {
+        if query.connected.is_some_and(|filter| filter != connected)
+            || (query.chat_tools == Some(true) && !in_chat_tools(connection_state))
+        {
             continue;
         }
         let mut tools = tools_by_server.remove(&server.id).unwrap_or_default();
@@ -118,6 +149,7 @@ pub async fn list_catalog(
             connected,
             integration,
             connection_state,
+            enabled_in_chat: preferences.get(&server.id).copied().unwrap_or(true),
         });
     }
     Ok(McpServerCatalogResponse { servers: response })

@@ -350,9 +350,17 @@ try{
   check('failed refresh persistence disables actual backend use while retaining the revocation grant',
     [failedRefresh.status,failedRefresh.revocation_pending,sql(`SELECT "encryptedGrant" IS NOT NULL FROM connectors WHERE id=${quote(rotated.id)}`)],['failed',true,'t']);
   sqlite.exec('DROP TRIGGER reject_http_refresh_audit');revocationAvailable=true;
-  await expect('POST',`/connectors/${rotated.id}/disconnect`,{},200);
+  sql(`INSERT INTO user_connector_preferences("userId","serverId","enabledInChat") VALUES (${quote(user)},${quote(created.id)},false)`);
+  const signInAgain=(await expect('POST','/connectors/github/connect',payload,200)).json();
+  check('signing in again replaces a connection that stopped working with a fresh one',
+    [signInAgain.id!==rotated.id,signInAgain.status,Boolean(signInAgain.authorization_url),sql(`SELECT count(*) FROM connectors WHERE id=${quote(rotated.id)}`)],[true,'pending',true,'0']);
   check('cleanup after a failed refresh reaches the rotated credential instead of the spent grant',
-    [revokedTokens.includes('ROTATED_HTTP_REFRESH'),sql(`SELECT count(*) FROM connectors WHERE id=${quote(rotated.id)}`)],[true,'0']);
+    revokedTokens.includes('ROTATED_HTTP_REFRESH'),true);
+  check('replacing a stopped connection keeps the chat on/off choice',
+    sql(`SELECT "enabledInChat" FROM user_connector_preferences WHERE "userId"=${quote(user)} AND "serverId"=${quote(created.id)}`),'f');
+  await expect('POST',`/connectors/${signInAgain.id}/disconnect`,{},200);
+  check('disconnecting forgets the chat on/off choice',
+    sql(`SELECT count(*) FROM user_connector_preferences WHERE "userId"=${quote(user)}`),'0');
   tokenReply=undefined;
   console.log(`Connector end-to-end suite: ${passed} checks passed; ${modelCalls} fixture model requests; no paid provider calls.`);
 }catch(error){
