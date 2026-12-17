@@ -47,6 +47,7 @@ pub mod role_prompts;
 pub mod roles;
 pub mod skill_knowledge;
 pub mod skills;
+pub mod sso_provider_health;
 pub mod sso_providers;
 pub mod usage_logs;
 pub mod usage_summary_daily;

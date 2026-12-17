@@ -4,28 +4,24 @@
 use crate::{
     auth::{
         claims::Claims,
-        encryption::encrypt_key,
         error::{AuthError, Error},
-        permissions::{PERMISSION_SSO_PROVIDERS_MANAGE, PERMISSION_SSO_PROVIDERS_VIEW},
-        provider_config::{
-            OidcProviderConfiguration, normalize_provider_slug, validate_issuer_url_for_provider,
-            validate_redirect_url_for_provider,
-        },
-        sso_provider::is_editable,
+        permissions::PERMISSION_SSO_PROVIDERS_MANAGE,
     },
     dto::admin_sso_providers::{
-        EditableField, GrenginProxySetupRequest, GrenginProxySetupValidationRequest, SsoProvider,
-        SsoProviderCreate, SsoProviderEditable, SsoProviderUpdate, SsoProviderValidationRequest,
+        GrenginProxySetupRequest, GrenginProxySetupValidationRequest, SsoCallbackUrl,
+        SsoCallbackUrlQuery, SsoProvider, SsoProviderCatalog, SsoProviderCreate,
+        SsoProviderEditable, SsoProviderUpdate, SsoProviderValidationRequest,
         SsoProviderValidationResponse,
     },
     models::sso_providers,
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
         sso_provider_change::{LockedSsoProviders, ProviderChange},
-        sso_provider_update::{
-            GrenginProxySettings, ProxyModeChange, client_secret_preview, direct_update,
-            disable_proxy_update, proxy_update,
+        sso_provider_setup::{
+            callback_url, create_provider, fold_setup_options, list_providers, provider_catalog,
+            provider_detail, update_provider,
         },
+        sso_provider_update::GrenginProxySettings,
         sso_validation::{
             build_draft_config, issue_validation_token, issue_validation_token_for_hash,
             validate_grengin_proxy, validate_sso_draft, validate_validation_token,
@@ -35,47 +31,12 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 use chrono::Utc;
 use reqwest::StatusCode;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter,
-};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, IntoActiveModel};
 use uuid::Uuid;
-
-fn configuration_from_model(model: &sso_providers::Model) -> OidcProviderConfiguration {
-    OidcProviderConfiguration::from_value_for_provider(
-        model.configuration.as_ref(),
-        &model.provider,
-    )
-    .unwrap_or_default()
-}
-
-fn provider_response(
-    app_state: &SharedState,
-    model: sso_providers::Model,
-    manages: bool,
-) -> SsoProvider {
-    let configuration = configuration_from_model(&model);
-    SsoProvider {
-        id: model.id,
-        redirect_url: model.redirect_url,
-        provider: model.provider,
-        name: model.name,
-        client_id: model.client_id,
-        client_secret: client_secret_preview(app_state, model.client_secret, manages),
-        issuer_url: model.issuer_url,
-        tenant_id: model.tenant_id,
-        allowed_domains: model.allowed_domains,
-        is_enabled: model.is_enabled,
-        use_grengin_proxy: model.use_grengin_proxy,
-        jit_provisioning: model.jit_provisioning,
-        configuration,
-        created_at: model.created_at,
-        updated_at: model.updated_at,
-    }
-}
 
 fn require_validation_token(token: Option<&str>) -> Result<&str, AuthError> {
     token
@@ -99,31 +60,8 @@ pub async fn get_sso_providers(
     claims: Claims,
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<Vec<SsoProvider>>), AuthError> {
-    let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_SSO_PROVIDERS_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            None,
-        )
-        .await?;
-    let manages = authz
-        .holds_org_wide(claims.user_id, PERMISSION_SSO_PROVIDERS_MANAGE)
-        .await?;
-    let models = sso_providers::Entity::find()
-        .all(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("Db get all error: {:?}", e);
-            AuthError::DbTimeout
-        })?;
-    let response = models
-        .into_iter()
-        .map(|model| provider_response(&app_state, model, manages))
-        .collect();
-    Ok((StatusCode::OK, Json(response)))
+    let providers = list_providers(&app_state, claims.user_id).await?;
+    Ok((StatusCode::OK, Json(providers)))
 }
 
 #[utoipa::path(
@@ -131,11 +69,12 @@ pub async fn get_sso_providers(
     path = "/admin/sso-providers",
     tag = "admin",
     request_body = SsoProviderCreate,
+    description = "Creates a disabled provider. Without `save_as_draft` every setup field is required (6405 names the missing ones); with it, whatever was sent is saved as a draft. `redirect_url` defaults to the callback under `frontend_hosted_url` or the workspace address; a discovery URL in `issuer_url` is reduced to its issuer.",
     responses(
         (status = 201, body = SsoProvider),
         (status = 400, content_type = "application/json", body = Error, description = "Invalid provider configuration"),
         (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token"),
-        (status = 409, content_type = "application/json", body = Error, description = "Provider slug already exists"),
+        (status = 409, content_type = "application/json", body = Error, description = "Provider slug already exists, or setup incomplete without `save_as_draft` (code=6405)"),
     )
 )]
 pub async fn create_sso_provider(
@@ -143,100 +82,8 @@ pub async fn create_sso_provider(
     State(app_state): State<SharedState>,
     Json(req): Json<SsoProviderCreate>,
 ) -> Result<(StatusCode, Json<SsoProvider>), AuthError> {
-    let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_SSO_PROVIDERS_MANAGE,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            None,
-        )
-        .await?;
-
-    let provider =
-        normalize_provider_slug(&req.provider).map_err(|_| AuthError::InvalidProvider {
-            provider: Some(req.provider.clone()),
-        })?;
-    validate_issuer_url_for_provider(&provider, &req.issuer_url).map_err(|_| {
-        AuthError::InvalidProvider {
-            provider: Some(provider.clone()),
-        }
-    })?;
-    validate_redirect_url_for_provider(&provider, &req.redirect_url).map_err(|_| {
-        AuthError::InvalidRedirectUri {
-            redirect_uri: Some(req.redirect_url.clone()),
-        }
-    })?;
-    req.configuration
-        .validate_for_provider(&provider)
-        .map_err(|_| AuthError::InvalidProvider {
-            provider: Some(provider.clone()),
-        })?;
-
-    let exists = sso_providers::Entity::find()
-        .filter(sso_providers::Column::Provider.eq(&provider))
-        .one(&app_state.database)
-        .await
-        .map_err(|_| AuthError::DbTimeout)?
-        .is_some();
-    if exists {
-        return Err(AuthError::DbConflict);
-    }
-
-    let mut allowed_domains = req
-        .allowed_domains
-        .into_iter()
-        .map(|domain| domain.trim().trim_start_matches('@').to_ascii_lowercase())
-        .filter(|domain| !domain.is_empty())
-        .collect::<Vec<_>>();
-    allowed_domains.sort();
-    allowed_domains.dedup();
-    let now = Utc::now();
-    let model = sso_providers::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        provider: Set(provider.clone()),
-        name: Set(req.name.trim().to_string()),
-        tenant_id: Set(req.tenant_id),
-        client_id: Set(req.client_id.trim().to_string()),
-        client_secret: Set(encrypt_key(
-            &app_state.settings.auth.app_key,
-            req.client_secret.trim().as_bytes(),
-        )
-        .map_err(|_| AuthError::ServiceTemporarilyUnavailable)?),
-        issuer_url: Set(req.issuer_url),
-        redirect_url: Set(req.redirect_url),
-        allowed_domains: Set(allowed_domains),
-        is_enabled: Set(false),
-        is_default: Set(false),
-        use_grengin_proxy: Set(false),
-        jit_provisioning: Set(req.jit_provisioning),
-        configuration: Set(Some(
-            serde_json::to_value(req.configuration)
-                .map_err(|_| AuthError::InvalidCallbackParameters)?,
-        )),
-        created_at: Set(now),
-        updated_at: Set(now),
-        bootstrapped_at: Set(Some(now)),
-    }
-    .insert(&app_state.database)
-    .await
-    .map_err(|error| {
-        eprintln!("DB insert SSO provider error: {error:?}");
-        AuthError::DbConflict
-    })?;
-
-    app_state
-        .refresh_oidc_client(&provider)
-        .await
-        .map_err(|error| {
-            eprintln!("OIDC provider cache refresh failed: {error:?}");
-            AuthError::ServiceTemporarilyUnavailable
-        })?;
-    Ok((
-        StatusCode::CREATED,
-        Json(provider_response(&app_state, model, true)),
-    ))
+    let provider = create_provider(&app_state, claims.user_id, req).await?;
+    Ok((StatusCode::CREATED, Json(provider)))
 }
 
 #[utoipa::path(
@@ -255,71 +102,8 @@ pub async fn get_sso_provider_by_id(
     Path(provider_id): Path<Uuid>,
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<SsoProviderEditable>), AuthError> {
-    let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_SSO_PROVIDERS_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            Some(provider_id),
-        )
-        .await?;
-    let manages = authz
-        .holds_org_wide(claims.user_id, PERMISSION_SSO_PROVIDERS_MANAGE)
-        .await?;
-    let model = sso_providers::Entity::find_by_id(provider_id)
-        .one(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("Db get all error: {}", e);
-            AuthError::DbTimeout
-        })?;
-    let response = model
-        .map(|model| {
-            let editable = is_editable(&model.provider);
-            let configuration = configuration_from_model(&model);
-            SsoProviderEditable {
-                id: model.id,
-                provider: EditableField {
-                    editable,
-                    value: model.provider,
-                },
-                name: EditableField {
-                    editable,
-                    value: model.name,
-                },
-                tenant_id: model.tenant_id.map(|t_id| EditableField {
-                    editable: !model.use_grengin_proxy,
-                    value: t_id,
-                }),
-                redirect_url: EditableField {
-                    editable,
-                    value: model.redirect_url,
-                },
-                client_id: EditableField {
-                    editable: true,
-                    value: model.client_id,
-                },
-                client_secret: Some(EditableField {
-                    editable: true,
-                    value: client_secret_preview(&app_state, model.client_secret, manages),
-                }),
-                issuer_url: EditableField {
-                    editable,
-                    value: model.issuer_url,
-                },
-                allowed_domains: model.allowed_domains,
-                is_enabled: model.is_enabled,
-                use_grengin_proxy: model.use_grengin_proxy,
-                jit_provisioning: model.jit_provisioning,
-                configuration,
-                created_at: model.created_at,
-                updated_at: model.updated_at,
-            }
-        })
-        .ok_or(AuthError::ResourceNotFound)?;
-    Ok((StatusCode::OK, Json(response)))
+    let provider = provider_detail(&app_state, claims.user_id, provider_id).await?;
+    Ok((StatusCode::OK, Json(provider)))
 }
 
 #[utoipa::path(
@@ -337,7 +121,7 @@ pub async fn validate_sso_provider_by_id(
     claims: Claims,
     Path(provider_id): Path<Uuid>,
     State(app_state): State<SharedState>,
-    Json(req): Json<SsoProviderValidationRequest>,
+    Json(mut req): Json<SsoProviderValidationRequest>,
 ) -> Result<(StatusCode, Json<SsoProviderValidationResponse>), AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
     authz
@@ -357,6 +141,13 @@ pub async fn validate_sso_provider_by_id(
             AuthError::DbTimeout
         })?
         .ok_or(AuthError::DbNotFound)?;
+    fold_setup_options(
+        &model,
+        req.provider.as_ref(),
+        &mut req.configuration,
+        req.use_pkce,
+        req.link_by_verified_email,
+    )?;
 
     let draft = build_draft_config(
         &app_state,
@@ -446,12 +237,12 @@ pub async fn delete_sso_provider_by_id(
     put,
     path = "/admin/sso-providers/{provider_id}",
     tag = "admin",
-    description = "Updates a provider. `use_grengin_proxy: true` puts Google or Azure on the Grengin SSO proxy (no validation token; the proxy is checked server-side). `use_grengin_proxy: false` takes it off: with a new `client_id` and `client_secret` (plus a validation token) it signs in directly, otherwise it is disabled and its credentials cleared. Omitting the field keeps the current mode.",
+    description = "Updates a provider. `save_as_draft: true` saves the fields sent without validation or a validation token; the provider must be disabled, stays disabled, and can't change slug or proxy mode. Enabling a provider whose setup is incomplete fails with 6405 naming the missing fields. `use_pkce` and `link_by_verified_email` set the matching parts of `configuration`. `use_grengin_proxy: true` puts Google or Azure on the Grengin SSO proxy (no validation token; the proxy is checked server-side). `use_grengin_proxy: false` takes it off: with a new `client_id` and `client_secret` (plus a validation token) it signs in directly, otherwise it is disabled and its credentials cleared. Omitting the field keeps the current mode.",
     responses(
        (status = 200, body = SsoProvider),
        (status = 400, content_type = "application/json", body = Error, description = "Proxy requested for a provider other than Google or Azure (code=6200), or a field that conflicts with the requested mode (code=6307, `field` names it)"),
        (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token (code=6103)"),
-       (status = 409, content_type = "application/json", body = Error, description = "Change would leave no administrator able to sign in (code=6403)"),
+       (status = 409, content_type = "application/json", body = Error, description = "Change would leave no administrator able to sign in, or no working sign-in method at all (code=6403); or enabling a provider whose setup is incomplete (code=6405, `fields` lists what is missing)"),
        (status = 404, content_type = "application/json", body = Error, description = "Sso Provider not found (code=5003)"),
        (status = 503, content_type = "application/json", body = Error, description = "DB timeout/unavailable (code=5001/5000), or the Grengin SSO proxy could not be verified (code=6000)"),
     )
@@ -462,38 +253,48 @@ pub async fn update_sso_provider_by_id(
     State(app_state): State<SharedState>,
     Json(req): Json<SsoProviderUpdate>,
 ) -> Result<(StatusCode, Json<SsoProvider>), AuthError> {
-    let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_SSO_PROVIDERS_MANAGE,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            Some(provider_id),
-        )
-        .await?;
-    let locked = LockedSsoProviders::lock(&app_state).await?;
-    let model = locked.find(provider_id).ok_or(AuthError::DbNotFound)?;
-    let change = ProxyModeChange::for_update(&model, &req)?;
-    let active_model = match change {
-        ProxyModeChange::Proxy => proxy_update(&app_state, model, req).await?,
-        ProxyModeChange::Disable => disable_proxy_update(model, req)?,
-        ProxyModeChange::StayDirect | ProxyModeChange::LeaveForDirect => {
-            direct_update(&app_state, claims.user_id, provider_id, model, req, change)?
-        }
-    };
-    let updated_model = active_model
-        .update(locked.transaction())
-        .await
-        .map_err(|e| {
-            eprintln!("Db update error {:?}", e);
-            AuthError::DbTimeout
-        })?;
-    locked
-        .commit(&app_state, ProviderChange::Replace(&updated_model))
-        .await?;
-    let response = provider_response(&app_state, updated_model, true);
-    Ok((StatusCode::OK, Json(response)))
+    let provider = update_provider(&app_state, claims.user_id, provider_id, req).await?;
+    Ok((StatusCode::OK, Json(provider)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/sso-providers/catalog",
+    tag = "admin",
+    description = "Providers the Authentication page offers, grouped `via_grengin` (the Grengin SSO proxy) and `direct` (the workspace's own app), with the workspace's `deployment_type` and whether the proxy is available. `provider_id` names the saved provider an entry edits.",
+    responses(
+       (status = 200, body = SsoProviderCatalog),
+       (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token (code=6103)"),
+       (status = 503, content_type = "application/json", body = Error, description = "DB timeout/unavailable (code=5001/5000)"),
+    )
+)]
+pub async fn get_sso_provider_catalog(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+) -> Result<(StatusCode, Json<SsoProviderCatalog>), AuthError> {
+    let catalog = provider_catalog(&app_state, claims.user_id).await?;
+    Ok((StatusCode::OK, Json(catalog)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/sso-providers/callback-url",
+    tag = "admin",
+    params(SsoCallbackUrlQuery),
+    description = "The redirect URL to register with the identity provider before the Grengin provider exists. `frontend_hosted_url` gives the web app's address; without it the workspace address is used.",
+    responses(
+       (status = 200, body = SsoCallbackUrl),
+       (status = 400, content_type = "application/json", body = Error, description = "Invalid provider slug (code=6200) or frontend address"),
+       (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token (code=6103)"),
+    )
+)]
+pub async fn get_sso_callback_url(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+    Query(query): Query<SsoCallbackUrlQuery>,
+) -> Result<(StatusCode, Json<SsoCallbackUrl>), AuthError> {
+    let callback = callback_url(&app_state, claims.user_id, query).await?;
+    Ok((StatusCode::OK, Json(callback)))
 }
 
 // ─── Grengin SSO Proxy ────────────────────────────────────────────────────────

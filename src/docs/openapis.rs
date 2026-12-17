@@ -29,7 +29,9 @@ use crate::dto::admin_roles::{
     UserRoleAssignmentDto, UserRoleAssignmentInput, UserRoleAssignmentsResponse,
 };
 use crate::dto::admin_sso_providers::{
-    GrenginProxySetupRequest, GrenginProxySetupValidationRequest, SsoProvider, SsoProviderUpdate,
+    DeploymentType, GrenginProxySetupRequest, GrenginProxySetupValidationRequest, SsoCallbackUrl,
+    SsoHealthReason, SsoHealthStatus, SsoProvider, SsoProviderCatalog, SsoProviderCatalogEntry,
+    SsoProviderCreate, SsoProviderGroup, SsoProviderHealth, SsoProviderStatus, SsoProviderUpdate,
     SsoProviderValidationRequest, SsoProviderValidationResponse,
 };
 use crate::dto::admin_user::{PaginatedUsers, User, UserCreate, UserPatchRequest, UserUpdate};
@@ -197,6 +199,8 @@ use utoipa::OpenApi;
         admin_sso_provider::quick_setup_grengin_proxy,
         admin_sso_provider::update_sso_provider_by_id,
         admin_sso_provider::delete_sso_provider_by_id,
+        admin_sso_provider::get_sso_provider_catalog,
+        admin_sso_provider::get_sso_callback_url,
         file::get_file_by_id,
         file::get_files,
         file::delete_file_by_id,
@@ -389,7 +393,17 @@ use utoipa::OpenApi;
             AiModel,
             AiModelCapabilities,
             SsoProvider,
+            SsoProviderCreate,
             SsoProviderUpdate,
+            SsoProviderStatus,
+            SsoProviderHealth,
+            SsoHealthStatus,
+            SsoHealthReason,
+            SsoProviderCatalog,
+            SsoProviderCatalogEntry,
+            SsoProviderGroup,
+            DeploymentType,
+            SsoCallbackUrl,
             SsoProviderValidationRequest,
             SsoProviderValidationResponse,
             GrenginProxySetupValidationRequest,

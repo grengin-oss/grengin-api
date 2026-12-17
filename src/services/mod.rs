@@ -117,6 +117,10 @@ pub mod skill_access;
 pub mod skills_helpers;
 pub mod sso_egress;
 pub mod sso_provider_change;
+pub mod sso_provider_health;
+pub mod sso_provider_setup;
+#[cfg(test)]
+mod sso_provider_setup_tests;
 pub mod sso_provider_update;
 #[cfg(test)]
 mod sso_proxy_tests;

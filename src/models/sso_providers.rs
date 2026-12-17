@@ -29,6 +29,8 @@ pub struct Model {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub bootstrapped_at: Option<DateTime<Utc>>,
+    // Entered by an admin: providers don't report when a client secret expires.
+    pub client_secret_expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

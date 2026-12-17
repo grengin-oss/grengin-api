@@ -10,7 +10,7 @@ use crate::{
         sso_validation::{
             build_draft_config, config_hash, grengin_proxy_config_hash, has_sensitive_changes,
             leaves_grengin_proxy, normalize_allowed_domains, validate_grengin_proxy,
-            validate_validation_token,
+            validate_validation_token, workspace_redirect_url,
         },
     },
     state::{HIDDEN_SECRET, SharedState},
@@ -50,13 +50,7 @@ impl GrenginProxySettings {
                 provider: Some(model.provider.clone()),
             });
         }
-        let app_redirect_url =
-            std::env::var("REDIRECT_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
-        let proxy_redirect_url = format!(
-            "{}/auth/{}/callback",
-            app_redirect_url.trim_end_matches('/'),
-            model.provider
-        );
+        let proxy_redirect_url = workspace_redirect_url(&model.provider);
         let parsed =
             Url::parse(&proxy_redirect_url).map_err(|_| AuthError::InvalidRedirectUri {
                 redirect_uri: Some(proxy_redirect_url.clone()),
@@ -257,6 +251,12 @@ pub fn direct_update(
     if req.tenant_id.is_some() {
         active_model.tenant_id = Set(draft.tenant_id.clone());
     }
+    // A stored expiry date belongs to the secret it was entered with.
+    match req.client_secret_expires_at {
+        Some(expires_at) => active_model.client_secret_expires_at = Set(expires_at),
+        None if req.client_secret.is_some() => active_model.client_secret_expires_at = Set(None),
+        None => {}
+    }
     if let Some(client_secret) = req.client_secret {
         active_model.client_secret = Set(encrypt_key(
             &app_state.settings.auth.app_key,
@@ -354,6 +354,8 @@ fn ensure_no_direct_settings(
         Some("frontend_hosted_url")
     } else if req.configuration.is_some() {
         Some("configuration")
+    } else if req.client_secret_expires_at.flatten().is_some() {
+        Some("client_secret_expires_at")
     } else {
         None
     };
@@ -392,6 +394,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             bootstrapped_at: Some(now),
+            client_secret_expires_at: None,
         }
     }
 

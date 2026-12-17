@@ -203,6 +203,10 @@ async fn ensure_sso_change_keeps_admin_login<C: ConnectionTrait>(
         .into_iter()
         .filter(|path| working_after.contains(&path.provider))
         .collect::<Vec<_>>();
+    // SSO is the only way in: the last working method stays even if no admin has used it yet.
+    if after_paths.is_empty() {
+        return Err(AuthError::SsoProviderLockoutPrevented);
+    }
     let holders = AuthorizationService::new(db)
         .org_wide_permission_holders(PERMISSION_SSO_PROVIDERS_MANAGE)
         .await?;
@@ -754,12 +758,24 @@ mod tests {
             ensure_sso_change_keeps_admin_login(
                 &db,
                 &providers,
-                ProviderChange::Remove(first_provider.id),
+                ProviderChange::Replace(&second_off),
                 &loaded(&[&first])
             )
             .await
             .is_ok(),
             "no admin could sign in before the change, so there is nothing to protect"
+        );
+        assert!(
+            refused(
+                ensure_sso_change_keeps_admin_login(
+                    &db,
+                    &providers,
+                    ProviderChange::Remove(first_provider.id),
+                    &loaded(&[&first])
+                )
+                .await
+            ),
+            "the last working sign-in method stays even when no admin could use it"
         );
 
         db.execute_unprepared(&format!(
@@ -824,6 +840,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             bootstrapped_at: None,
+            client_secret_expires_at: None,
         }
     }
 }
