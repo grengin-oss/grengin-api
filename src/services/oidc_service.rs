@@ -25,8 +25,11 @@ use crate::{
         users::{self, TourGuideMetadata, UserStatus},
     },
     services::{
-        ai_engine_defaults::GatewayStarter, authorization::AuthorizationService,
-        oidc_proxy::verify_proxy_assertion, owner_bootstrap::lock_first_user_bootstrap,
+        ai_engine_defaults::GatewayStarter,
+        authorization::AuthorizationService,
+        oidc_proxy::verify_proxy_assertion,
+        owner_bootstrap::lock_first_user_bootstrap,
+        sso_provider_health::{SignInFailure, record_sign_in},
     },
     state::{AuthProtocolClient, SharedState},
     utils::uri::{is_azure_mobile_redirect_uri, origin_from_url},
@@ -878,13 +881,19 @@ pub async fn oidc_oauth_callback(
                 token_request = token_request
                     .set_pkce_verifier(PkceCodeVerifier::new(sess.pkce_verifier.clone()));
             }
-            let token_resp = token_request
-                .request_async(&app_state.sso_client)
-                .await
-                .map_err(|e| {
-                    eprintln!("token exchange err: {e:?}");
-                    AuthError::ServiceTemporarilyUnavailable
-                })?;
+            let token_resp = match token_request.request_async(&app_state.sso_client).await {
+                Ok(token_resp) => token_resp,
+                Err(error) => {
+                    eprintln!("token exchange err: {error:?}");
+                    // The mobile public client isn't the provider's configured client.
+                    if let Some(failure) = SignInFailure::from_token_exchange(&error)
+                        .filter(|_| !use_public_azure_client)
+                    {
+                        record_sign_in(&app_state.database, &provider, Err(failure)).await;
+                    }
+                    return Err(AuthError::ServiceTemporarilyUnavailable);
+                }
+            };
             let nonce = Nonce::new(sess.nonce.clone());
             let id_token = token_resp
                 .id_token()
@@ -917,13 +926,16 @@ pub async fn oidc_oauth_callback(
                         oidc_client = azure.client;
                         azure_multitenant_validation = azure.multitenant_validation;
                     } else {
-                        app_state
-                            .refresh_oidc_client(&provider)
-                            .await
-                            .map_err(|err| {
-                                eprintln!("oidc client refresh error: {err:?}");
-                                AuthError::ServiceTemporarilyUnavailable
-                            })?;
+                        if let Err(err) = app_state.refresh_oidc_client(&provider).await {
+                            eprintln!("oidc client refresh error: {err:?}");
+                            record_sign_in(
+                                &app_state.database,
+                                &provider,
+                                Err(SignInFailure::ProviderUnreachable),
+                            )
+                            .await;
+                            return Err(AuthError::ServiceTemporarilyUnavailable);
+                        }
 
                         let refreshed_runtime = app_state
                             .get_oidc_provider_runtime(&provider)
@@ -943,16 +955,34 @@ pub async fn oidc_oauth_callback(
                             refreshed_runtime.azure_multitenant_validation;
                     }
 
-                    verify_id_token_claims(
+                    match verify_id_token_claims(
                         id_token,
                         &oidc_client,
                         &nonce,
                         azure_multitenant_validation.as_ref(),
-                    )
-                    .map_err(|e2| {
-                        eprintln!("id_token claims verification failed after refresh: {e2}");
-                        AuthError::InvalidToken
-                    })?
+                    ) {
+                        Ok(verified) => verified,
+                        Err(e2) => {
+                            eprintln!("id_token claims verification failed after refresh: {e2}");
+                            // Fresh keys still don't verify the provider's own token; a person's
+                            // tenant or claims failing is not the provider's health.
+                            if matches!(
+                                e2,
+                                IdTokenValidationError::Core(
+                                    ClaimsVerificationError::SignatureVerification(_)
+                                )
+                            ) && !use_public_azure_client
+                            {
+                                record_sign_in(
+                                    &app_state.database,
+                                    &provider,
+                                    Err(SignInFailure::TokenVerificationFailed),
+                                )
+                                .await;
+                            }
+                            return Err(AuthError::InvalidToken);
+                        }
+                    }
                 }
             };
             // Keep the persisted subject unchanged for compatibility with existing Entra users.
@@ -1016,6 +1046,7 @@ pub async fn oidc_oauth_callback(
         picture,
         hosted_domain: hd,
     } = identity;
+    record_sign_in(&app_state.database, &provider, Ok(())).await;
 
     ensure_email_domain_allowed(email.as_deref(), email_verified, &runtime.allowed_domains)?;
     let managed_starter =

@@ -59,6 +59,7 @@ pub enum AuthErrorCode {
     SsoProviderDisabledByAdmin = 6401,
     SsoJitProvisioningDisabled = 6402,
     SsoProviderLockoutPrevented = 6403,
+    SsoProviderSetupIncomplete = 6405,
 }
 
 impl Serialize for AuthErrorCode {
@@ -139,6 +140,7 @@ pub enum AuthError {
     SsoProviderDisabledByAdmin { provider: Option<String> },
     SsoJitProvisioningDisabled { provider: Option<String> },
     SsoProviderLockoutPrevented,
+    SsoProviderSetupIncomplete { missing: Vec<&'static str> },
 
     EmailDomainNotAllowed { domain: Option<String> },
     McpServerNameConflict { name: Option<String> },
@@ -886,6 +888,29 @@ impl AuthError {
                     StatusCode::CONFLICT,
                     ErrorDetail {
                         code: AuthErrorCode::SsoProviderLockoutPrevented,
+                        description: Self::render(description_tpl, &params),
+                        solution: Self::render(solution_tpl, &params),
+                        description_key,
+                        solution_key,
+                        params,
+                        external_code: None,
+                    },
+                )
+            }
+
+            AuthError::SsoProviderSetupIncomplete { missing } => {
+                let mut params = Self::base_params();
+                params.insert("fields".to_string(), missing.join(","));
+                let description_key = "error.auth.sso.setup_incomplete.description".to_string();
+                let solution_key = "error.auth.sso.setup_incomplete.solution".to_string();
+                let description_tpl =
+                    "This sign-in provider can't be enabled until its setup is finished.";
+                let solution_tpl = "Fill in {fields}, then validate the provider and enable it.";
+
+                (
+                    StatusCode::CONFLICT,
+                    ErrorDetail {
+                        code: AuthErrorCode::SsoProviderSetupIncomplete,
                         description: Self::render(description_tpl, &params),
                         solution: Self::render(solution_tpl, &params),
                         description_key,
