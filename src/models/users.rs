@@ -240,7 +240,7 @@ mod tests {
         }
     }
 
-    // The website and webapp are built against these names (spec section 4).
+    // Stored in every account that signed in with Microsoft: a renamed field loses the IDs.
     #[test]
     fn stored_identity_uses_the_contract_names() {
         let stored = serde_json::json!({
