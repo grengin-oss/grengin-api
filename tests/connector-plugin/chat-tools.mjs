@@ -24,6 +24,9 @@ export async function runChatTools({call,check,sql,quote,server,request,admin,me
   await call('PUT',`/admin/mcp-servers/${server.id}`,{enabled:false});
   check('a connector an admin disabled never appears',Boolean(await entry()),false);
   await call('PUT',`/admin/mcp-servers/${server.id}`,{enabled:true});
+  await call('PUT',`/mcp-servers/${never.id}/chat-preference`,{enabled_in_chat:false},404,member);
+  check('a connector the user never connected cannot be switched, so it starts switched on once connected',
+    sql(`SELECT count(*) FROM user_connector_preferences WHERE "serverId"=${quote(never.id)}`),'0');
   await call('DELETE',`/admin/mcp-servers/${never.id}`,undefined,204);
 
   await call('PUT',`/mcp-servers/${server.id}/chat-preference`,{enabled_in_chat:false},401,null);
@@ -133,12 +136,16 @@ export async function runChatTools({call,check,sql,quote,server,request,admin,me
     VALUES (${quote(brokerId)},${quote(admin)},'fixture-connector','1.0.0',${quote(server.id)},${quote(status)},${grant},'[]'::jsonb,${connectedAt},now(),now())`);
   try {
     const states=[];
-    for(const [status,connectedAt,grant] of [['connected','now()'],['failed','now()'],['expired','now()'],['revoked','now()',"'retained'"],['failed','NULL'],['pending','NULL']]) {
+    // A disconnect clears connectedAt; a reconnect keeps it on the replacement until it signs in.
+    for(const [status,connectedAt,grant] of [['connected','now()'],['failed','now()'],['expired','now()'],['revoked','NULL',"'retained'"],['failed','NULL'],['pending','NULL'],
+      ['pending','now()'],['revoked','now()',"'retained'"]]) {
       brokerRow(status,connectedAt,grant);
       states.push((await entry(admin))?.connection_state ?? 'absent');
     }
     check('broker sign-ins: failed or expired after connecting need reconnect; a disconnect still finishing or an unfinished sign-in never appears',
-      states,['connected','needs_reconnect','needs_reconnect','absent','absent','absent']);
+      states.slice(0,6),['connected','needs_reconnect','needs_reconnect','absent','absent','absent']);
+    check('a reconnect the user abandons, or whose old grant is still being revoked, still shows needs-reconnect',
+      states.slice(6),['needs_reconnect','needs_reconnect']);
   } finally {
     sql(`DELETE FROM connectors WHERE id=${quote(brokerId)}`);
   }

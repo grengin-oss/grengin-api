@@ -14,7 +14,7 @@ use crate::{
     },
     error::AppError,
     models::user_connector_preferences,
-    services::mcp_catalog_helpers::listed_server,
+    services::{connector_tokens::stored_connection_state, mcp_catalog_helpers::listed_server},
     state::SharedState,
 };
 
@@ -53,6 +53,11 @@ pub async fn set_chat_preference(
     request: McpChatPreferenceUpdate,
 ) -> Result<McpChatPreference, AppError> {
     let server = listed_server(state, user, server).await?;
+    // Only what the Tools list shows: a choice saved before the first connection would stop it
+    // from starting switched on.
+    if !in_chat_tools(stored_connection_state(state, user, server.id).await?) {
+        return Err(AppError::ResourceNotFound);
+    }
     user_connector_preferences::Entity::insert(user_connector_preferences::ActiveModel {
         user_id: Set(user),
         server_id: Set(server.id),

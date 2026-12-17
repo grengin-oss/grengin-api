@@ -85,8 +85,13 @@ impl McpClientError {
     fn from_plugin(error: ConnectorError, timeout: std::time::Duration) -> Self {
         match error {
             ConnectorError::Timeout => Self::Timeout(timeout),
-            // The provider refused the access token the user signed in with.
-            ConnectorError::Http { status: 401, .. } => Self::SignInRejected,
+            // The provider refused the access token the user signed in with; a redirect target never
+            // sees that token, so its 401 says nothing about the sign-in.
+            ConnectorError::Http {
+                status: 401,
+                redirected: false,
+                ..
+            } => Self::SignInRejected,
             ConnectorError::Transport | ConnectorError::Busy => {
                 Self::Unreachable(error.to_string())
             }

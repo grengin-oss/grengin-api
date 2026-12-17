@@ -15,7 +15,6 @@ use crate::{
             ChatStreamToolResult, ChatStreamToolStatus, ChatStreamWebSearchAction, ChatToolKind,
             McpReconnectRequiredEvent, ResumeStreamQuery, SkillsActivePayload, ToolCallState,
         },
-        connector_console::ConnectorConnectionState,
         files::File,
     },
     error::{AppError, ChatStreamError, ErrorResponse},
@@ -53,7 +52,7 @@ use crate::{
         },
         chat_usage::{TurnEnd, TurnUsage, UsageTotals, with_usage_estimated},
         connector_tokens::{
-            RECONNECT_REQUIRED, TOKEN_UNAVAILABLE, UserToken, record_sign_in_rejected,
+            UserToken, needs_reconnect, reconnect_failure, sign_in_rejected, unavailable_failure,
             user_token as connector_user_token,
         },
         connector_tool_summary::{
@@ -2246,10 +2245,10 @@ pub async fn handle_chat_stream(
                                    match client {
                                        Some(_) if requires_oauth && user_token == UserToken::ReconnectRequired => {
                                            reconnect_required = true;
-                                           Err(ToolFailure::new(RECONNECT_REQUIRED, ToolCallState::NeedsInput))
+                                           Err(reconnect_failure())
                                        }
                                        Some(_) if requires_oauth && user_token == UserToken::Unavailable => {
-                                           Err(ToolFailure::new(TOKEN_UNAVAILABLE, ToolCallState::Unreachable))
+                                           Err(unavailable_failure())
                                        }
                                        Some(client) => {
                                            if requires_oauth && auth_token.is_none() {
@@ -2320,21 +2319,9 @@ pub async fn handle_chat_stream(
                                                    ),
                                                ).await {
                                                    Some(Err(McpClientError::SignInRejected)) if requires_oauth => {
-                                                       let state = match issued.as_ref() {
-                                                           Some(issued) => record_sign_in_rejected(&app_state, claims.user_id, tool_ref.server_id, issued).await,
-                                                           None => Ok(ConnectorConnectionState::Connected),
-                                                       };
-                                                       match state {
-                                                           Ok(ConnectorConnectionState::NeedsReconnect) => {
-                                                               reconnect_required = true;
-                                                               Err(ToolFailure::new(RECONNECT_REQUIRED, ToolCallState::NeedsInput))
-                                                           }
-                                                           Ok(_) => Err(ToolFailure::from(McpClientError::SignInRejected)),
-                                                           Err(error) => {
-                                                               eprintln!("mcp rejected sign-in update error: {error:?}");
-                                                               Err(ToolFailure::from(McpClientError::SignInRejected))
-                                                           }
-                                                       }
+                                                       let failure = sign_in_rejected(&app_state, claims.user_id, tool_ref.server_id, issued.as_ref()).await;
+                                                       reconnect_required = needs_reconnect(&failure);
+                                                       Err(failure)
                                                    }
                                                    Some(result) => result.map_err(ToolFailure::from),
                                                    None => break,

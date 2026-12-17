@@ -266,7 +266,7 @@ async fn save_status(
     };
     let changed = row.status != status;
     let id = row.id;
-    let newly_connected = status == ConnectorStatus::Connected && row.connected_at.is_none();
+    let newly_connected = status == ConnectorStatus::Connected && row.status != status;
     let mut model: connectors::ActiveModel = row.into();
     if newly_connected {
         model.connected_at = Set(Some(Utc::now()));
@@ -345,27 +345,12 @@ pub fn broker_connection_state(
 ) -> ConnectorConnectionState {
     match status {
         ConnectorStatus::Connected => ConnectorConnectionState::Connected,
-        // Revoked is a disconnect (possibly still finishing); a failure before the first sign-in
-        // completed never was a working connection.
-        ConnectorStatus::Expired | ConnectorStatus::Failed if connected_at.is_some() => {
-            ConnectorConnectionState::NeedsReconnect
-        }
+        // connected_at survives only while the user still wants the connector: a disconnect clears
+        // it, a sign-in that never finished has none. A connection that stopped working, and its
+        // replacement while the user signs in again, keep it.
+        _ if connected_at.is_some() => ConnectorConnectionState::NeedsReconnect,
         _ => ConnectorConnectionState::NotConnected,
     }
-}
-
-pub async fn mark_reconnect_required(
-    state: &SharedState,
-    user: Uuid,
-    connection: Uuid,
-) -> Result<(), AppError> {
-    let row = match owned(state, user, connection).await {
-        Ok(row) => row,
-        Err(AppError::ResourceNotFound) => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let _lock = LOCKS.lock(user, lock_id(&row.connector_key)).await;
-    save_reconnect_required(state, user, connection).await
 }
 
 pub async fn list_connections(
@@ -410,6 +395,7 @@ pub async fn start_connection(
         return Err(AppError::ResourceNotFound.into());
     }
     let broker = ConnectorBroker::from_env()?;
+    let mut replaced_connected_at = None;
     // A connection that stopped working (failed, expired, or a disconnect still finishing) is
     // replaced: signing in again always gives a new connection with explicit consent.
     if let Some(stopped) = connectors::Entity::find()
@@ -420,6 +406,7 @@ pub async fn start_connection(
         .map_err(database_error)?
         .filter(|row| replaceable(row, &request, native.as_ref(), state))
     {
+        replaced_connected_at = stopped.connected_at;
         let retired = retire_connection(state, user, stopped, Some(user), false).await?;
         if retired.revocation_pending {
             return Err(AppError::DbConflict.into());
@@ -463,7 +450,7 @@ pub async fn start_connection(
             mcp_url: Set(None),
             scopes: Set(json!([])),
             expires_at: Set(None),
-            connected_at: Set(None),
+            connected_at: Set(replaced_connected_at),
             created_at: Set(timestamp),
             updated_at: Set(timestamp),
         };
@@ -592,11 +579,14 @@ async fn retire_connection(
     forget_choice: bool,
 ) -> Result<ConnectorConnection, ConnectorError> {
     let id = row.id;
-    if row.status != ConnectorStatus::Revoked {
+    if row.status != ConnectorStatus::Revoked || (forget_choice && row.connected_at.is_some()) {
         let transaction = state.database.begin().await.map_err(database_error)?;
         let mut active: connectors::ActiveModel = row.into();
         active.status = Set(ConnectorStatus::Revoked);
         active.authorization_url = Set(None);
+        if forget_choice {
+            active.connected_at = Set(None);
+        }
         active.updated_at = Set(Utc::now());
         row = active.update(&transaction).await.map_err(database_error)?;
         if forget_choice && let Some(server) = row.server_id {
@@ -812,7 +802,7 @@ pub async fn resolve_mcp_connection_token(
     {
         return Err(AppError::ServiceTemporarilyUnavailable);
     }
-    Ok(Some(Some(IssuedToken::broker(row.id, token.access_token))))
+    Ok(Some(Some(IssuedToken::broker(token.access_token))))
 }
 
 fn same_mcp_endpoint(expected: Option<&str>, actual: Option<&str>) -> bool {
@@ -1037,16 +1027,16 @@ mod tests {
             broker_connection_state(&ConnectorStatus::Connected, signed_in),
             Connected
         );
-        for status in [ConnectorStatus::Failed, ConnectorStatus::Expired] {
-            assert_eq!(broker_connection_state(&status, signed_in), NeedsReconnect);
-            assert_eq!(broker_connection_state(&status, None), NotConnected);
-        }
+        // Stopped, or being replaced while the user signs in again: still theirs, needs them.
+        // Without connected_at it was disconnected or never finished signing in.
         for status in [
+            ConnectorStatus::Failed,
+            ConnectorStatus::Expired,
             ConnectorStatus::Revoked,
             ConnectorStatus::Pending,
             ConnectorStatus::AwaitingConfirmation,
         ] {
-            assert_eq!(broker_connection_state(&status, signed_in), NotConnected);
+            assert_eq!(broker_connection_state(&status, signed_in), NeedsReconnect);
             assert_eq!(broker_connection_state(&status, None), NotConnected);
         }
     }

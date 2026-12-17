@@ -43,25 +43,38 @@ choice: the frontend sends the switched-on ids in `selected_mcp_servers`.
 `needs_reconnect` is stored only when the user must sign in again:
 
 - the provider refused to renew the sign-in (`invalid_grant`), for example because
-  the user removed access in their Google account;
-- the provider or remote MCP server rejected the access token (HTTP 401) on a
-  connector call and the sign-in cannot renew itself;
-- the access token expired and there is no way to renew it.
+  the user removed access in their Google account. For a broker sign-in the broker
+  learns this at its next refresh, so it shows within one access-token lifetime
+  (about an hour for Google);
+- a direct sign-in that cannot renew itself had its access token rejected (HTTP 401)
+  by the provider or remote MCP server;
+- a sign-in or API key expired and there is no way to renew it.
 
 A network error, a timeout or a provider outage never sets it; the connector stays
-`connected` and the chat result reads "Connector unavailable, try again". A sign-in
-that renews itself stays `connected`, including after a 401 when a renewal is
-possible: the next use renews it.
+`connected` and the chat step fails like any other error ("Connector unavailable,
+try again", "Timed out"). A sign-in that renews itself stays `connected`, including
+after a 401: the next use renews it. A 401 on a broker sign-in never marks it on its
+own, because the broker can still refresh; only the broker reporting
+`connector_reconnect_required` does. A 401 from a redirect target (for example an
+expired pre-signed download URL) never counts: those requests carry no credentials.
 
 The state is learned when the connector is next used or renewed; nothing polls
 providers in the background. A failure only ever changes the sign-in that issued the
 refused token: if the user reconnected in the meantime, the new sign-in is kept.
 
-To reconnect, call `POST /mcp/connections/{server_id}/authorize` and open the
-returned `authorization_url` (the existing `startMcpAuthorization(serverId)` does
-this). For a connection that stopped working the backend revokes it and starts a
-new one with explicit consent, keeping the on/off choice; no disconnect call is
-needed. Once the sign-in completes the connector shows as `connected`.
+To reconnect a sign-in connector, call `POST /mcp/connections/{server_id}/authorize`
+(the webapp's `startMcpAuthorization(serverId, { connectorKey })`) and open the
+returned authorization URL. For a connection that stopped working the backend
+replaces it with a new one with explicit consent, keeping the on/off choice; no
+disconnect call is needed. Until the new sign-in completes, including when the user
+abandons it or the old grant's revocation is still finishing (409), the connector
+keeps showing `needs_reconnect`. Once the sign-in completes it shows as `connected`.
+API-key connectors reconnect by sending a new key to
+`POST /mcp/connections/{server_id}/credentials`.
+
+A disconnect clears the connection's first-signed-in time (`connectedAt`); a
+replacement keeps it. That is how a disconnect still finishing is told apart from a
+reconnect in progress.
 
 ## Signal in chat
 
@@ -73,6 +86,7 @@ event: mcp_reconnect_required
 data: {"text":"Reconnect Gmail to continue.","server_id":"...","server_name":"Gmail","tool_name":"search_threads","tool_call_id":"call_1"}
 ```
 
-The tool result that follows has `status: "error"` and the summary
-`Sign-in required`. A connector the user never connected keeps the existing
-`mcp_oauth_required` event, which carries an `authorization_url`.
+The tool result that follows has `status: "error"`, state `needs_input` and
+`summary.text` `Sign-in required`. A connector the user isn't connected to keeps the
+existing `mcp_oauth_required` event, which carries an `authorization_url`.
+API-key connectors don't send `mcp_reconnect_required`.

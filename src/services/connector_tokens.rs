@@ -1,29 +1,68 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt;
+
 use chrono::Utc;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 use crate::{
-    dto::connector_console::ConnectorConnectionState,
+    dto::{chat_stream::ToolCallState, connector_console::ConnectorConnectionState},
     error::AppError,
     models::{connectors, mcp_connections, mcp_servers},
     services::{
         connector_console_helpers::{catalog_connection_state, integration_metadata},
-        connectors_helpers::{broker_connection_state, mark_reconnect_required},
+        connector_tool_summary::ToolFailure,
+        connectors_helpers::broker_connection_state,
+        mcp_client::McpClientError,
         mcp_helpers::{forget_rejected_access_token, resolve_issued_token},
     },
     state::SharedState,
 };
 
-pub const RECONNECT_REQUIRED: &str = "connector reconnect_required";
-pub const TOKEN_UNAVAILABLE: &str = "oauth token endpoint unreachable; try again";
+// Why a connector call had no usable token. The text carries the markers the tool summary reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenProblem {
+    ReconnectRequired,
+    Unavailable,
+}
+
+impl fmt::Display for TokenProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ReconnectRequired => "connector reconnect_required",
+            Self::Unavailable => "oauth token endpoint unreachable; try again",
+        })
+    }
+}
+
+impl TokenProblem {
+    fn failure(self) -> ToolFailure {
+        let state = match self {
+            Self::ReconnectRequired => ToolCallState::NeedsInput,
+            Self::Unavailable => ToolCallState::Unreachable,
+        };
+        ToolFailure::new(self.to_string(), state)
+    }
+}
+
+pub fn reconnect_failure() -> ToolFailure {
+    TokenProblem::ReconnectRequired.failure()
+}
+
+pub fn unavailable_failure() -> ToolFailure {
+    TokenProblem::Unavailable.failure()
+}
+
+pub fn needs_reconnect(failure: &ToolFailure) -> bool {
+    failure.error == TokenProblem::ReconnectRequired.to_string()
+}
 
 // Which sign-in issued a token, so a later failure only ever touches that sign-in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenSource {
-    Broker(Uuid),
+    Broker,
     Direct,
 }
 
@@ -34,10 +73,10 @@ pub struct IssuedToken {
 }
 
 impl IssuedToken {
-    pub fn broker(connection: Uuid, secret: String) -> Self {
+    pub fn broker(secret: String) -> Self {
         Self {
             secret,
-            source: TokenSource::Broker(connection),
+            source: TokenSource::Broker,
         }
     }
 
@@ -87,9 +126,15 @@ pub async fn user_token(
             Ok(_) => UserToken::Missing,
             Err(_) => UserToken::Unavailable,
         },
-        Err(error) => {
+        // Only an outage keeps the stored sign-in and asks the user to try again; anything else
+        // (a changed server, a refused connection) falls back to the sign-in prompt.
+        Err(error @ (AppError::ServiceTemporarilyUnavailable | AppError::DbTimeout)) => {
             eprintln!("mcp oauth token error: {error:?}");
             UserToken::Unavailable
+        }
+        Err(error) => {
+            eprintln!("mcp oauth token error: {error:?}");
+            UserToken::Missing
         }
     }
 }
@@ -129,22 +174,33 @@ pub async fn stored_connection_state(
     ))
 }
 
-// The provider refused a token it issued: the user revoked access or the grant ended. A broker
-// connection cannot renew on request, so it needs a new sign-in; a direct OAuth connection with a
-// refresh token renews on its next use. Only the sign-in that issued the token is changed.
-pub async fn record_sign_in_rejected(
+// The provider refused a token it issued. A direct sign-in that cannot renew needs the user at
+// once; one that can renews on its next use. A broker connection's 401 proves nothing on its own:
+// the broker's next refresh asks the provider and reports a revoked grant as reconnect_required.
+// Only the sign-in that issued the token is ever changed.
+pub async fn sign_in_rejected(
     state: &SharedState,
     user: Uuid,
     server: Uuid,
-    rejected: &IssuedToken,
-) -> Result<ConnectorConnectionState, AppError> {
-    match rejected.source {
-        TokenSource::Broker(connection) => mark_reconnect_required(state, user, connection).await?,
-        TokenSource::Direct => {
-            forget_rejected_access_token(state, user, server, &rejected.secret).await?
+    rejected: Option<&IssuedToken>,
+) -> ToolFailure {
+    let recorded = match rejected {
+        Some(issued) if issued.source == TokenSource::Direct => {
+            match forget_rejected_access_token(state, user, server, &issued.secret).await {
+                Ok(()) => stored_connection_state(state, user, server).await,
+                Err(error) => Err(error),
+            }
+        }
+        _ => Ok(ConnectorConnectionState::Connected),
+    };
+    match recorded {
+        Ok(ConnectorConnectionState::NeedsReconnect) => reconnect_failure(),
+        Ok(_) => ToolFailure::from(McpClientError::SignInRejected),
+        Err(error) => {
+            eprintln!("mcp rejected sign-in update error: {error:?}");
+            ToolFailure::from(McpClientError::SignInRejected)
         }
     }
-    stored_connection_state(state, user, server).await
 }
 
 #[cfg(test)]
@@ -155,13 +211,12 @@ mod tests {
 
     #[test]
     fn only_a_ready_token_is_sent_to_the_connector() {
-        let connection = Uuid::new_v4();
-        let ready = UserToken::Ready(IssuedToken::broker(connection, "t".into()));
+        let ready = UserToken::Ready(IssuedToken::broker("t".into()));
         assert_eq!(
             ready
                 .issued()
                 .map(|issued| (&issued.secret[..], &issued.source)),
-            Some(("t", &TokenSource::Broker(connection)))
+            Some(("t", &TokenSource::Broker))
         );
         assert_eq!(IssuedToken::direct("d").source, TokenSource::Direct);
         for outcome in [
@@ -173,13 +228,67 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_401_on_a_broker_sign_in_leaves_it_working_until_the_broker_says_otherwise() {
+        use crate::{
+            services::{
+                department_helpers::tests::security_test_settings, test_database::FreshDatabase,
+            },
+            state::AppState,
+        };
+        use sea_orm::ConnectionTrait;
+
+        let fresh = FreshDatabase::create().await;
+        let [user, server, connection] = std::array::from_fn(|_| Uuid::new_v4());
+        fresh
+            .db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                     VALUES ('{user}', 'active', 'member@example.invalid', true, false, now(), now(), now());
+                   INSERT INTO mcp_servers (id, name, "transportType", "connectionConfig", url, enabled, "toolCount", "defaultAccess", "createdAt", "updatedAt")
+                     VALUES ('{server}', 'Gmail', 'http', '{{"oauth_broker":{{}}}}', 'https://gmail.example', true, 1, 'all_users', now(), now());
+                   INSERT INTO connectors (id, "userId", "connectorKey", "catalogVersion", "serverId", status, scopes, "connectedAt", "createdAt", "updatedAt")
+                     VALUES ('{connection}', '{user}', 'gmail', '1.0.0', '{server}', 'connected', '[]'::jsonb, now(), now(), now());"#
+            ))
+            .await
+            .expect("fixture");
+        let state = AppState::for_tests(
+            fresh.db.clone(),
+            security_test_settings("postgres://unused".into()),
+        );
+        let failure = sign_in_rejected(
+            &state,
+            user,
+            server,
+            Some(&IssuedToken::broker("refused".into())),
+        )
+        .await;
+        assert!(!needs_reconnect(&failure));
+        assert_eq!(failure.state, ToolCallState::AppError);
+        let status = connectors::Entity::find_by_id(connection)
+            .one(&fresh.db)
+            .await
+            .expect("lookup")
+            .expect("connection kept")
+            .status;
+        assert_eq!(status, connectors::ConnectorStatus::Connected);
+        fresh.remove().await;
+    }
+
     #[test]
     fn reconnect_and_outage_errors_read_differently_in_the_browser() {
-        let summary = |error: &str| result_summary(&json!({"error":error,"is_error":true}), true);
-        assert_eq!(summary(RECONNECT_REQUIRED).text, "Sign-in required");
+        let summary = |failure: ToolFailure| {
+            result_summary(&json!({"error":failure.error,"is_error":true}), true)
+        };
+        assert_eq!(summary(reconnect_failure()).text, "Sign-in required");
         assert_eq!(
-            summary(TOKEN_UNAVAILABLE).text,
+            summary(unavailable_failure()).text,
             "Connector unavailable, try again"
         );
+        assert!(needs_reconnect(&reconnect_failure()));
+        assert!(!needs_reconnect(&unavailable_failure()));
+        assert_eq!(reconnect_failure().state, ToolCallState::NeedsInput);
+        assert_eq!(unavailable_failure().state, ToolCallState::Unreachable);
     }
 }
