@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::auth::error::AuthErrorDetailVariant;
+
 #[derive(Serialize, ToSchema)]
 pub struct PermissionDto {
     pub id: Uuid,
@@ -66,6 +68,60 @@ pub struct UserRoleAssignmentsResponse {
 pub struct UserRoleAssignmentInput {
     pub role_id: Uuid,
     pub scope_department_id: Option<Uuid>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UserRoleAssignmentBatchRequest {
+    #[serde(default)]
+    pub add: Vec<UserRoleAssignmentInput>,
+    #[serde(default)]
+    pub remove: Vec<Uuid>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct UserRoleAssignmentBatchResponse {
+    pub assignments: Vec<UserRoleAssignmentDto>,
+    pub added: Vec<UserRoleAssignmentDto>,
+    pub removed: Vec<Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleBatchOperationType {
+    Add,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleBatchFailureReason {
+    RoleNotFound,
+    DepartmentNotFound,
+    AssignmentNotFound,
+    NotAllowed,
+    DepartmentRequired,
+    ScopeConflict,
+    AddedAndRemoved,
+    LastSuperAdmin,
+    ChangedMeanwhile,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct FailedRoleOperation {
+    #[serde(rename = "type")]
+    pub operation: RoleBatchOperationType,
+    pub role_id: Option<Uuid>,
+    pub scope_department_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignment_id: Option<Uuid>,
+    pub reason: RoleBatchFailureReason,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct RoleBatchError {
+    pub detail: AuthErrorDetailVariant,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_operation: Option<FailedRoleOperation>,
 }
 
 #[derive(Serialize)]

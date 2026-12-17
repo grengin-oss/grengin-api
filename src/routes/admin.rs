@@ -36,8 +36,9 @@ use crate::{
         },
         admin_reconfigure::{get_reconfigure_available, reconfigure_domain, update_binaries},
         admin_roles::{
-            assign_role_to_user, create_role, delete_role, get_permissions, get_role_by_id,
-            list_roles, list_user_role_assignments, remove_role_from_user, update_role,
+            apply_user_role_batch, assign_role_to_user, create_role, delete_role, get_permissions,
+            get_role_by_id, list_roles, list_user_role_assignments, remove_role_from_user,
+            update_role,
         },
         admin_sso_provider::{
             create_sso_provider, delete_sso_provider_by_id, get_sso_provider_by_id,
@@ -184,6 +185,10 @@ pub fn admin_routes() -> Router<SharedState> {
         .route(
             "/admin/users/{user_id}/roles",
             get(list_user_role_assignments).post(assign_role_to_user),
+        )
+        .route(
+            "/admin/users/{user_id}/roles/batch",
+            post(apply_user_role_batch),
         )
         .route(
             "/admin/users/{user_id}/roles/{assignment_id}",

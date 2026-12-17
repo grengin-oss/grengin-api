@@ -24,9 +24,11 @@ use crate::{
         },
     },
     dto::admin_roles::{
-        PermissionDto, PermissionsResponse, RoleAssignmentPayload, RoleCreatedPayload, RoleDto,
-        RolePermissionRow, RoleRequest, RoleUpdateRequest, RoleUserCountRow, RolesResponse,
-        UserRoleAssignmentDto, UserRoleAssignmentInput, UserRoleAssignmentsResponse,
+        PermissionDto, PermissionsResponse, RoleAssignmentPayload, RoleBatchError,
+        RoleCreatedPayload, RoleDto, RolePermissionRow, RoleRequest, RoleUpdateRequest,
+        RoleUserCountRow, RolesResponse, UserRoleAssignmentBatchRequest,
+        UserRoleAssignmentBatchResponse, UserRoleAssignmentDto, UserRoleAssignmentInput,
+        UserRoleAssignmentsResponse,
     },
     models::{permissions, role_permissions, roles, user_role_assignments},
     services::{
@@ -37,6 +39,7 @@ use crate::{
             ensure_role_assignment_allowed, ensure_role_definition_allowed,
             ensure_role_grant_allowed, ensure_role_holder_change_allowed, resolve_permission_ids,
         },
+        role_assignment_batch::{RoleBatchFailure, apply_role_batch},
         role_definitions,
     },
     state::SharedState,
@@ -670,6 +673,38 @@ pub async fn assign_role_to_user(
             created_at: now,
         }),
     ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/users/{user_id}/roles/batch",
+    tag = "admin",
+    description = "Adds then removes role assignments in one transaction: either every change is applied or none is. \
+        An add the user already holds is a no-op. A role is held either for all departments or for specific departments; \
+        a batch that would leave a role it adds held both ways is refused with `scope_conflict`. \
+        On failure `failed_operation` names the change that was refused.",
+    request_body = UserRoleAssignmentBatchRequest,
+    params(
+        ("user_id" = Uuid, Path, description = "User id")
+    ),
+    responses(
+        (status = 200, body = UserRoleAssignmentBatchResponse),
+        (status = 400, content_type = "application/json", body = RoleBatchError),
+        (status = 401, content_type = "application/json", body = Error),
+        (status = 403, content_type = "application/json", body = RoleBatchError),
+        (status = 404, content_type = "application/json", body = RoleBatchError),
+        (status = 409, content_type = "application/json", body = RoleBatchError),
+        (status = 503, content_type = "application/json", body = RoleBatchError)
+    )
+)]
+pub async fn apply_user_role_batch(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+    Path(user_id): Path<Uuid>,
+    Json(req): Json<UserRoleAssignmentBatchRequest>,
+) -> Result<Json<UserRoleAssignmentBatchResponse>, RoleBatchFailure> {
+    let batch = apply_role_batch(&app_state.database, claims.user_id, user_id, req).await?;
+    Ok(Json(batch))
 }
 
 #[utoipa::path(

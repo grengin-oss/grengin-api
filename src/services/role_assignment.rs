@@ -520,18 +520,20 @@ async fn deny<C: ConnectionTrait>(
 
 // What a change takes from the organization's active Super Admins.
 #[derive(Debug, Clone, Copy)]
-pub enum SuperAdminLoss {
+pub enum SuperAdminLoss<'a> {
     User(Uuid),
     Assignment(Uuid),
+    Assignments(&'a [Uuid]),
 }
 
 // Grants are (assignment id, user id) of active org-wide Super Admins. An organization that
 // already has none is left to recover rather than blocked.
-fn keeps_active_super_admin(grants: &[(Uuid, Uuid)], loss: SuperAdminLoss) -> bool {
+fn keeps_active_super_admin(grants: &[(Uuid, Uuid)], loss: SuperAdminLoss<'_>) -> bool {
     grants.is_empty()
         || grants.iter().any(|&(assignment_id, user_id)| match loss {
             SuperAdminLoss::User(id) => user_id != id,
             SuperAdminLoss::Assignment(id) => assignment_id != id,
+            SuperAdminLoss::Assignments(ids) => !ids.contains(&assignment_id),
         })
 }
 
@@ -539,7 +541,7 @@ fn keeps_active_super_admin(grants: &[(Uuid, Uuid)], loss: SuperAdminLoss) -> bo
 // Admins can't remove each other at once. NO KEY UPDATE leaves role assignment inserts unblocked.
 pub async fn ensure_active_super_admin_remains<C: ConnectionTrait>(
     conn: &C,
-    loss: SuperAdminLoss,
+    loss: SuperAdminLoss<'_>,
 ) -> Result<(), AuthError> {
     let grants: Vec<(Uuid, Uuid)> = user_role_assignments::Entity::find()
         .select_only()
@@ -1230,6 +1232,15 @@ mod tests {
             SuperAdminLoss::Assignment(owner_grant)
         ));
         assert!(keeps_active_super_admin(&[], SuperAdminLoss::User(owner)));
+        let both = [two[0].0, two[1].0];
+        assert!(!keeps_active_super_admin(
+            &two,
+            SuperAdminLoss::Assignments(&both)
+        ));
+        assert!(keeps_active_super_admin(
+            &two,
+            SuperAdminLoss::Assignments(&both[..1])
+        ));
     }
 
     mod editing_built_in_roles {

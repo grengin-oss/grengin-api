@@ -23,7 +23,9 @@ use crate::dto::admin_reconfigure_dto::{
     DomainReconfigureResponse, ReconfigureAvailableResponse, ReconfigureScriptAvailability,
 };
 use crate::dto::admin_roles::{
-    PermissionDto, PermissionsResponse, RoleDto, RoleRequest, RoleUpdateRequest, RolesResponse,
+    FailedRoleOperation, PermissionDto, PermissionsResponse, RoleBatchError,
+    RoleBatchFailureReason, RoleBatchOperationType, RoleDto, RoleRequest, RoleUpdateRequest,
+    RolesResponse, UserRoleAssignmentBatchRequest, UserRoleAssignmentBatchResponse,
     UserRoleAssignmentDto, UserRoleAssignmentInput, UserRoleAssignmentsResponse,
 };
 use crate::dto::admin_sso_providers::{
@@ -230,6 +232,7 @@ use utoipa::OpenApi;
         admin_roles::delete_role,
         admin_roles::list_user_role_assignments,
         admin_roles::assign_role_to_user,
+        admin_roles::apply_user_role_batch,
         admin_roles::remove_role_from_user,
         admin_mcp::get_mcp_server_access,
         admin_mcp::update_mcp_server_access,
@@ -437,6 +440,12 @@ use utoipa::OpenApi;
             UserRoleAssignmentDto,
             UserRoleAssignmentInput,
             UserRoleAssignmentsResponse,
+            UserRoleAssignmentBatchRequest,
+            UserRoleAssignmentBatchResponse,
+            RoleBatchError,
+            FailedRoleOperation,
+            RoleBatchOperationType,
+            RoleBatchFailureReason,
             McpAccessDefault,
             McpServerAccess,
             McpServer,
