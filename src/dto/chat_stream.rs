@@ -249,6 +249,18 @@ pub struct ConnectorResultSummary {
     pub items: Vec<String>,
 }
 
+// Sent once per connector per reply when the model tries to use a connector whose sign-in stopped
+// working; the frontend shows its reconnect prompt.
+#[derive(Serialize, ToSchema)]
+pub struct McpReconnectRequiredEvent {
+    pub text: String,
+    pub server_id: Uuid,
+    pub server_name: String,
+    pub tool_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
 #[derive(Serialize, ToSchema, IntoParams)]
 pub struct ChatStreamPayload {
     #[schema(value_type = Object)]

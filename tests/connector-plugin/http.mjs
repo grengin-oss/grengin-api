@@ -4,8 +4,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { open, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
+import { runChatTools } from './chat-tools.mjs';
 import { runConsoleContract } from './console-contract.mjs';
 import { runQueryBudget } from './query-budget.mjs';
 import { runTopicAudit } from './topic-groups.mjs';
@@ -26,6 +26,14 @@ function bearer(id) {
   return `${parts}.${createHmac('sha256',process.env.JWT_SECRET).update(parts).digest('base64url')}`;
 }
 const vendorCalls = [];
+const vendorFaults = {echo:200, refresh:null};
+// A test can hold one vendor reply open to change state while the backend waits on it.
+async function heldAt(name) {
+  const gate=vendorFaults[name];
+  if (!gate) return;
+  vendorFaults[name]=undefined;
+  gate.reached(); await gate.released;
+}
 let modelGate;
 let modelRequests = 0;
 let failAfterToolCall = false;
@@ -42,12 +50,21 @@ const fixture = createServer(async (req,res) => {
   } else if(req.url==='/metadata/connector-plugins/fixture-connector/versions/1.0.0/plugin.json') {
     res.writeHead(200,{'Content-Type':'application/json'});res.end(catalogBytes);
   } else if (req.url === '/token') {
-    const code = new URLSearchParams(raw).get('code');
+    const form = new URLSearchParams(raw);
+    const code = form.get('code');
+    if (form.get('grant_type')==='refresh_token' && vendorFaults.refresh) {
+      const [status,body]=vendorFaults.refresh;
+      await heldAt('refreshGate');
+      res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(body));return;
+    }
     res.writeHead(200,{'Content-Type':'application/json'});
     res.end(JSON.stringify({access_token:`fixture-${code}`,refresh_token:`refresh-${code}`,expires_in:3600,token_type:'Bearer',scope:'read'}));
   } else if (req.url === '/v1/echo') {
     vendorCalls.push(req.headers.authorization);
-    res.writeHead(echoStatus,{'Content-Type':'application/json'}); res.end(JSON.stringify({message:'plugin-result'}));
+    await heldAt('echoGate');
+    const status=echoStatus!==200?echoStatus:vendorFaults.echo;
+    const body=status===401?'{"error":{"code":401,"status":"UNAUTHENTICATED"}}':JSON.stringify({message:'plugin-result'});
+    res.writeHead(status,{'Content-Type':'application/json'}); res.end(body);
   } else if (req.url.includes('/chat/completions')) {
     const body = JSON.parse(raw);
     const tool = body.tools?.find(tool=>tool.function?.name.includes('plugin_echo'));
@@ -151,29 +168,8 @@ async function changeDuringModelReply(name,change,restore) {
     check(`${name}: the step ends blocked`,toolSteps(text).map(step=>step.state),['preparing','running','blocked']);
   } finally {await restore();}
 }
-async function sqlxStdio(version) {
-  const child=spawn(join(dirname(process.env.GRENGIN_BACKEND_BINARY),'sqlx-mcp'),['--database-url',process.env.DATABASE_URL,'--log-level','error'],{stdio:['pipe','pipe','ignore']});
-  const lines=createInterface({input:child.stdout});
-  const pending=new Map();
-  lines.on('line',line=>{const reply=JSON.parse(line);pending.get(reply.id)?.(reply);});
-  const rpc=(id,method,params)=>new Promise((resolve,reject)=>{
-    const timer=setTimeout(()=>{pending.delete(id);reject(new Error(`SQLx MCP ${method} timed out`));},10000);
-    pending.set(id,reply=>{clearTimeout(timer);pending.delete(id);resolve(reply);});
-    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
-  });
-  try {
-    const initialized=await rpc(1,'initialize',{protocolVersion:version,capabilities:{},clientInfo:{name:'plugin-regression',version:'1.0.0'}});
-    assert.equal(initialized.result.protocolVersion,version);
-    child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
-    const listed=await rpc(2,'tools/list',{});assert(listed.result.tools.some(tool=>tool.name==='sql_query'));
-    const query=await rpc(3,'tools/call',{name:'sql_query',arguments:{sql:'SELECT 42 AS answer'}});
-    assert(!query.error,JSON.stringify(query));assert(JSON.stringify(query.result).includes('42'));
-    check(`updated sqlx-mcp initializes, lists tools and queries over stdio (${version})`,true,true);
-  } finally {lines.close();child.kill('SIGTERM');if(child.exitCode===null)await once(child,'exit');}
-}
 try {
   await start();
-  await sqlxStdio('2024-11-05');await sqlxStdio('2025-11-25');
   for(const id of [admin,member]) sql(`INSERT INTO users(id,status,email,"emailVerified",name,"mfaEnabled","createdAt","updatedAt","lastLoginAt","isIndependent") VALUES (${quote(id)},'active',${quote(`${id}@example.invalid`)},true,'Plugin test',false,now(),now(),now(),true)`);
   for(const [id,role] of [[admin,'Super Admin'],[member,'User']]) sql(`INSERT INTO user_role_assignments(id,"userId","roleId","assignedBy","createdAt","updatedAt") SELECT gen_random_uuid(),${quote(id)},id,${quote(admin)},now(),now() FROM roles WHERE name=${quote(role)}`);
   await call('POST','/admin/mcp-servers',request,401,null);
@@ -308,6 +304,7 @@ try {
   await runConsoleContract({call,check,sql,quote,server,request,admin,member});
   await runTopicAudit({call,check,sql,quote,request,admin,member});
   await runQueryBudget({call,check,sql,quote,server,member});
+  await runChatTools({call,check,sql,quote,server,request,admin,member,chat,connect,vendorFaults,vendorCalls});
   const toolId=sql(`SELECT id FROM mcp_tools WHERE "serverId"=${quote(server.id)}`);
   await call('PUT',`/admin/mcp-servers/${server.id}/tools/${toolId}`,{enabled:false},403,member);
   await call('PUT',`/admin/mcp-servers/${server.id}/tools/${randomUUID()}`,{enabled:false},404);

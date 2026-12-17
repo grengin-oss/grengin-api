@@ -51,6 +51,7 @@ pub mod sso_provider_health;
 pub mod sso_providers;
 pub mod usage_logs;
 pub mod usage_summary_daily;
+pub mod user_connector_preferences;
 pub mod user_prompt_preferences;
 pub mod user_role_assignments;
 pub mod users;

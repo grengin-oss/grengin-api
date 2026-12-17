@@ -13,7 +13,7 @@ use crate::{
             ActiveSkillInfo, ArtifactSavedPayload, BudgetWarningPayload, ChatInput, ChatStream,
             ChatStreamEvent, ChatStreamEvents, ChatStreamPayload, ChatStreamToolCall,
             ChatStreamToolResult, ChatStreamToolStatus, ChatStreamWebSearchAction, ChatToolKind,
-            ResumeStreamQuery, SkillsActivePayload, ToolCallState,
+            McpReconnectRequiredEvent, ResumeStreamQuery, SkillsActivePayload, ToolCallState,
         },
         files::File,
     },
@@ -51,6 +51,10 @@ use crate::{
             response_stopped_event_data, stop_reason_for_provider_error, with_stop_reason,
         },
         chat_usage::{TurnEnd, TurnUsage, UsageTotals, with_usage_estimated},
+        connector_tokens::{
+            UserToken, needs_reconnect, reconnect_failure, sign_in_rejected, unavailable_failure,
+            user_token as connector_user_token,
+        },
         connector_tool_summary::{
             ToolFailure, connector_call_summary, result_summary, stored_tool_call, tool_details,
         },
@@ -60,9 +64,10 @@ use crate::{
         },
         department_policies::check_model_allowed,
         file_storage::{FileWrite, StorageCategory, safe_file_name, store_file_bytes},
+        mcp_client::McpClientError,
         mcp_helpers::{
             McpOauthErrorPayload, McpOauthPrompt, McpOauthRequiredEvent, build_mcp_oauth_prompt,
-            build_mcp_server_context, resolve_mcp_oauth_token, resolve_mcp_tool_descriptor,
+            build_mcp_server_context, resolve_mcp_tool_descriptor,
         },
         mcp_tools::{gateway_tool_output, load_mcp_tools, request_local_tool_names},
         message_branches::{ThreadEntry, add_to_thread, is_shown, last_shown_message},
@@ -1243,6 +1248,7 @@ pub async fn handle_chat_stream(
        let mut tool_inputs: HashMap<String, Value> = HashMap::new();
        let mut web_search_state: HashMap<String, StreamWebSearchState> = HashMap::new();
        let mut oauth_prompt_urls: HashMap<Uuid, McpOauthPrompt> = HashMap::new();
+       let mut reconnect_signalled: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
        let mut oauth_required_seen = false;
        let mut last_web_search_call_id: Option<String> = None;
        let mcp_tooling_enabled = supports_mcp_tools && !mcp_tool_lookup.is_empty();
@@ -2221,6 +2227,7 @@ pub async fn handle_chat_stream(
                                };
                                let mut oauth_prompt: Option<McpOauthPrompt> = None;
                                let mut oauth_prompt_event: Option<McpOauthPrompt> = None;
+                               let mut reconnect_required = false;
                                let exec_start = Instant::now();
                                let call_result = if let Some(error) = access_error {
                                    Err(ToolFailure::new(error, ToolCallState::Blocked))
@@ -2228,20 +2235,21 @@ pub async fn handle_chat_stream(
                                    let client = app_state.mcp_clients.read().await.get(&tool_ref.server_id).cloned();
                                    let requirement = client.as_ref().map(|client| client.connection_requirement());
                                    let requires_oauth = requirement.is_some_and(|requirement| requirement.signs_in_through_oauth());
-                                   let auth_token = if requirement.is_some_and(|requirement| requirement.needs_user_token()) {
-                                       match resolve_mcp_oauth_token(&app_state, claims.user_id, tool_ref.server_id,client.as_ref().and_then(|value|value.http_url_for_transport().ok()))
-                                           .await
-                                       {
-                                           Ok(token) => token,
-                                           Err(err) => {
-                                               eprintln!("mcp oauth token error: {:?}", err);
-                                               None
-                                           }
-                                       }
+                                   let user_token = if requirement.is_some_and(|requirement| requirement.needs_user_token()) {
+                                       connector_user_token(&app_state, claims.user_id, tool_ref.server_id, client.as_ref().and_then(|value| value.http_url_for_transport().ok())).await
                                    } else {
-                                       None
+                                       UserToken::Missing
                                    };
+                                   let issued = user_token.issued().cloned();
+                                   let auth_token = issued.as_ref().map(|issued| issued.secret.clone());
                                    match client {
+                                       Some(_) if requires_oauth && user_token == UserToken::ReconnectRequired => {
+                                           reconnect_required = true;
+                                           Err(reconnect_failure())
+                                       }
+                                       Some(_) if requires_oauth && user_token == UserToken::Unavailable => {
+                                           Err(unavailable_failure())
+                                       }
                                        Some(client) => {
                                            if requires_oauth && auth_token.is_none() {
                                                let prompt = if let Some(existing) =
@@ -2310,6 +2318,11 @@ pub async fn handle_chat_stream(
                                                        claims.user_id,
                                                    ),
                                                ).await {
+                                                   Some(Err(McpClientError::SignInRejected)) if requires_oauth => {
+                                                       let failure = sign_in_rejected(&app_state, claims.user_id, tool_ref.server_id, issued.as_ref()).await;
+                                                       reconnect_required = needs_reconnect(&failure);
+                                                       Err(failure)
+                                                   }
                                                    Some(result) => result.map_err(ToolFailure::from),
                                                    None => break,
                                                }
@@ -2322,6 +2335,21 @@ pub async fn handle_chat_stream(
                                    }
                                };
 
+                               if reconnect_required {
+                                   oauth_required_seen = true;
+                                   if reconnect_signalled.insert(tool_ref.server_id) {
+                                       let payload = McpReconnectRequiredEvent {
+                                           text: format!("Reconnect {} to continue.", tool_ref.server_name),
+                                           server_id: tool_ref.server_id,
+                                           server_name: tool_ref.server_name.clone(),
+                                           tool_name: tool_ref.original_name.clone(),
+                                           tool_call_id: call.tool_id.clone(),
+                                       };
+                                       yield Event::default()
+                                           .event("mcp_reconnect_required")
+                                           .data(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()));
+                                   }
+                               }
                                let duration_ms = exec_start.elapsed().as_millis() as i32;
                                let (output_payload, result_value, is_error, state, timeout_s) = match call_result {
                                    Ok(result) => {
