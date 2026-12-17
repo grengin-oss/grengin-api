@@ -106,6 +106,7 @@ pub mod reconfigure;
 pub mod reply_feed;
 pub mod reply_ledger;
 pub mod role_assignment;
+pub mod role_assignment_batch;
 pub mod role_definitions;
 #[cfg(test)]
 mod role_policy_tests;

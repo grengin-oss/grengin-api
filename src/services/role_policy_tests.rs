@@ -17,20 +17,28 @@ use crate::{
         encryption::{decrypt_key, encrypt_key},
         error::AuthError,
         permissions::{
-            PERMISSION_SYSTEM_MAINTAIN, ROLE_DEPARTMENT_ADMIN, ROLE_FINANCE_ADMIN, ROLE_HR_ADMIN,
-            ROLE_IT_ADMIN, ROLE_OBSERVER, ROLE_SUPER_ADMIN, ROLE_USER,
+            PERMISSION_ROLES_ASSIGN, PERMISSION_SYSTEM_MAINTAIN, ROLE_DEPARTMENT_ADMIN,
+            ROLE_FINANCE_ADMIN, ROLE_HR_ADMIN, ROLE_IT_ADMIN, ROLE_OBSERVER, ROLE_SUPER_ADMIN,
+            ROLE_USER,
         },
     },
-    dto::admin_roles::UserRoleAssignmentInput,
+    dto::admin_roles::{
+        RoleBatchFailureReason, RoleBatchOperationType, UserRoleAssignmentBatchRequest,
+        UserRoleAssignmentBatchResponse, UserRoleAssignmentInput,
+    },
     handlers::{
         admin_ai, admin_audit, admin_department, admin_roles, admin_sso_provider, admin_users,
         branding, mcp,
     },
     models::{mcp_servers, notifications, permissions, roles, users},
     services::{
-        department_helpers::tests::security_test_settings, notifications::emit_budget_alerts,
+        authorization::{AuthorizationService, PermissionScopeMode},
+        department_helpers::tests::security_test_settings,
+        notifications::emit_budget_alerts,
         role_assignment::load_role_permission_keys,
-        role_definitions::give_super_admin_every_permission, test_database::FreshDatabase,
+        role_assignment_batch::RoleBatchFailure,
+        role_definitions::give_super_admin_every_permission,
+        test_database::FreshDatabase,
     },
     state::{AppState, HIDDEN_SECRET, SharedState},
 };
@@ -555,5 +563,320 @@ async fn budget_alerts_reach_the_team_and_people_who_may_see_budgets() {
         expected.insert(w.user(name).await.id);
     }
     assert_eq!(reached, expected);
+    w.fresh.remove().await;
+}
+
+impl Workspace {
+    async fn batch(
+        &self,
+        actor: &str,
+        target: &str,
+        add: &[(&str, Option<Uuid>)],
+        remove: &[Uuid],
+    ) -> Result<UserRoleAssignmentBatchResponse, RoleBatchFailure> {
+        let mut inputs = Vec::new();
+        for (role, scope) in add {
+            inputs.push(UserRoleAssignmentInput {
+                role_id: self.role(role).await.id,
+                scope_department_id: *scope,
+            });
+        }
+        admin_roles::apply_user_role_batch(
+            self.claims(actor).await,
+            State(self.state.clone()),
+            Path(self.user(target).await.id),
+            Json(UserRoleAssignmentBatchRequest {
+                add: inputs,
+                remove: remove.to_vec(),
+            }),
+        )
+        .await
+        .map(|Json(batch)| batch)
+    }
+
+    // Each assignment as (role name, scope, assignment id), sorted.
+    async fn held(&self, target: &str) -> Vec<(String, Option<Uuid>, Uuid)> {
+        let (_, Json(list)) = admin_roles::list_user_role_assignments(
+            self.claims("owner").await,
+            State(self.state.clone()),
+            Path(self.user(target).await.id),
+        )
+        .await
+        .expect("assignments");
+        let mut held: Vec<_> = list
+            .assignments
+            .into_iter()
+            .map(|a| (a.role_name, a.scope_department_id, a.id))
+            .collect();
+        held.sort();
+        held
+    }
+}
+
+fn refused(
+    result: Result<UserRoleAssignmentBatchResponse, RoleBatchFailure>,
+) -> (AuthError, RoleBatchOperationType, RoleBatchFailureReason) {
+    let failure = result.err().expect("refused");
+    let operation = failure.operation.expect("failed operation");
+    (failure.error, operation.operation, operation.reason)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_role_moves_from_all_departments_to_specific_ones_in_one_batch() {
+    let w = Workspace::create().await;
+    let everywhere = w
+        .assign("owner", "member", ROLE_OBSERVER, None)
+        .await
+        .expect("observer everywhere");
+    let moves: [(&str, Option<Uuid>); 2] = [
+        (ROLE_OBSERVER, Some(w.sales)),
+        (ROLE_OBSERVER, Some(w.emea)),
+    ];
+
+    let batch = w
+        .batch("owner", "member", &moves, &[everywhere])
+        .await
+        .unwrap_or_else(|f| panic!("{:?}", f.error));
+    assert_eq!(batch.added.len(), 2);
+    assert_eq!(batch.removed, vec![everywhere]);
+    let held = w.held("member").await;
+    let mut scopes: Vec<_> = held
+        .iter()
+        .filter(|(role, ..)| role == ROLE_OBSERVER)
+        .map(|(_, scope, _)| *scope)
+        .collect();
+    scopes.sort();
+    let mut expected = vec![Some(w.sales), Some(w.emea)];
+    expected.sort();
+    assert_eq!(scopes, expected);
+    let mut returned: Vec<_> = batch
+        .assignments
+        .into_iter()
+        .map(|a| (a.role_name, a.scope_department_id, a.id))
+        .collect();
+    returned.sort();
+    assert_eq!(
+        returned, held,
+        "the response is the full list after the batch"
+    );
+
+    let again = w
+        .batch("owner", "member", &moves, &[])
+        .await
+        .unwrap_or_else(|f| panic!("{:?}", f.error));
+    assert!(
+        again.added.is_empty(),
+        "adding what is held changes nothing"
+    );
+    assert_eq!(w.held("member").await, held);
+
+    let observers = w.held("member").await;
+    let back = w
+        .batch(
+            "owner",
+            "member",
+            &[(ROLE_OBSERVER, None)],
+            &observers
+                .iter()
+                .filter(|(role, ..)| role == ROLE_OBSERVER)
+                .map(|(.., id)| *id)
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{:?}", f.error));
+    assert_eq!(back.added.len(), 1);
+    assert_eq!(back.removed.len(), 2);
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_refused_batch_changes_nothing_and_names_the_refused_change() {
+    let w = Workspace::create().await;
+    let everywhere = w
+        .assign("owner", "member", ROLE_OBSERVER, None)
+        .await
+        .expect("observer everywhere");
+    let before = w.held("member").await;
+    let sales = Some(w.sales);
+
+    let (error, kind, reason) = refused(
+        w.batch(
+            "owner",
+            "member",
+            &[(ROLE_IT_ADMIN, None)],
+            &[Uuid::new_v4()],
+        )
+        .await,
+    );
+    assert!(matches!(error, AuthError::ResourceNotFound));
+    assert_eq!(
+        (kind, reason),
+        (
+            RoleBatchOperationType::Remove,
+            RoleBatchFailureReason::AssignmentNotFound
+        )
+    );
+
+    let (error, kind, reason) = refused(
+        w.batch(
+            "owner",
+            "member",
+            &[(ROLE_IT_ADMIN, None), (ROLE_OBSERVER, Some(Uuid::new_v4()))],
+            &[],
+        )
+        .await,
+    );
+    assert!(matches!(error, AuthError::ResourceNotFound));
+    assert_eq!(
+        (kind, reason),
+        (
+            RoleBatchOperationType::Add,
+            RoleBatchFailureReason::DepartmentNotFound
+        )
+    );
+
+    let (error, _, reason) = refused(
+        w.batch(
+            "owner",
+            "member",
+            &[(ROLE_IT_ADMIN, None), (ROLE_OBSERVER, sales)],
+            &[],
+        )
+        .await,
+    );
+    assert!(matches!(error, AuthError::DbConflict));
+    assert_eq!(reason, RoleBatchFailureReason::ScopeConflict);
+
+    let (error, _, reason) = refused(
+        w.batch("owner", "member", &[(ROLE_OBSERVER, None)], &[everywhere])
+            .await,
+    );
+    assert!(matches!(error, AuthError::DbConflict));
+    assert_eq!(reason, RoleBatchFailureReason::AddedAndRemoved);
+
+    let (error, _, reason) = refused(
+        w.batch("owner", "member", &[(ROLE_DEPARTMENT_ADMIN, None)], &[])
+            .await,
+    );
+    assert!(matches!(error, AuthError::DbConflict));
+    assert_eq!(reason, RoleBatchFailureReason::DepartmentRequired);
+
+    assert_eq!(w.held("member").await, before);
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_batch_allows_exactly_what_the_single_endpoints_allow() {
+    let w = Workspace::create().await;
+    let sales = Some(w.sales);
+    let emea = Some(w.emea);
+    let cases: [(&str, &str, &str, Option<Uuid>); 6] = [
+        ("lead", "member", ROLE_OBSERVER, sales),
+        ("lead", "member", ROLE_OBSERVER, None),
+        ("sublead", "member", ROLE_OBSERVER, sales),
+        ("hr", "member", ROLE_IT_ADMIN, None),
+        ("hr", "submember", ROLE_DEPARTMENT_ADMIN, emea),
+        ("it", "member", ROLE_OBSERVER, None),
+    ];
+    for (actor, target, role, scope) in cases {
+        let before = w.held(target).await;
+        let batch = w.batch(actor, target, &[(role, scope)], &[]).await;
+        let after_batch = w.held(target).await;
+        if let Ok(done) = &batch {
+            let added: Vec<Uuid> = done.added.iter().map(|a| a.id).collect();
+            w.batch("owner", target, &[], &added)
+                .await
+                .unwrap_or_else(|f| panic!("{:?}", f.error));
+        }
+        assert_eq!(w.held(target).await, before);
+        let single = w.assign(actor, target, role, scope).await;
+        assert_eq!(
+            batch.is_ok(),
+            single.is_ok(),
+            "{actor} gives {target} {role} at {scope:?}"
+        );
+        match (&batch, &single) {
+            (Ok(_), Ok(id)) => {
+                assert_eq!(after_batch.len(), before.len() + 1);
+                w.batch("owner", target, &[], &[*id])
+                    .await
+                    .unwrap_or_else(|f| panic!("{:?}", f.error));
+            }
+            (Err(failure), Err(error)) => {
+                assert_eq!(after_batch, before);
+                assert_eq!(failure.error.to_detail().0, error.to_detail().0);
+                // Someone who may assign no role anywhere is refused before any change is looked at.
+                let reason = failure.operation.as_ref().map(|operation| operation.reason);
+                let assigns_somewhere = AuthorizationService::new(&w.fresh.db)
+                    .user_has_permission(
+                        w.user(actor).await.id,
+                        PERMISSION_ROLES_ASSIGN,
+                        None,
+                        PermissionScopeMode::AllowAnyScope,
+                    )
+                    .await
+                    .unwrap();
+                let expected = assigns_somewhere.then_some(RoleBatchFailureReason::NotAllowed);
+                assert_eq!(
+                    reason, expected,
+                    "{actor} gives {target} {role} at {scope:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let owner_grant = w
+        .held("owner")
+        .await
+        .into_iter()
+        .find(|(role, ..)| role == ROLE_SUPER_ADMIN)
+        .map(|(.., id)| id)
+        .expect("owner's super admin grant");
+    let (error, kind, reason) = refused(w.batch("hr", "owner", &[], &[owner_grant]).await);
+    assert!(denied::<()>(Err(error)));
+    assert_eq!(
+        (kind, reason),
+        (
+            RoleBatchOperationType::Remove,
+            RoleBatchFailureReason::NotAllowed
+        )
+    );
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_batch_cannot_remove_every_super_admin() {
+    let w = Workspace::create().await;
+    let owner_grant = w
+        .held("owner")
+        .await
+        .into_iter()
+        .find(|(role, ..)| role == ROLE_SUPER_ADMIN)
+        .map(|(.., id)| id)
+        .expect("owner's grant");
+    let (error, kind, reason) = refused(w.batch("owner", "owner", &[], &[owner_grant]).await);
+    assert!(matches!(error, AuthError::LastActiveSuperAdmin));
+    assert_eq!(
+        (kind, reason),
+        (
+            RoleBatchOperationType::Remove,
+            RoleBatchFailureReason::LastSuperAdmin
+        )
+    );
+
+    let second = w
+        .assign("owner", "member", ROLE_SUPER_ADMIN, None)
+        .await
+        .expect("second super admin");
+    w.batch("owner", "owner", &[], &[owner_grant])
+        .await
+        .unwrap_or_else(|f| panic!("{:?}", f.error));
+    let (error, ..) = refused(w.batch("member", "member", &[], &[second]).await);
+    assert!(matches!(error, AuthError::LastActiveSuperAdmin));
     w.fresh.remove().await;
 }
