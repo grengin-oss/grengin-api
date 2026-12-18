@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
+    dto::connector_console::ConnectorConnectionState,
     dto::connectors::{
         BrokerStatus, BrokerToken, CompleteConnectorRequest, ConnectConnectorRequest,
         ConnectorConnection,
@@ -16,6 +17,8 @@ use crate::{
     services::{
         auth_audit::record_auth_event,
         connector_broker::{BrokerIssue, ConnectorBroker, ConnectorError, random_secret},
+        connector_chat_tools::clear_chat_preference,
+        connector_tokens::IssuedToken,
         mcp_oauth::{OAuthRefreshLocks, StoredToken, seal_token},
         mcp_tools::usable_server_ids,
         native_connector_broker::{
@@ -24,7 +27,7 @@ use crate::{
     },
     state::SharedState,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, QueryTrait, Set, TransactionTrait,
@@ -250,16 +253,27 @@ async fn save_status(
     {
         return Err(AppError::ServiceTemporarilyUnavailable);
     }
-    let changed = row.status != reply.status;
+    // A connection marked failed locally (the provider rejected its token) stays failed even while
+    // the broker still reports it connected; the user reconnects with a new connection.
+    let status = if matches!(
+        row.status,
+        ConnectorStatus::Failed | ConnectorStatus::Expired
+    ) && reply.status == ConnectorStatus::Connected
+    {
+        row.status.clone()
+    } else {
+        reply.status.clone()
+    };
+    let changed = row.status != status;
     let id = row.id;
-    let newly_connected = reply.status == ConnectorStatus::Connected && row.connected_at.is_none();
+    let newly_connected = status == ConnectorStatus::Connected && row.status != status;
     let mut model: connectors::ActiveModel = row.into();
     if newly_connected {
         model.connected_at = Set(Some(Utc::now()));
     }
-    model.status = Set(reply.status.clone());
+    model.status = Set(status.clone());
     model.mcp_url = Set(reply.mcp_url);
-    model.authorization_url = Set(if reply.status == ConnectorStatus::Pending {
+    model.authorization_url = Set(if status == ConnectorStatus::Pending {
         reply.authorization_url
     } else {
         None
@@ -282,13 +296,61 @@ async fn save_status(
             &transaction,
             "connector.status_changed",
             Some(user),
-            json!({"connection_id":id,"status":reply.status}),
+            json!({"connection_id":id,"status":status}),
         )
         .await
         .map_err(|_| AppError::DbTimeout)?;
     }
     transaction.commit().await.map_err(database_error)?;
     Ok(saved)
+}
+
+async fn save_reconnect_required(
+    state: &SharedState,
+    user: Uuid,
+    id: Uuid,
+) -> Result<(), AppError> {
+    let transaction = state.database.begin().await.map_err(database_error)?;
+    // Only the connection that failed, and only while it is still connected: a disconnect or a
+    // replacement since then is left alone.
+    let updated = connectors::Entity::update_many()
+        .set(connectors::ActiveModel {
+            status: Set(ConnectorStatus::Failed),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        })
+        .filter(connectors::Column::Id.eq(id))
+        .filter(connectors::Column::UserId.eq(user))
+        .filter(connectors::Column::Status.eq(ConnectorStatus::Connected))
+        .exec(&transaction)
+        .await
+        .map_err(database_error)?;
+    if updated.rows_affected == 0 {
+        return Ok(());
+    }
+    record_auth_event(
+        &transaction,
+        "connector.status_changed",
+        Some(user),
+        json!({"connection_id":id,"status":ConnectorStatus::Failed,"reason":"reconnect_required"}),
+    )
+    .await
+    .map_err(|_| AppError::DbTimeout)?;
+    transaction.commit().await.map_err(database_error)
+}
+
+pub fn broker_connection_state(
+    status: &ConnectorStatus,
+    connected_at: Option<DateTime<Utc>>,
+) -> ConnectorConnectionState {
+    match status {
+        ConnectorStatus::Connected => ConnectorConnectionState::Connected,
+        // connected_at survives only while the user still wants the connector: a disconnect clears
+        // it, a sign-in that never finished has none. A connection that stopped working, and its
+        // replacement while the user signs in again, keep it.
+        _ if connected_at.is_some() => ConnectorConnectionState::NeedsReconnect,
+        _ => ConnectorConnectionState::NotConnected,
+    }
 }
 
 pub async fn list_connections(
@@ -333,6 +395,23 @@ pub async fn start_connection(
         return Err(AppError::ResourceNotFound.into());
     }
     let broker = ConnectorBroker::from_env()?;
+    let mut replaced_connected_at = None;
+    // A connection that stopped working (failed, expired, or a disconnect still finishing) is
+    // replaced: signing in again always gives a new connection with explicit consent.
+    if let Some(stopped) = connectors::Entity::find()
+        .filter(connectors::Column::UserId.eq(user))
+        .filter(connectors::Column::ConnectorKey.eq(&key))
+        .one(&state.database)
+        .await
+        .map_err(database_error)?
+        .filter(|row| replaceable(row, &request, native.as_ref(), state))
+    {
+        replaced_connected_at = stopped.connected_at;
+        let retired = retire_connection(state, user, stopped, Some(user), false).await?;
+        if retired.revocation_pending {
+            return Err(AppError::DbConflict.into());
+        }
+    }
     let creation_lock = CREATION_LOCKS.lock(user, Uuid::nil()).await;
     let existing = connectors::Entity::find()
         .filter(connectors::Column::UserId.eq(user))
@@ -371,7 +450,7 @@ pub async fn start_connection(
             mcp_url: Set(None),
             scopes: Set(json!([])),
             expires_at: Set(None),
-            connected_at: Set(None),
+            connected_at: Set(replaced_connected_at),
             created_at: Set(timestamp),
             updated_at: Set(timestamp),
         };
@@ -389,10 +468,7 @@ pub async fn start_connection(
         row
     };
     drop(creation_lock);
-    if matches!(
-        row.status,
-        ConnectorStatus::Expired | ConnectorStatus::Failed | ConnectorStatus::Revoked
-    ) {
+    if stopped(&row.status) {
         return Err(AppError::DbConflict.into());
     }
     let mut body = json!({"connection_id":row.id,"user_id":user,"connector_key":key,"version":request.version,
@@ -406,6 +482,27 @@ pub async fn start_connection(
     let reply: BrokerStatus = broker.post("/v1/connectors/start", &body).await?;
     row = save_status(state, user, row, reply).await?;
     Ok(public(row))
+}
+
+fn replaceable(
+    row: &connectors::Model,
+    request: &ConnectConnectorRequest,
+    native: Option<&NativeBrokerIdentity>,
+    state: &SharedState,
+) -> bool {
+    stopped(&row.status)
+        && row.catalog_version == request.version
+        && row.server_id == request.server_id
+        && (row.encrypted_grant.is_none()
+            || opened_grant(state, row)
+                .is_ok_and(|(_, sealed)| same_binding(sealed.as_ref(), native)))
+}
+
+fn stopped(status: &ConnectorStatus) -> bool {
+    matches!(
+        status,
+        ConnectorStatus::Expired | ConnectorStatus::Failed | ConnectorStatus::Revoked
+    )
 }
 
 fn connector_redirect_uri(configured: &str) -> Result<String, AppError> {
@@ -469,14 +566,32 @@ async fn disconnect_connection_as(
 ) -> Result<ConnectorConnection, ConnectorError> {
     let row = owned(state, user, id).await?;
     let _lock = LOCKS.lock(user, lock_id(&row.connector_key)).await;
-    let mut row = owned(state, user, id).await?;
-    if row.status != ConnectorStatus::Revoked {
+    let row = owned(state, user, id).await?;
+    retire_connection(state, user, row, actor, true).await
+}
+
+// Caller holds the connector lock. A replacement keeps the user's chat switch; a disconnect forgets it.
+async fn retire_connection(
+    state: &SharedState,
+    user: Uuid,
+    mut row: connectors::Model,
+    actor: Option<Uuid>,
+    forget_choice: bool,
+) -> Result<ConnectorConnection, ConnectorError> {
+    let id = row.id;
+    if row.status != ConnectorStatus::Revoked || (forget_choice && row.connected_at.is_some()) {
         let transaction = state.database.begin().await.map_err(database_error)?;
         let mut active: connectors::ActiveModel = row.into();
         active.status = Set(ConnectorStatus::Revoked);
         active.authorization_url = Set(None);
+        if forget_choice {
+            active.connected_at = Set(None);
+        }
         active.updated_at = Set(Utc::now());
         row = active.update(&transaction).await.map_err(database_error)?;
+        if forget_choice && let Some(server) = row.server_id {
+            clear_chat_preference(&transaction, user, server).await?;
+        }
         record_auth_event(
             &transaction,
             "connector.disconnect_requested",
@@ -636,7 +751,7 @@ pub async fn resolve_mcp_connection_token(
     user: Uuid,
     server: Uuid,
     client_url: Option<&str>,
-) -> Result<Option<Option<String>>, AppError> {
+) -> Result<Option<Option<IssuedToken>>, AppError> {
     let row = connectors::Entity::find()
         .filter(connectors::Column::UserId.eq(user))
         .filter(connectors::Column::ServerId.eq(server))
@@ -667,19 +782,27 @@ pub async fn resolve_mcp_connection_token(
     if !same_mcp_endpoint(row.mcp_url.as_deref(), client_url) {
         return Err(AppError::ResourceNotFound);
     }
-    let token: BrokerToken = ConnectorBroker::from_env()?
+    let token: BrokerToken = match ConnectorBroker::from_env()?
         .post(
             &format!("/v1/connectors/{}/token", row.id),
             &json!({"user_id":user,"connection_grant":grant(state,&row)?}),
         )
-        .await?;
+        .await
+    {
+        Ok(token) => token,
+        Err(ConnectorError::Broker(BrokerIssue::ReconnectRequired)) => {
+            save_reconnect_required(state, user, row.id).await?;
+            return Ok(Some(None));
+        }
+        Err(error) => return Err(error.into()),
+    };
     if token.access_token.trim().is_empty()
         || token.access_token.len() > 16384
         || token.expires_at.is_some_and(|expiry| expiry <= Utc::now())
     {
         return Err(AppError::ServiceTemporarilyUnavailable);
     }
-    Ok(Some(Some(token.access_token)))
+    Ok(Some(Some(IssuedToken::broker(token.access_token))))
 }
 
 fn same_mcp_endpoint(expected: Option<&str>, actual: Option<&str>) -> bool {
@@ -714,7 +837,7 @@ pub async fn pending_authorization(
 pub async fn cached_mcp_statuses(
     state: &SharedState,
     user: Uuid,
-) -> Result<std::collections::HashMap<Uuid, bool>, AppError> {
+) -> Result<std::collections::HashMap<Uuid, ConnectorConnectionState>, AppError> {
     Ok(connectors::Entity::find()
         .filter(connectors::Column::UserId.eq(user))
         .all(&state.database)
@@ -723,7 +846,7 @@ pub async fn cached_mcp_statuses(
         .into_iter()
         .filter_map(|row| {
             row.server_id
-                .map(|id| (id, row.status == ConnectorStatus::Connected))
+                .map(|id| (id, broker_connection_state(&row.status, row.connected_at)))
         })
         .collect())
 }
@@ -897,6 +1020,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_sign_in_that_stopped_working_needs_reconnect() {
+        use ConnectorConnectionState::*;
+        let signed_in = Some(Utc::now());
+        assert_eq!(
+            broker_connection_state(&ConnectorStatus::Connected, signed_in),
+            Connected
+        );
+        // Stopped, or being replaced while the user signs in again: still theirs, needs them.
+        // Without connected_at it was disconnected or never finished signing in.
+        for status in [
+            ConnectorStatus::Failed,
+            ConnectorStatus::Expired,
+            ConnectorStatus::Revoked,
+            ConnectorStatus::Pending,
+            ConnectorStatus::AwaitingConfirmation,
+        ] {
+            assert_eq!(broker_connection_state(&status, signed_in), NeedsReconnect);
+            assert_eq!(broker_connection_state(&status, None), NotConnected);
+        }
+    }
+
+    #[test]
     fn public_connection_never_serializes_credentials() {
         let row = connectors::Model {
             id: Uuid::new_v4(),
@@ -958,8 +1103,21 @@ mod tests {
             .await
             .unwrap();
         assert!(connectors::Entity::find().all(db).await.is_err());
+        assert!(
+            crate::models::user_connector_preferences::Entity::find()
+                .all(db)
+                .await
+                .is_err()
+        );
         migration::Migrator::up(db, None).await.unwrap();
         assert!(connectors::Entity::find().all(db).await.unwrap().is_empty());
+        assert!(
+            crate::models::user_connector_preferences::Entity::find()
+                .all(db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         fresh.remove().await;
     }
 }

@@ -35,9 +35,11 @@ pub mod client_ip;
 #[cfg(test)]
 mod connector_access_tests;
 pub mod connector_broker;
+pub mod connector_chat_tools;
 pub mod connector_console_helpers;
 pub mod connector_limits;
 pub mod connector_sign_ins;
+pub mod connector_tokens;
 pub mod connector_tool_summary;
 pub mod connectors_helpers;
 pub mod conversation_access;

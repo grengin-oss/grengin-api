@@ -152,18 +152,14 @@ pub fn catalog_connection_state(
     server: &mcp_servers::Model,
     integration: &ConnectorIntegration,
     connection: Option<&mcp_connections::Model>,
-    broker_connected: Option<bool>,
+    broker_state: Option<ConnectorConnectionState>,
     now: DateTime<Utc>,
 ) -> ConnectorConnectionState {
     if !server.enabled || integration.authentication == ConnectorAuthenticationMethod::Unavailable {
         return ConnectorConnectionState::Unavailable;
     }
-    if let Some(connected) = broker_connected {
-        return if connected {
-            ConnectorConnectionState::Connected
-        } else {
-            ConnectorConnectionState::NotConnected
-        };
+    if let Some(state) = broker_state {
+        return state;
     }
     if !integration.per_user_credentials {
         return if server.status.as_deref() == Some("connected") {

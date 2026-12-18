@@ -791,7 +791,8 @@ async fn redirects_are_not_followed_and_vendor_errors_are_redacted() {
         error,
         ConnectorError::Http {
             status: 429,
-            retry_after_seconds: Some(12)
+            retry_after_seconds: Some(12),
+            redirected: false,
         }
     ));
     assert!(!format!("{error:?}").contains("secret-token"));
