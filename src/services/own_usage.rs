@@ -18,6 +18,7 @@ use crate::{
         me::{OwnUsage, OwnUsageDay, OwnUsageQuery},
     },
     models::usage_logs,
+    services::analytics::ensure_supported_period,
 };
 
 const DEFAULT_DAYS: i64 = 30;
@@ -60,6 +61,7 @@ fn period(query: &OwnUsageQuery, today: NaiveDate) -> Result<(NaiveDate, NaiveDa
             .checked_sub_signed(Duration::days(DEFAULT_DAYS - 1))
             .ok_or(AuthError::InvalidRequest { field: "end_date" })?,
     };
+    ensure_supported_period(Some(start), Some(end))?;
     if (0..MAX_DAYS).contains(&(end - start).num_days()) {
         Ok((start, end))
     } else {
@@ -241,6 +243,15 @@ mod tests {
             end_date: Some(NaiveDate::MIN),
         };
         assert!(period(&earliest, today).is_err());
+        let ancient = NaiveDate::from_ymd_opt(-5000, 1, 1);
+        let before_postgres = OwnUsageQuery {
+            start_date: ancient,
+            end_date: ancient,
+        };
+        assert!(matches!(
+            period(&before_postgres, today),
+            Err(AuthError::InvalidRequest { .. })
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]

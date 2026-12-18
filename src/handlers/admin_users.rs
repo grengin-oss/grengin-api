@@ -57,6 +57,15 @@ pub async fn get_user_by_id(
     State(app_state): State<SharedState>,
     Path(user_id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<User>), AuthError> {
+    AuthorizationService::new(&app_state.database)
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_USERS_VIEW,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
     let user = users::Entity::find_by_id(user_id)
         .one(&app_state.database)
         .await
@@ -323,6 +332,15 @@ pub async fn update_user(
     Path(user_id): Path<Uuid>,
     Json(req): Json<UserUpdate>,
 ) -> Result<StatusCode, AuthError> {
+    AuthorizationService::new(&app_state.database)
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_USERS_MANAGE,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
     let model = users::Entity::find_by_id(user_id)
         .one(&app_state.database)
         .await
@@ -420,6 +438,15 @@ pub async fn patch_user_status(
     Path(user_id): Path<Uuid>,
     Json(req): Json<UserPatchRequest>,
 ) -> Result<(StatusCode, &'static str), AuthError> {
+    AuthorizationService::new(&app_state.database)
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_USERS_MANAGE,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
     let authz = AuthorizationService::new(&app_state.database);
     let is_super_admin = authz
         .user_has_role_name(claims.user_id, "Super Admin")
@@ -478,6 +505,15 @@ pub async fn delete_user(
     State(app_state): State<SharedState>,
     Path(user_id): Path<Uuid>,
 ) -> Result<StatusCode, AuthError> {
+    AuthorizationService::new(&app_state.database)
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_USERS_MANAGE,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
     let user = users::Entity::find_by_id(user_id)
         .one(&app_state.database)
         .await

@@ -576,6 +576,15 @@ pub async fn assign_role_to_user(
     Json(req): Json<UserRoleAssignmentInput>,
 ) -> Result<(StatusCode, Json<UserRoleAssignmentDto>), AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
+    authz
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_ROLES_ASSIGN,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
 
     let role = roles::Entity::find_by_id(req.role_id)
         .one(&app_state.database)
@@ -732,6 +741,15 @@ pub async fn remove_role_from_user(
     Path((user_id, assignment_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
+    authz
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_ROLES_ASSIGN,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
 
     let assignment = user_role_assignments::Entity::find_by_id(assignment_id)
         .one(&app_state.database)

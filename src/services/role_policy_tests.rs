@@ -1166,3 +1166,97 @@ async fn cached(w: &Workspace, id: Uuid) -> rust_decimal::Decimal {
         .unwrap()
         .expect("department")
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn department_admin_lists_cannot_change_people_the_actor_may_not_manage() {
+    let w = Workspace::create().await;
+    w.fresh
+        .db
+        .execute_unprepared(
+            r#"INSERT INTO role_permissions ("roleId", "permissionId")
+                 SELECT hr.id, rp."permissionId" FROM roles hr, role_permissions rp
+                 JOIN roles da ON da.id = rp."roleId"
+                 WHERE hr.name = 'HR Admin' AND da.name = 'Department Admin'
+               ON CONFLICT DO NOTHING"#,
+        )
+        .await
+        .expect("HR Admin may grant Department Admin");
+    let set_admins = |admins: Vec<Uuid>| {
+        serde_json::from_value::<crate::dto::admin_department::DepartmentUpdate>(
+            json!({ "admin_ids": admins }),
+        )
+        .unwrap()
+    };
+    let lead = w.user("lead").await.id;
+    for outranks in ["owner", "it"] {
+        let target = w.user(outranks).await.id;
+        assert!(denied(
+            admin_department::update_department(
+                w.claims("hr").await,
+                State(w.state.clone()),
+                Path(w.sales),
+                Json(set_admins(vec![lead, target])),
+            )
+            .await
+            .map(|_| ())
+        ));
+    }
+    admin_department::update_department(
+        w.claims("hr").await,
+        State(w.state.clone()),
+        Path(w.sales),
+        Json(set_admins(vec![lead, w.user("member").await.id])),
+    )
+    .await
+    .map(|_| ())
+    .unwrap();
+    let created = admin_department::create_department(
+        w.claims("hr").await,
+        State(w.state.clone()),
+        Json(
+            serde_json::from_value(
+                json!({ "name": "Ops", "description": "", "admin_ids": [w.user("owner").await.id] }),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .map(|_| ());
+    assert!(denied(created));
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_member_learns_nothing_about_users_or_roles_from_admin_endpoints() {
+    let w = Workspace::create().await;
+    let target = w.user("hr").await.id;
+    for user_id in [target, Uuid::new_v4()] {
+        assert!(denied(
+            admin_users::get_user_by_id(
+                w.claims("member").await,
+                State(w.state.clone()),
+                Path(user_id),
+            )
+            .await
+            .map(|_| ())
+        ));
+    }
+    for role_id in [w.role(ROLE_DEPARTMENT_ADMIN).await.id, Uuid::new_v4()] {
+        assert!(denied(
+            admin_roles::assign_role_to_user(
+                w.claims("member").await,
+                State(w.state.clone()),
+                Path(target),
+                Json(UserRoleAssignmentInput {
+                    role_id,
+                    scope_department_id: None,
+                }),
+            )
+            .await
+            .map(|_| ())
+        ));
+    }
+    w.fresh.remove().await;
+}
