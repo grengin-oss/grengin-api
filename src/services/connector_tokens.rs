@@ -66,10 +66,19 @@ pub enum TokenSource {
     Direct,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IssuedToken {
     pub secret: String,
     pub source: TokenSource,
+}
+
+impl std::fmt::Debug for IssuedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedToken")
+            .field("secret", &"<redacted>")
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 impl IssuedToken {

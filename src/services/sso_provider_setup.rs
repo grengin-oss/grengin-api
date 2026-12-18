@@ -42,7 +42,7 @@ use crate::{
             secret_destination_changed, workspace_redirect_url,
         },
     },
-    state::SharedState,
+    state::{HIDDEN_SECRET, SharedState},
 };
 
 struct CatalogTemplate {
@@ -685,7 +685,10 @@ impl ProviderViews {
 
     fn setup(&self, app_state: &SharedState, model: &sso_providers::Model) -> Setup {
         let missing = missing_fields(app_state, model);
-        let configuration = configuration_from_model(model);
+        let mut configuration = configuration_from_model(model);
+        if !self.manages {
+            hide_configured_secrets(&mut configuration);
+        }
         let health = provider_health(HealthInputs {
             provider: model,
             recorded: self.health.get(&model.id),
@@ -786,6 +789,21 @@ impl ProviderViews {
     }
 }
 
+// A custom OAuth2 provider may need an API key in a header or an authorization parameter.
+fn hide_configured_secrets(configuration: &mut OidcProviderConfiguration) {
+    let headers = configuration
+        .oauth2
+        .iter_mut()
+        .flat_map(|profile| profile.api_headers.values_mut());
+    for value in configuration
+        .authorization_params
+        .values_mut()
+        .chain(headers)
+    {
+        *value = HIDDEN_SECRET.to_string();
+    }
+}
+
 fn configuration_from_model(model: &sso_providers::Model) -> OidcProviderConfiguration {
     OidcProviderConfiguration::from_value_for_provider(
         model.configuration.as_ref(),
@@ -877,6 +895,36 @@ mod tests {
 
     fn configuration() -> OidcProviderConfiguration {
         OidcProviderConfiguration::default()
+    }
+
+    #[test]
+    fn a_viewer_sees_which_secrets_are_configured_but_not_their_values() {
+        let mut configuration = OidcProviderConfiguration {
+            authorization_params: [("audience".to_string(), "s3cret".to_string())].into(),
+            oauth2: Some(
+                serde_json::from_value(serde_json::json!({
+                    "authorizationUrl": "https://idp.example/authorize",
+                    "tokenUrl": "https://idp.example/token",
+                    "apiHeaders": {"X-Api-Key": "s3cret"},
+                    "profile": {"url": "https://idp.example/me", "subject": "/id", "email": "/email"},
+                    "verifiedEmails": {"url": "https://idp.example/emails", "address": "/email",
+                                       "verified": "/verified", "primary": "/primary"},
+                }))
+                .expect("profile"),
+            ),
+            ..configuration()
+        };
+        hide_configured_secrets(&mut configuration);
+        let shown = serde_json::to_string(&configuration).expect("serialized");
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert_eq!(
+            configuration.authorization_params["audience"],
+            HIDDEN_SECRET
+        );
+        assert_eq!(
+            configuration.oauth2.expect("profile").api_headers["X-Api-Key"],
+            HIDDEN_SECRET
+        );
     }
 
     #[test]

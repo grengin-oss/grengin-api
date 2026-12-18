@@ -561,12 +561,14 @@ async fn claim_existing_user(
     if user.google_id.is_none()
         && let Some(google_id) = login.legacy_subject("google")
     {
-        active_user.google_id = Set(Some(google_id));
+        active_user.google_id =
+            Set(unless_held_elsewhere(txn, users::Column::GoogleId, google_id, user.id).await?);
     }
     if user.azure_id.is_none()
         && let Some(azure_id) = login.legacy_subject("azure")
     {
-        active_user.azure_id = Set(Some(azure_id));
+        active_user.azure_id =
+            Set(unless_held_elsewhere(txn, users::Column::AzureId, azure_id, user.id).await?);
     }
     active_user.identities = Set(login.identities_with(&user.identity_map()));
     active_user.updated_at = Set(Utc::now());
@@ -576,6 +578,27 @@ async fn claim_existing_user(
         AuthError::ServiceTemporarilyUnavailable
     })?;
     Ok(Some(user))
+}
+
+// The legacy columns are unique and a deleted account keeps its subject there. A live account
+// signing in with a subject a deleted one still holds keeps it in `identities` only, which sign-in
+// reads first. Checked up front because the unique violation's message would log the subject.
+async fn unless_held_elsewhere(
+    txn: &DatabaseTransaction,
+    column: users::Column,
+    subject: String,
+    user_id: Uuid,
+) -> Result<Option<String>, AuthError> {
+    let held = users::Entity::find()
+        .filter(column.eq(subject.as_str()))
+        .filter(users::Column::Id.ne(user_id))
+        .count(txn)
+        .await
+        .map_err(|_| {
+            eprintln!("db error while checking a legacy subject column");
+            AuthError::ServiceTemporarilyUnavailable
+        })?;
+    Ok((held == 0).then_some(subject))
 }
 
 // A deleted account keeps its identities, legacy subject (unique) and email, so provisioning would either
@@ -2181,6 +2204,81 @@ mod tests {
         ));
         assert_eq!(user_count(db).await, 3);
         fresh.remove().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_deleted_person_signs_in_again_only_once_invited_again() {
+        let linking = EmailLinkingMode::VerifiedEmail;
+        for provider in ["google", "azure"] {
+            let fresh = FreshDatabase::create().await;
+            let db = &fresh.db;
+            crate::services::owner_bootstrap::ensure_bootstrap_super_admin(
+                db,
+                Some("owner@example.com"),
+            )
+            .await
+            .expect("bootstrap owner");
+            let login = SsoLogin {
+                provider,
+                proxy_assertion: true,
+                ..keycloak_login("ada-subject", "ada@example.com", &linking)
+            };
+            assert!(matches!(
+                resolve_sso_user(db, &login).await,
+                Err(AuthError::AccountPendingApproval)
+            ));
+            let removed = users::Entity::find()
+                .filter(users::Column::Email.eq("ada@example.com"))
+                .one(db)
+                .await
+                .expect("ada lookup")
+                .expect("ada row");
+            let removed_id = removed.id;
+            let mut deleted: users::ActiveModel = removed.into();
+            deleted.status = Set(UserStatus::Deleted);
+            deleted.update(db).await.expect("delete ada");
+            assert!(matches!(
+                resolve_sso_user(db, &login).await,
+                Err(AuthError::AccountDeactivated)
+            ));
+
+            let invited = users::Model {
+                email: "ada@example.com".to_string(),
+                ..invited_user()
+            };
+            let invited_id = invited.id;
+            users::ActiveModel::from(invited)
+                .insert(db)
+                .await
+                .expect("invite");
+            for _ in 0..2 {
+                let user = resolve_sso_user(db, &login)
+                    .await
+                    .unwrap_or_else(|error| panic!("{provider}: {error:?}"));
+                assert_eq!(user.id, invited_id, "{provider}");
+            }
+            let accepted = users::Entity::find_by_id(invited_id)
+                .one(db)
+                .await
+                .expect("invited lookup")
+                .expect("invited row");
+            assert_eq!(
+                accepted
+                    .identity_for(provider)
+                    .map(|identity| identity.subject),
+                Some("ada-subject".to_string())
+            );
+            assert_eq!((accepted.google_id, accepted.azure_id), (None, None));
+            let still_deleted = users::Entity::find_by_id(removed_id)
+                .one(db)
+                .await
+                .expect("removed lookup")
+                .expect("removed row");
+            assert_eq!(still_deleted.status, UserStatus::Deleted);
+            assert_eq!(user_count(db).await, 3);
+            fresh.remove().await;
+        }
     }
 
     async fn wait_for_row_lock_waiter(db: &DatabaseConnection) {

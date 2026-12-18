@@ -1112,6 +1112,7 @@ pub async fn get_mcp_effective_access(
         .map_err(map_mcp_access_error)?;
 
     let servers = mcp_servers::Entity::find()
+        .filter(mcp_servers::Column::Enabled.eq(true))
         .all(&state.database)
         .await
         .map_err(|e| {
