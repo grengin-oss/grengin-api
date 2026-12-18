@@ -81,6 +81,8 @@ pub enum ConnectorError {
     Http {
         status: u16,
         retry_after_seconds: Option<u64>,
+        // The failing response came from a redirect target, which never receives credentials.
+        redirected: bool,
     },
 }
 
@@ -797,6 +799,7 @@ impl CompiledConnector {
                 request = request.json(&body);
             }
             let mut response = request.send().await.map_err(transport_error)?;
+            let mut redirected = false;
             if let Some(policy) = &tool.response.redirects {
                 let mut current = url.clone();
                 let mut hops = 0;
@@ -814,6 +817,7 @@ impl CompiledConnector {
                         .await
                         .map_err(transport_error)?;
                     current = next;
+                    redirected = true;
                 }
             }
             if !response.status().is_success() {
@@ -826,6 +830,7 @@ impl CompiledConnector {
                 return Err(ConnectorError::Http {
                     status: response.status().as_u16(),
                     retry_after_seconds,
+                    redirected,
                 });
             }
             let read = tool.response.read(&mut response, &mut total_bytes).await?;

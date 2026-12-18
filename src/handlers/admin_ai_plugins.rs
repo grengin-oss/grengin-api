@@ -172,6 +172,7 @@ pub async fn delete_ai_engine(
 ) -> Result<StatusCode, AuthError> {
     ensure_manage(&claims, &state).await?;
     let engine = find_engine(&state, &engine_key).await?;
+    let _change = state.engine_changes.write().await;
     if GrenginEngine::is_catalog(&engine) {
         delete_grengin_engine(&state, engine.id).await?;
     } else {

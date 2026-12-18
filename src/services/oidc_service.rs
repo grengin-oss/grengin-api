@@ -13,7 +13,7 @@ use crate::{
         identity::VerifiedIdentity,
         oauth2_identity::OAuth2AdapterError,
         permissions::{ROLE_SUPER_ADMIN, ROLE_USER},
-        provider_config::EmailLinkingMode,
+        provider_config::{EmailLinkingMode, normalize_provider_slug},
     },
     config::setting::OidcClient,
     dto::{
@@ -25,8 +25,12 @@ use crate::{
         users::{self, TourGuideMetadata, UserStatus},
     },
     services::{
-        ai_engine_defaults::GatewayStarter, authorization::AuthorizationService,
-        oidc_proxy::verify_proxy_assertion, owner_bootstrap::lock_first_user_bootstrap,
+        admin_user_helpers::claim_email_writes,
+        ai_engine_defaults::GatewayStarter,
+        authorization::AuthorizationService,
+        oidc_proxy::verify_proxy_assertion,
+        owner_bootstrap::lock_first_user_bootstrap,
+        sso_provider_health::{SignInFailure, record_sign_in},
     },
     state::{AuthProtocolClient, SharedState},
     utils::uri::{is_azure_mobile_redirect_uri, origin_from_url},
@@ -38,7 +42,7 @@ use openidconnect::{
     core::{CoreIdToken, CoreIdTokenClaims, CoreUserInfoClaims},
 };
 use openidconnect::{OAuth2TokenResponse, TokenResponse as OidcTokenResponse};
-use sea_orm::sea_query::{Expr, Func};
+use sea_orm::sea_query::{Expr, Func, SimpleExpr};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
     DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
@@ -445,19 +449,20 @@ fn ensure_login_status(status: &UserStatus) -> Result<(), AuthError> {
     }
 }
 
+fn holds_identity(login: &SsoLogin<'_>) -> SimpleExpr {
+    let identity = serde_json::json!({ login.normalized_provider(): { "subject": login.subject } });
+    Expr::cust_with_values(r#""identities" @> $1::jsonb"#, [identity])
+}
+
 async fn find_user_by_identity(
     txn: &DatabaseTransaction,
     login: &SsoLogin<'_>,
 ) -> Result<Option<Uuid>, AuthError> {
     let provider = login.normalized_provider();
-    let identity_match = serde_json::json!({ provider.clone(): { "subject": login.subject } });
     // Oldest first: a duplicate row for one identity can only come from a lost first-login race,
     // and the oldest is the one that was provisioned (and, on a fresh instance, made Super Admin).
     let user = users::Entity::find()
-        .filter(Expr::cust_with_values(
-            r#""identities" @> $1::jsonb"#,
-            [identity_match],
-        ))
+        .filter(holds_identity(login))
         .filter(users::Column::Status.ne(UserStatus::Deleted))
         .order_by_asc(users::Column::CreatedAt)
         .one(txn)
@@ -556,12 +561,14 @@ async fn claim_existing_user(
     if user.google_id.is_none()
         && let Some(google_id) = login.legacy_subject("google")
     {
-        active_user.google_id = Set(Some(google_id));
+        active_user.google_id =
+            Set(unless_held_elsewhere(txn, users::Column::GoogleId, google_id, user.id).await?);
     }
     if user.azure_id.is_none()
         && let Some(azure_id) = login.legacy_subject("azure")
     {
-        active_user.azure_id = Set(Some(azure_id));
+        active_user.azure_id =
+            Set(unless_held_elsewhere(txn, users::Column::AzureId, azure_id, user.id).await?);
     }
     active_user.identities = Set(login.identities_with(&user.identity_map()));
     active_user.updated_at = Set(Utc::now());
@@ -573,16 +580,40 @@ async fn claim_existing_user(
     Ok(Some(user))
 }
 
-// A deleted account keeps its legacy subject (unique) and email, so provisioning would either
+// The legacy columns are unique and a deleted account keeps its subject there. A live account
+// signing in with a subject a deleted one still holds keeps it in `identities` only, which sign-in
+// reads first. Checked up front because the unique violation's message would log the subject.
+async fn unless_held_elsewhere(
+    txn: &DatabaseTransaction,
+    column: users::Column,
+    subject: String,
+    user_id: Uuid,
+) -> Result<Option<String>, AuthError> {
+    let held = users::Entity::find()
+        .filter(column.eq(subject.as_str()))
+        .filter(users::Column::Id.ne(user_id))
+        .count(txn)
+        .await
+        .map_err(|_| {
+            eprintln!("db error while checking a legacy subject column");
+            AuthError::ServiceTemporarilyUnavailable
+        })?;
+    Ok((held == 0).then_some(subject))
+}
+
+// A deleted account keeps its identities, legacy subject (unique) and email, so provisioning would either
 // conflict or quietly give a removed person a fresh account.
 async fn ensure_not_deleted_account(
     txn: &DatabaseTransaction,
     login: &SsoLogin<'_>,
     email: &str,
 ) -> Result<(), AuthError> {
-    let mut holder = Condition::any().add(
-        Expr::expr(Func::lower(Expr::col(users::Column::Email))).eq(Func::lower(Expr::val(email))),
-    );
+    let mut holder = Condition::any()
+        .add(
+            Expr::expr(Func::lower(Expr::col(users::Column::Email)))
+                .eq(Func::lower(Expr::val(email))),
+        )
+        .add(holds_identity(login));
     if let Some(subject) = login.legacy_subject("google") {
         holder = holder.add(users::Column::GoogleId.eq(subject));
     }
@@ -726,6 +757,9 @@ async fn resolve_sso_user_with_attachment(
         eprintln!("db error while locking first-user bootstrap {e:?}");
         AuthError::ServiceTemporarilyUnavailable
     })?;
+    // A new account claims its email like an admin invite does. The admin paths never take the
+    // bootstrap lock, so taking this one after it can't deadlock.
+    let _email_claim = claim_email_writes().await;
     // Concurrent first logins of one identity all miss above; whoever waited on the lock must
     // see the row the winner committed instead of inserting a duplicate.
     if let Some(user) = claim_existing_user(&txn, login).await? {
@@ -749,6 +783,11 @@ pub async fn oidc_oauth_callback(
     app_state: SharedState,
     exchange_mode: CallbackExchangeMode,
 ) -> Result<(StatusCode, Json<AuthToken>), AuthError> {
+    // One spelling from here on: the runtime lookup tolerates padding and case, so a padded name
+    // would reach a provider while skipping checks and identity keys that compare it exactly.
+    let provider = normalize_provider_slug(&provider).map_err(|_| AuthError::InvalidProvider {
+        provider: Some(provider.clone()),
+    })?;
     let apple_display_name = provider
         .eq_ignore_ascii_case("apple")
         .then(|| apple_callback_display_name(cb.user.as_deref()))
@@ -874,13 +913,19 @@ pub async fn oidc_oauth_callback(
                 token_request = token_request
                     .set_pkce_verifier(PkceCodeVerifier::new(sess.pkce_verifier.clone()));
             }
-            let token_resp = token_request
-                .request_async(&app_state.sso_client)
-                .await
-                .map_err(|e| {
-                    eprintln!("token exchange err: {e:?}");
-                    AuthError::ServiceTemporarilyUnavailable
-                })?;
+            let token_resp = match token_request.request_async(&app_state.sso_client).await {
+                Ok(token_resp) => token_resp,
+                Err(error) => {
+                    eprintln!("token exchange err: {error:?}");
+                    // The mobile public client isn't the provider's configured client.
+                    if let Some(failure) = SignInFailure::from_token_exchange(&error)
+                        .filter(|_| !use_public_azure_client)
+                    {
+                        record_sign_in(&app_state.database, &provider, Err(failure)).await;
+                    }
+                    return Err(AuthError::ServiceTemporarilyUnavailable);
+                }
+            };
             let nonce = Nonce::new(sess.nonce.clone());
             let id_token = token_resp
                 .id_token()
@@ -913,13 +958,16 @@ pub async fn oidc_oauth_callback(
                         oidc_client = azure.client;
                         azure_multitenant_validation = azure.multitenant_validation;
                     } else {
-                        app_state
-                            .refresh_oidc_client(&provider)
-                            .await
-                            .map_err(|err| {
-                                eprintln!("oidc client refresh error: {err:?}");
-                                AuthError::ServiceTemporarilyUnavailable
-                            })?;
+                        if let Err(err) = app_state.refresh_oidc_client(&provider).await {
+                            eprintln!("oidc client refresh error: {err:?}");
+                            record_sign_in(
+                                &app_state.database,
+                                &provider,
+                                Err(SignInFailure::ProviderUnreachable),
+                            )
+                            .await;
+                            return Err(AuthError::ServiceTemporarilyUnavailable);
+                        }
 
                         let refreshed_runtime = app_state
                             .get_oidc_provider_runtime(&provider)
@@ -939,16 +987,34 @@ pub async fn oidc_oauth_callback(
                             refreshed_runtime.azure_multitenant_validation;
                     }
 
-                    verify_id_token_claims(
+                    match verify_id_token_claims(
                         id_token,
                         &oidc_client,
                         &nonce,
                         azure_multitenant_validation.as_ref(),
-                    )
-                    .map_err(|e2| {
-                        eprintln!("id_token claims verification failed after refresh: {e2}");
-                        AuthError::InvalidToken
-                    })?
+                    ) {
+                        Ok(verified) => verified,
+                        Err(e2) => {
+                            eprintln!("id_token claims verification failed after refresh: {e2}");
+                            // Fresh keys still don't verify the provider's own token; a person's
+                            // tenant or claims failing is not the provider's health.
+                            if matches!(
+                                e2,
+                                IdTokenValidationError::Core(
+                                    ClaimsVerificationError::SignatureVerification(_)
+                                )
+                            ) && !use_public_azure_client
+                            {
+                                record_sign_in(
+                                    &app_state.database,
+                                    &provider,
+                                    Err(SignInFailure::TokenVerificationFailed),
+                                )
+                                .await;
+                            }
+                            return Err(AuthError::InvalidToken);
+                        }
+                    }
                 }
             };
             // Keep the persisted subject unchanged for compatibility with existing Entra users.
@@ -1012,6 +1078,11 @@ pub async fn oidc_oauth_callback(
         picture,
         hosted_domain: hd,
     } = identity;
+    // The mobile app signs in through Microsoft's public client, which says nothing about the
+    // workspace's own client: its success must not hide that client's failures.
+    if !is_mobile_redirect {
+        record_sign_in(&app_state.database, &provider, Ok(())).await;
+    }
 
     ensure_email_domain_allowed(email.as_deref(), email_verified, &runtime.allowed_domains)?;
     let managed_starter =
@@ -2058,6 +2129,14 @@ mod tests {
             resolve_sso_user(db, &other_subject).await,
             Err(AuthError::AccountDeactivated)
         ));
+        let renamed = keycloak_login("ada-subject", "ada.lovelace@example.com", &linking);
+        assert!(
+            matches!(
+                resolve_sso_user(db, &renamed).await,
+                Err(AuthError::AccountDeactivated)
+            ),
+            "a new email at the identity provider is still the same removed person"
+        );
         assert_eq!(user_count(db).await, 2);
         fresh.remove().await;
     }
@@ -2125,6 +2204,81 @@ mod tests {
         ));
         assert_eq!(user_count(db).await, 3);
         fresh.remove().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_deleted_person_signs_in_again_only_once_invited_again() {
+        let linking = EmailLinkingMode::VerifiedEmail;
+        for provider in ["google", "azure"] {
+            let fresh = FreshDatabase::create().await;
+            let db = &fresh.db;
+            crate::services::owner_bootstrap::ensure_bootstrap_super_admin(
+                db,
+                Some("owner@example.com"),
+            )
+            .await
+            .expect("bootstrap owner");
+            let login = SsoLogin {
+                provider,
+                proxy_assertion: true,
+                ..keycloak_login("ada-subject", "ada@example.com", &linking)
+            };
+            assert!(matches!(
+                resolve_sso_user(db, &login).await,
+                Err(AuthError::AccountPendingApproval)
+            ));
+            let removed = users::Entity::find()
+                .filter(users::Column::Email.eq("ada@example.com"))
+                .one(db)
+                .await
+                .expect("ada lookup")
+                .expect("ada row");
+            let removed_id = removed.id;
+            let mut deleted: users::ActiveModel = removed.into();
+            deleted.status = Set(UserStatus::Deleted);
+            deleted.update(db).await.expect("delete ada");
+            assert!(matches!(
+                resolve_sso_user(db, &login).await,
+                Err(AuthError::AccountDeactivated)
+            ));
+
+            let invited = users::Model {
+                email: "ada@example.com".to_string(),
+                ..invited_user()
+            };
+            let invited_id = invited.id;
+            users::ActiveModel::from(invited)
+                .insert(db)
+                .await
+                .expect("invite");
+            for _ in 0..2 {
+                let user = resolve_sso_user(db, &login)
+                    .await
+                    .unwrap_or_else(|error| panic!("{provider}: {error:?}"));
+                assert_eq!(user.id, invited_id, "{provider}");
+            }
+            let accepted = users::Entity::find_by_id(invited_id)
+                .one(db)
+                .await
+                .expect("invited lookup")
+                .expect("invited row");
+            assert_eq!(
+                accepted
+                    .identity_for(provider)
+                    .map(|identity| identity.subject),
+                Some("ada-subject".to_string())
+            );
+            assert_eq!((accepted.google_id, accepted.azure_id), (None, None));
+            let still_deleted = users::Entity::find_by_id(removed_id)
+                .one(db)
+                .await
+                .expect("removed lookup")
+                .expect("removed row");
+            assert_eq!(still_deleted.status, UserStatus::Deleted);
+            assert_eq!(user_count(db).await, 3);
+            fresh.remove().await;
+        }
     }
 
     async fn wait_for_row_lock_waiter(db: &DatabaseConnection) {

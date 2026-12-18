@@ -13,17 +13,19 @@ use std::collections::HashSet;
 use crate::{
     auth::claims::Claims,
     dto::models::{ModelInfo, ModelsQuery, ModelsResponse, ProviderInfo},
-    models::{ai_engines, users},
+    error::{AppError, ErrorResponse},
+    models::ai_engines,
     services::{
         chat_attachments::global_attachments,
         chat_stream_helpers::is_model_whitelisted,
-        department_policies::{effective_allowed_models, model_policy_key},
+        department_policies::{allowed_model_keys_for_user, model_policy_key},
         model_picker::{PickerMetadata, localize},
         models_cache::{load_models_cache, provider_icons},
         provider_models::{
             add_provider_models, is_chat_selectable_model, selectable_plugin_models,
             sort_models_newest_first,
         },
+        provider_resolver::registered_providers,
     },
     state::SharedState,
 };
@@ -36,36 +38,20 @@ use crate::{
     responses(
         (status = 200, body = ModelsResponse, description = "Providers and models, plus the attachment limits that apply to every model"),
         (status = 401),
+        (status = 503, content_type = "application/json", body = ErrorResponse, description = "Database timeout/unavailable (code=5001/5000)"),
     )
 )]
 pub async fn get_list_models(
     claims: Claims,
     State(app_state): State<SharedState>,
     Query(query): Query<ModelsQuery>,
-) -> (StatusCode, Json<ModelsResponse>) {
-    let user = users::Entity::find_by_id(claims.user_id)
-        .one(&app_state.database)
+) -> Result<(StatusCode, Json<ModelsResponse>), AppError> {
+    let allowed_set = allowed_model_keys_for_user(&app_state.database, claims.user_id)
         .await
-        .ok()
-        .flatten();
-    let allowed_models = if let Some(user) = &user {
-        if let Some(dept_id) = user.department_id {
-            effective_allowed_models(&app_state.database, dept_id)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let allowed_set = allowed_models.map(|models| {
-        models
-            .into_iter()
-            .map(|m| model_policy_key(&m.provider, &m.model))
-            .collect::<HashSet<(String, String)>>()
-    });
+        .map_err(|error| {
+            eprintln!("allowed models lookup error: {error}");
+            AppError::DbTimeout
+        })?;
 
     let (status, providers, picker) = match load_models_cache(&app_state.req_client).await {
         Ok(cache) => (StatusCode::OK, cache.providers, cache.picker),
@@ -127,11 +113,14 @@ pub async fn get_list_models(
         });
     }
 
-    for descriptor in app_state.provider_registry.descriptors().await {
-        let provider_key = descriptor.id.to_string();
-        let Some(plugin) = app_state.provider_registry.get(&descriptor.id).await else {
-            continue;
-        };
+    let registered = registered_providers(&app_state)
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("registered providers lookup error: {error}");
+            Vec::new()
+        });
+    for plugin in registered {
+        let provider_key = plugin.descriptor().id.to_string();
         if plugin.models().is_none() {
             continue;
         }
@@ -184,7 +173,7 @@ pub async fn get_list_models(
             &mut filtered_providers,
             ProviderInfo {
                 key: provider_key,
-                name: descriptor.name,
+                name: plugin.descriptor().name.clone(),
                 icon,
                 icon_dark,
                 status: "enabled".to_string(),
@@ -234,7 +223,7 @@ pub async fn get_list_models(
     } else {
         StatusCode::OK
     };
-    (
+    Ok((
         status,
         Json(ModelsResponse {
             providers: filtered_providers,
@@ -242,5 +231,5 @@ pub async fn get_list_models(
             specialties: picker.specialties(),
             price_tiers: picker.price_tiers(),
         }),
-    )
+    ))
 }

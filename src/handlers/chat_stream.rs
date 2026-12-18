@@ -13,7 +13,7 @@ use crate::{
             ActiveSkillInfo, ArtifactSavedPayload, BudgetWarningPayload, ChatInput, ChatStream,
             ChatStreamEvent, ChatStreamEvents, ChatStreamPayload, ChatStreamToolCall,
             ChatStreamToolResult, ChatStreamToolStatus, ChatStreamWebSearchAction, ChatToolKind,
-            ResumeStreamQuery, SkillsActivePayload, ToolCallState,
+            McpReconnectRequiredEvent, ResumeStreamQuery, SkillsActivePayload, ToolCallState,
         },
         files::File,
     },
@@ -35,19 +35,26 @@ use crate::{
             ARTIFACT_SYSTEM_HINT, ArtifactAccum, ArtifactParseEvent, ArtifactParser,
             content_type_to_ext,
         },
-        chat_attachments::{hydrate_prompt_files, validate_incoming_attachments},
+        chat_attachments::{
+            history_attachment_budget, hydrate_prompt_files, validate_incoming_attachments,
+        },
         chat_helpers::{
             effective_max_tokens, effective_native_web_search, supports_native_web_search,
             validate_turn_messages,
         },
+        chat_history::{load_history, load_recent_prompts},
         chat_stream_helpers::{
-            ContentCheckpoint, DepartmentBudgetGate, ToolRoundOutcome, deliver_reply,
-            department_budget_status, ensure_budget_pricing, ensure_model_whitelisted,
-            model_identifiers, next_tool_round, persistence_error_event_data, record_stop_reason,
-            refresh_spender_budget, response_stopped_event_data, stop_reason_for_provider_error,
-            with_stop_reason,
+            ContentCheckpoint, DepartmentBudgetGate, ToolRoundOutcome, access_refused_event_data,
+            deliver_reply, department_budget_status, ensure_budget_pricing,
+            ensure_model_whitelisted, model_identifiers, next_tool_round,
+            persistence_error_event_data, record_stop_reason, refresh_spender_budget,
+            response_stopped_event_data, stop_reason_for_provider_error, with_stop_reason,
         },
         chat_usage::{TurnEnd, TurnUsage, UsageTotals, with_usage_estimated},
+        connector_tokens::{
+            UserToken, needs_reconnect, reconnect_failure, sign_in_rejected, unavailable_failure,
+            user_token as connector_user_token,
+        },
         connector_tool_summary::{
             ToolFailure, connector_call_summary, result_summary, stored_tool_call, tool_details,
         },
@@ -57,9 +64,10 @@ use crate::{
         },
         department_policies::check_model_allowed,
         file_storage::{FileWrite, StorageCategory, safe_file_name, store_file_bytes},
+        mcp_client::McpClientError,
         mcp_helpers::{
             McpOauthErrorPayload, McpOauthPrompt, McpOauthRequiredEvent, build_mcp_oauth_prompt,
-            build_mcp_server_context, resolve_mcp_oauth_token, resolve_mcp_tool_descriptor,
+            build_mcp_server_context, resolve_mcp_tool_descriptor,
         },
         mcp_tools::{gateway_tool_output, load_mcp_tools, request_local_tool_names},
         message_branches::{ThreadEntry, add_to_thread, is_shown, last_shown_message},
@@ -73,8 +81,8 @@ use crate::{
             EmbeddingTarget, ProjectContext, add_project_context, assemble_prompts_with_budget,
             begin_history_snapshot, build_retrieval_prompt, embed_messages, embed_retrieval_query,
             end_history_snapshot, has_searchable_project_sources, load_project_context,
-            load_recent_prompts, load_summary, project_instructions_text,
-            summary_usable_with_cutoff, update_conversation_summary,
+            load_summary, project_instructions_text, summary_usable_with_cutoff,
+            update_conversation_summary,
         },
         reply_feed::{ReplyFeed, record, resumable_reply, resume_position},
         reply_ledger::{charge_unsaved_reply, save_reply},
@@ -82,7 +90,11 @@ use crate::{
         system_prompts,
     },
     services::{
-        image_gen_helpers::{ImageTokenRates, charge_failed_image, generate_and_save},
+        image_gen_helpers::{
+            ImageTokenRates, ImageTurn, charge_failed_image, generate_and_save,
+            requested_image_count,
+        },
+        llm_usage_gate::ensure_user_llm_still_allowed,
         model_pricing::ModelPricing,
         models_cache::get_model_info_cached,
     },
@@ -106,7 +118,7 @@ use rust_decimal::prelude::ToPrimitive;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::{NotSet, Set},
-    ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, QueryTrait,
+    EntityTrait, IntoActiveModel,
     prelude::Decimal,
 };
 use serde_json::{Value, json};
@@ -585,7 +597,7 @@ pub async fn handle_chat_stream(
 
         if let Some(department_id) = user.department_id {
             let (budget_gate, budget_available, configured) =
-                department_budget_status(&app_state.database, department_id).await?;
+                department_budget_status(&app_state.database, department_id, Decimal::ZERO).await?;
             budget_configured = configured;
             match budget_gate {
                 DepartmentBudgetGate::Open => {}
@@ -651,19 +663,25 @@ pub async fn handle_chat_stream(
     let catalog_model_supports_web_search = catalog_model
         .as_ref()
         .map(|model| model.supports_web_search);
-    let (input_rate, output_rate, max_output_tokens, is_image_gen, supports_multiple_images) =
+    let (max_output_tokens, is_image_gen) =
         match catalog_model.as_ref().or(plugin_model_info.as_ref()) {
             Some(model) => (
-                model.input_token_rate,
-                model.output_token_rate,
                 model.max_output_tokens,
                 model.model_type == ModelType::ImageGenerator,
-                model.supports_multiple_images,
             ),
-            None => (None, None, None, plugin_is_image_only, false),
+            None => (None, plugin_is_image_only),
         };
+    let image_count = if is_image_gen {
+        requested_image_count(
+            req.image_count,
+            catalog_model.as_ref(),
+            plugin_model_info.as_ref(),
+        )?
+    } else {
+        1
+    };
     let pricing = ModelPricing::of(catalog_model.as_ref().or(plugin_model_info.as_ref()));
-    let image_rates = ImageTokenRates::of(catalog_model.as_ref().or(plugin_model_info.as_ref()));
+    let image_rates = ImageTokenRates::of(catalog_model.as_ref(), plugin_model_info.as_ref());
     ensure_model_whitelisted(
         &app_state,
         &provider,
@@ -680,6 +698,7 @@ pub async fn handle_chat_stream(
     ensure_budget_pricing(
         budget_configured,
         catalog_model.as_ref().or(plugin_model_info.as_ref()),
+        image_rates.per_image.filter(|_| is_image_gen),
     )?;
     if !is_image_gen && provider_config.chat().is_none() {
         return Err(AppError::LlmProviderNotConfigured {
@@ -791,6 +810,7 @@ pub async fn handle_chat_stream(
         )
         .await;
 
+        let history_attachment_bytes = history_attachment_budget(&req.messages, is_image_gen);
         let snapshot = begin_history_snapshot(&app_state.database).await?;
         // A new message continues the thread on screen; an edit's new version takes the edited
         // message's parent instead, so the two become versions of each other.
@@ -804,6 +824,7 @@ pub async fn handle_chat_stream(
                 conversation_id,
                 app_state.settings.rag.recent_message_pairs,
                 history_cutoff,
+                history_attachment_bytes,
             )
             .await?;
             let recent_boundary = recent.boundary;
@@ -839,31 +860,13 @@ pub async fn handle_chat_stream(
                 });
             }
         } else {
-            let previous_messages = messages::Entity::find()
-                .filter(messages::Column::ConversationId.eq(conversation_id))
-                .filter(messages::Column::Deleted.eq(false))
-                .apply_if(history_cutoff, |query, cutoff| {
-                    query.filter(messages::Column::CreatedAt.lt(cutoff))
-                })
-                .order_by_asc(messages::Column::CreatedAt)
-                .all(&snapshot)
-                .await
-                .map_err(|e| {
-                    eprintln!("DB get messages error {:?}", e);
-                    AppError::DbTimeout
-                })?;
-            recent_prompts = previous_messages
-                .into_iter()
-                .map(|message| Prompt {
-                    text: message.message_content,
-                    role: message.role,
-                    files: message
-                        .metadata
-                        .and_then(|json| json.get("files").cloned())
-                        .and_then(|files_val| serde_json::from_value::<Vec<File>>(files_val).ok())
-                        .unwrap_or_default(),
-                })
-                .collect::<Vec<Prompt>>();
+            recent_prompts = load_history(
+                &snapshot,
+                conversation_id,
+                history_cutoff,
+                history_attachment_bytes,
+            )
+            .await?;
         }
         end_history_snapshot(snapshot).await?;
         (conversation_id, None)
@@ -885,8 +888,7 @@ pub async fn handle_chat_stream(
                 metadata: metadata.clone(),
                 is_image_gen,
                 via_gateway,
-                input_rate,
-                output_rate,
+                pricing: pricing.clone(),
             },
         )
         .await?;
@@ -1216,19 +1218,17 @@ pub async fn handle_chat_stream(
     let feed = ReplyFeed::new_for_user(claims.user_id);
     let recorded_feed = feed.clone();
     let sse_stream = async_stream::try_stream! {
-       let check_access = || async {
+       let check_access = async |pending: Decimal| {
            if let Some(installation) = gateway_installation {
                let route = model_route(&app_state, GrenginEngine::KEY, &req.model_name).await?;
                if route.2 != Some(installation) || route.0 != provider || route.1 != model_name {
                    return Err(AppError::LlmProviderDisabledByAdmin { provider: GrenginEngine::KEY.into() });
                }
-               crate::services::llm_usage_gate::ensure_user_llm_allowed(&app_state, claims.user_id, &provider, &model_name).await?;
            }
-           Ok::<(), AppError>(())
+           ensure_user_llm_still_allowed(&app_state, claims.user_id, &provider, &model_name, pending).await
        };
-       if check_access().await.is_err() {
-           let error = ChatStreamError::ProviderError { provider: provider.clone(), message: "Model access changed".into() };
-           yield Event::default().event(ChatStreamEvents::AiError.to_string()).data(serde_json::to_string(&error.to_response()).unwrap_or_default());
+       if let Err(refusal) = check_access(Decimal::ZERO).await {
+           yield Event::default().event(ChatStreamEvents::AiError.to_string()).data(access_refused_event_data(&provider, &refusal));
            yield Event::default().event(ChatStreamEvents::Done.to_string()).data("{}");
            return;
        }
@@ -1248,6 +1248,7 @@ pub async fn handle_chat_stream(
        let mut tool_inputs: HashMap<String, Value> = HashMap::new();
        let mut web_search_state: HashMap<String, StreamWebSearchState> = HashMap::new();
        let mut oauth_prompt_urls: HashMap<Uuid, McpOauthPrompt> = HashMap::new();
+       let mut reconnect_signalled: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
        let mut oauth_required_seen = false;
        let mut last_web_search_call_id: Option<String> = None;
        let mcp_tooling_enabled = supports_mcp_tools && !mcp_tool_lookup.is_empty();
@@ -1303,9 +1304,13 @@ pub async fn handle_chat_stream(
         if is_image_gen {
             let img_message_id = Uuid::new_v4();
             let now = Utc::now();
-            let count = if supports_multiple_images { req.image_count.unwrap_or(1).max(1) } else { 1 };
-            match generate_and_save(&app_state, claims.user_id, provider_config.as_ref(), &provider, &model_name, &image_prompt, &input_image_file_ids, count).await {
-                Ok((generated, image_tokens)) => {
+            match generate_and_save(&app_state, claims.user_id, edit_in_progress.as_ref(), provider_config.as_ref(), &provider, &model_name, &image_prompt, &input_image_file_ids, image_count).await {
+                Ok(ImageTurn::Superseded) => {
+                    yield Event::default()
+                        .event(ChatStreamEvents::ResponseStopped.to_string())
+                        .data(response_stopped_event_data(img_message_id, StopReason::UserEdited));
+                }
+                Ok(ImageTurn::Generated(generated, image_tokens)) => {
                     let files_meta: Vec<serde_json::Value> = generated.iter().map(|image| {
                         let ext = if image.content_type == "image/png" { "png" } else { "webp" };
                         let file_id = image.file_id;
@@ -2222,6 +2227,7 @@ pub async fn handle_chat_stream(
                                };
                                let mut oauth_prompt: Option<McpOauthPrompt> = None;
                                let mut oauth_prompt_event: Option<McpOauthPrompt> = None;
+                               let mut reconnect_required = false;
                                let exec_start = Instant::now();
                                let call_result = if let Some(error) = access_error {
                                    Err(ToolFailure::new(error, ToolCallState::Blocked))
@@ -2229,20 +2235,21 @@ pub async fn handle_chat_stream(
                                    let client = app_state.mcp_clients.read().await.get(&tool_ref.server_id).cloned();
                                    let requirement = client.as_ref().map(|client| client.connection_requirement());
                                    let requires_oauth = requirement.is_some_and(|requirement| requirement.signs_in_through_oauth());
-                                   let auth_token = if requirement.is_some_and(|requirement| requirement.needs_user_token()) {
-                                       match resolve_mcp_oauth_token(&app_state, claims.user_id, tool_ref.server_id,client.as_ref().and_then(|value|value.http_url_for_transport().ok()))
-                                           .await
-                                       {
-                                           Ok(token) => token,
-                                           Err(err) => {
-                                               eprintln!("mcp oauth token error: {:?}", err);
-                                               None
-                                           }
-                                       }
+                                   let user_token = if requirement.is_some_and(|requirement| requirement.needs_user_token()) {
+                                       connector_user_token(&app_state, claims.user_id, tool_ref.server_id, client.as_ref().and_then(|value| value.http_url_for_transport().ok())).await
                                    } else {
-                                       None
+                                       UserToken::Missing
                                    };
+                                   let issued = user_token.issued().cloned();
+                                   let auth_token = issued.as_ref().map(|issued| issued.secret.clone());
                                    match client {
+                                       Some(_) if requires_oauth && user_token == UserToken::ReconnectRequired => {
+                                           reconnect_required = true;
+                                           Err(reconnect_failure())
+                                       }
+                                       Some(_) if requires_oauth && user_token == UserToken::Unavailable => {
+                                           Err(unavailable_failure())
+                                       }
                                        Some(client) => {
                                            if requires_oauth && auth_token.is_none() {
                                                let prompt = if let Some(existing) =
@@ -2311,6 +2318,11 @@ pub async fn handle_chat_stream(
                                                        claims.user_id,
                                                    ),
                                                ).await {
+                                                   Some(Err(McpClientError::SignInRejected)) if requires_oauth => {
+                                                       let failure = sign_in_rejected(&app_state, claims.user_id, tool_ref.server_id, issued.as_ref()).await;
+                                                       reconnect_required = needs_reconnect(&failure);
+                                                       Err(failure)
+                                                   }
                                                    Some(result) => result.map_err(ToolFailure::from),
                                                    None => break,
                                                }
@@ -2323,6 +2335,21 @@ pub async fn handle_chat_stream(
                                    }
                                };
 
+                               if reconnect_required {
+                                   oauth_required_seen = true;
+                                   if reconnect_signalled.insert(tool_ref.server_id) {
+                                       let payload = McpReconnectRequiredEvent {
+                                           text: format!("Reconnect {} to continue.", tool_ref.server_name),
+                                           server_id: tool_ref.server_id,
+                                           server_name: tool_ref.server_name.clone(),
+                                           tool_name: tool_ref.original_name.clone(),
+                                           tool_call_id: call.tool_id.clone(),
+                                       };
+                                       yield Event::default()
+                                           .event("mcp_reconnect_required")
+                                           .data(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()));
+                                   }
+                               }
                                let duration_ms = exec_start.elapsed().as_millis() as i32;
                                let (output_payload, result_value, is_error, state, timeout_s) = match call_result {
                                    Ok(result) => {
@@ -2502,20 +2529,30 @@ pub async fn handle_chat_stream(
                    match results {
                        Some(results) => {
                            usage.next_round(&results);
+                           let unrecorded = usage.unrecorded_cost(cost_of);
                            let continuation = tokio::select! {
                                biased;
                                _ = cancel_handle.cancelled() => continue,
                                next = async {
-                                   check_access().await.map_err(|_| llm_plugin::ProviderError::Configuration("model access changed".into()))?;
-                                   provider_session.continue_with_tools(results).await
+                                   check_access(unrecorded).await?;
+                                   Ok::<_, AppError>(provider_session.continue_with_tools(results).await)
                                } => next,
                            };
                            match continuation {
-                               Ok(stream) => {
+                               Ok(Ok(stream)) => {
                                    event_source = plugin_event_stream(stream);
                                    continue;
                                }
-                               Err(error) => {
+                               Err(refusal) => {
+                                   usage.round_refused();
+                                   yield Event::default()
+                                       .event(ChatStreamEvents::AiError.to_string())
+                                       .data(access_refused_event_data(&provider, &refusal));
+                                   stop_reason = Some(StopReason::ProviderError);
+                                   turn_failed = true;
+                                   stream_finished = true;
+                               }
+                               Ok(Err(error)) => {
                                    usage.round_refused();
                                    eprintln!(
                                        "provider continuation failed: {}",

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(test)]
+mod account_access_tests;
 pub mod admin_user_helpers;
 pub mod ai_engine_defaults;
 pub mod ai_engine_helpers;
@@ -11,6 +13,7 @@ pub mod analytics_scope;
 pub mod artifacts;
 pub mod artifacts_helpers;
 pub mod audit_logs;
+pub mod audit_redaction;
 pub mod auth_audit;
 pub mod auth_session;
 pub mod authorization;
@@ -23,25 +26,36 @@ pub mod catalog_download;
 mod catalog_spend_tests;
 pub mod chat_attachments;
 pub mod chat_helpers;
+pub mod chat_history;
 pub mod chat_share_notifications;
 pub mod chat_shares_helpers;
 pub mod chat_stream_helpers;
 pub mod chat_usage;
 pub mod client_ip;
+#[cfg(test)]
+mod connector_access_tests;
 pub mod connector_broker;
+pub mod connector_chat_tools;
 pub mod connector_console_helpers;
 pub mod connector_limits;
+pub mod connector_sign_ins;
+pub mod connector_tokens;
 pub mod connector_tool_summary;
 pub mod connectors_helpers;
 pub mod conversation_access;
 pub mod conversation_titles;
 pub mod department_access;
+pub mod department_changes;
+#[cfg(test)]
+mod department_changes_tests;
 pub mod department_helpers;
+pub mod department_members;
 pub mod department_policies;
 pub mod deployment_health;
 pub mod discovery_catalog;
 pub mod embedders_cache;
 pub mod embedding_helpers;
+pub mod engine_in_use;
 pub mod file_download;
 pub mod file_storage;
 pub mod grengin_consent;
@@ -50,6 +64,7 @@ pub mod grengin_grant;
 pub mod grengin_provider;
 pub mod http_client;
 pub mod image_gen_helpers;
+pub mod keyed_locks;
 pub mod live_models_cache;
 pub mod llm_usage_gate;
 pub mod mcp_access;
@@ -62,7 +77,9 @@ pub mod mcp_oauth;
 pub mod mcp_plugin_config;
 pub mod mcp_plugin_helpers;
 pub mod mcp_service;
+pub mod mcp_tool_sync;
 pub mod mcp_tools;
+pub mod mcp_viewer;
 pub mod me_helpers;
 pub mod me_skills_helpers;
 pub mod message_branches;
@@ -74,8 +91,10 @@ pub mod native_connector_broker;
 pub mod notifications;
 pub mod oidc_proxy;
 pub mod oidc_service;
+pub mod own_usage;
 pub mod owner_bootstrap;
 pub mod pagination;
+pub mod pdf_text;
 pub mod permission_grants;
 pub mod project_helpers;
 pub mod project_source_processing;
@@ -90,6 +109,10 @@ pub mod reconfigure;
 pub mod reply_feed;
 pub mod reply_ledger;
 pub mod role_assignment;
+pub mod role_assignment_batch;
+pub mod role_definitions;
+#[cfg(test)]
+mod role_policy_tests;
 pub mod safe_egress;
 pub mod search;
 pub mod share_access;
@@ -97,6 +120,10 @@ pub mod skill_access;
 pub mod skills_helpers;
 pub mod sso_egress;
 pub mod sso_provider_change;
+pub mod sso_provider_health;
+pub mod sso_provider_setup;
+#[cfg(test)]
+mod sso_provider_setup_tests;
 pub mod sso_provider_update;
 #[cfg(test)]
 mod sso_proxy_tests;
@@ -111,3 +138,4 @@ pub mod system_prompts;
 pub mod task_models;
 #[cfg(test)]
 pub mod test_database;
+pub mod visible_departments;

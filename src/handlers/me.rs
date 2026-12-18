@@ -35,7 +35,8 @@ use crate::{
         common::SortRule,
         me::{
             AdministeredDepartmentUsersQuery, EffectivePermissionsResponse,
-            MeDepartmentUsersResponse, MetadataResponse, UpdateMetadataRequest,
+            MeDepartmentUsersResponse, MetadataResponse, OwnUsage, OwnUsageQuery,
+            UpdateMetadataRequest,
         },
     },
     models::{departments, user_role_assignments, users, users::UserStatus},
@@ -52,6 +53,7 @@ use crate::{
             needs_effective_permissions_refresh, scope_condition,
             should_refresh_administered_departments, update_guide_page_count,
         },
+        own_usage,
     },
     state::SharedState,
 };
@@ -147,6 +149,32 @@ pub async fn get_my_permissions(
 
 #[utoipa::path(
     get,
+    path = "/me/usage",
+    tag = "me",
+    description = "What the caller's own model use cost, from the same ledger that team budgets count. total_requests is the number of charged model requests, including background ones such as chat titles and file indexing. Each charge counts on the UTC day it was made, so a reply that runs past midnight can put cost and tokens on a day without adding a request to it. Deleting a chat doesn't lower these numbers, and requests that cost nothing don't appear. Defaults to the last 30 days; a range covers at most 366 days. by_day lists only days with charges.",
+    params(
+        ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
+        ("end_date" = Option<String>, Query, description = "End date (YYYY-MM-DD)"),
+    ),
+    responses(
+        (status = 200, body = OwnUsage),
+        (status = 400, content_type = "application/json", body = Error),
+        (status = 401, content_type = "application/json", body = Error),
+        (status = 503, content_type = "application/json", body = Error)
+    )
+)]
+pub async fn get_my_usage(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+    Query(query): Query<OwnUsageQuery>,
+) -> Result<Json<OwnUsage>, AuthError> {
+    own_usage::load(&app_state.database, claims.user_id, query)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
     path = "/me/analytics/administered-departments",
     tag = "me",
     params(
@@ -172,6 +200,7 @@ pub async fn get_my_administered_department_analytics(
     State(app_state): State<SharedState>,
     Query(query): Query<DepartmentAnalyticsQuery>,
 ) -> Result<(StatusCode, Json<DepartmentAnalytics>), AuthError> {
+    analytics::ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(
@@ -226,6 +255,7 @@ pub async fn get_my_administered_department_user_analytics(
     State(app_state): State<SharedState>,
     Query(query): Query<ScopedUserAnalyticsQuery>,
 ) -> Result<(StatusCode, Json<UserAnalytics>), AuthError> {
+    analytics::ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(
@@ -433,13 +463,8 @@ pub async fn get_my_administered_departments_list(
     for d in rows {
         let member_count = *direct_map.get(&d.id).unwrap_or(&0) as i32;
         let child_count = *child_map.get(&d.id).unwrap_or(&0) as i32;
-        let (budget_distributed, budget_available, budget_used) = department_budget_snapshot(
-            &app_state.database,
-            d.id,
-            d.budget_allocated,
-            d.budget_period,
-        )
-        .await?;
+        let (budget_distributed, budget_available, budget_used) =
+            department_budget_snapshot(&app_state.database, d.id).await?;
         let admin_ids = admin_map.get(&d.id).cloned().unwrap_or_default();
 
         departments.push(Department {

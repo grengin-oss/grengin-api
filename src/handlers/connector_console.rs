@@ -15,9 +15,9 @@ use crate::{
 };
 
 #[utoipa::path(get, path = "/admin/mcp-servers/{server_id}/overview", tag = "admin",
-    description = "Connector detail for the administration UI. Requires organization-wide mcp_servers:view. Includes safe authentication metadata, your stored connection state, active-account counts, tools, access policies and the last seven days of tool execution counts. It never returns account tokens. Counts are local stored state, not a live vendor health check; active_user_count includes all active accounts, not only eligible accounts. Write confirmation and reminders are not yet supported.",
+    description = "Connector detail for the administration UI. Requires mcp_servers:view; a department-scoped viewer gets counts, people, usage and access rules for their own departments only. Includes safe authentication metadata, your stored connection state, active-account counts, tools, access policies and the last seven days of tool execution counts. It never returns account tokens. Counts are local stored state, not a live vendor health check; active_user_count includes all active accounts, not only eligible accounts. Write confirmation and reminders are not yet supported.",
     params(("server_id" = Uuid, Path, description = "Installed server UUID")),
-    responses((status = 200, body = ConnectorConsole), (status = 401, description = "Sign-in required"), (status = 403, description = "Organization-wide MCP viewing permission required"), (status = 404, description = "Unknown server"), (status = 503, description = "Database unavailable")))]
+    responses((status = 200, body = ConnectorConsole), (status = 401, description = "Sign-in required"), (status = 403, description = "MCP viewing permission required"), (status = 404, description = "Unknown server"), (status = 503, description = "Database unavailable")))]
 pub async fn overview(
     claims: Claims,
     State(state): State<SharedState>,
@@ -30,9 +30,9 @@ pub async fn overview(
 }
 
 #[utoipa::path(get, path = "/admin/mcp-servers/{server_id}/people", tag = "admin",
-    description = "Paginated active workspace accounts and their stored connector status. Requires organization-wide mcp_servers:view. Email is admin-only; no credential or vendor response is returned. An expired access token with a refresh token remains connected until refresh fails. The endpoint does not call vendors or change sessions.",
+    description = "Paginated active workspace accounts and their stored connector status. Requires mcp_servers:view; a department-scoped viewer gets counts, people, usage and access rules for their own departments only. Email is admin-only; no credential or vendor response is returned. An expired access token with a refresh token remains connected until refresh fails. The endpoint does not call vendors or change sessions.",
     params(("server_id" = Uuid, Path, description = "Installed server UUID"), ConnectorPeopleQuery),
-    responses((status = 200, body = ConnectorPeople), (status = 400, description = "limit must be 1-100; offset at most 1000000"), (status = 401, description = "Sign-in required"), (status = 403, description = "Organization-wide MCP viewing permission required"), (status = 404, description = "Unknown server")))]
+    responses((status = 200, body = ConnectorPeople), (status = 400, description = "limit must be 1-100; offset at most 1000000"), (status = 401, description = "Sign-in required"), (status = 403, description = "MCP viewing permission required"), (status = 404, description = "Unknown server")))]
 pub async fn people(
     claims: Claims,
     State(state): State<SharedState>,

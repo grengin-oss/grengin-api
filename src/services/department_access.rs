@@ -4,18 +4,29 @@
 use std::fmt;
 
 use rust_decimal::{Decimal, RoundingStrategy};
-use sea_orm::{DatabaseConnection, EntityTrait, QuerySelect};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
+    QueryFilter, QuerySelect,
+    sea_query::{Expr, Query},
+};
 use uuid::Uuid;
 
 use crate::{
     auth::{
         error::AuthError,
-        permissions::{PERMISSION_BUDGET_ALLOCATE, PERMISSION_DEPARTMENTS_MANAGE},
+        permissions::{
+            PERMISSION_BUDGET_ALLOCATE, PERMISSION_DEPARTMENTS_MANAGE, PERMISSION_USERS_MANAGE,
+            ROLE_USER,
+        },
     },
     dto::admin_department::DepartmentChangeDeniedPayload,
-    models::departments::{self, ActionOnExceed, BudgetPeriod},
+    models::{
+        departments::{self, ActionOnExceed, BudgetPeriod},
+        roles, user_role_assignments, users,
+    },
     services::{
         auth_audit::{build_audit_payload, record_auth_event},
+        authorization::AuthorizationService,
         permission_grants::{
             DepartmentScope, PermissionGrants, load_department_path, load_user_department_paths,
         },
@@ -30,6 +41,8 @@ pub enum DepartmentChangeDenial {
     MemberOutsideScope,
     NewParentOutsideScope,
     BudgetAllocatorOutsideScope,
+    OwnMembership,
+    LeavesTopLevelTeam,
 }
 
 impl fmt::Display for DepartmentChangeDenial {
@@ -39,6 +52,8 @@ impl fmt::Display for DepartmentChangeDenial {
             Self::MemberOutsideScope => "member_outside_scope",
             Self::NewParentOutsideScope => "new_parent_outside_scope",
             Self::BudgetAllocatorOutsideScope => "budget_allocator_outside_scope",
+            Self::OwnMembership => "own_membership",
+            Self::LeavesTopLevelTeam => "leaves_top_level_team",
         };
         f.write_str(reason)
     }
@@ -59,10 +74,10 @@ pub fn check_member_move(
     if !grants.holds(PERMISSION_DEPARTMENTS_MANAGE, target) {
         return Err(DepartmentChangeDenial::DepartmentOutsideScope);
     }
-    if sources
-        .iter()
-        .any(|source| !grants.holds(PERMISSION_DEPARTMENTS_MANAGE, *source))
-    {
+    // An unassigned user belongs to no other department, so taking one in removes nobody from a team.
+    if sources.iter().any(|source| {
+        *source != DepartmentScope::OrgWide && !grants.holds(PERMISSION_DEPARTMENTS_MANAGE, *source)
+    }) {
         return Err(DepartmentChangeDenial::MemberOutsideScope);
     }
     Ok(())
@@ -107,30 +122,82 @@ pub fn budget_change_requires_allocate(
         || (parent_changed && stored_allocation > Decimal::ZERO)
 }
 
-pub async fn ensure_member_move_allowed(
-    db: &DatabaseConnection,
+// Who a department admin may take in: unassigned people with no role beyond User, so never an
+// unassigned Super Admin or IT Admin, even if that role has no permissions. The user list offers
+// exactly these people and the move accepts no others.
+pub fn can_be_taken_in() -> Condition {
+    let other_role_holders = Query::select()
+        .column((
+            user_role_assignments::Entity,
+            user_role_assignments::Column::UserId,
+        ))
+        .from(user_role_assignments::Entity)
+        .inner_join(
+            roles::Entity,
+            Expr::col((roles::Entity, roles::Column::Id)).equals((
+                user_role_assignments::Entity,
+                user_role_assignments::Column::RoleId,
+            )),
+        )
+        .and_where(Expr::col((roles::Entity, roles::Column::Name)).ne(ROLE_USER))
+        .to_owned();
+    Condition::all()
+        .add(users::Column::DepartmentId.is_null())
+        .add(users::Column::Id.not_in_subquery(other_role_holders))
+}
+
+async fn all_can_be_taken_in<C: ConnectionTrait>(
+    conn: &C,
+    unassigned: Vec<Uuid>,
+) -> Result<bool, AuthError> {
+    let expected = unassigned.len() as u64;
+    let eligible = users::Entity::find()
+        .filter(users::Column::Id.is_in(unassigned))
+        .filter(can_be_taken_in())
+        .count(conn)
+        .await
+        .map_err(|e| {
+            eprintln!("unassigned users lookup error: {e}");
+            AuthError::DbTimeout
+        })?;
+    Ok(eligible == expected)
+}
+
+pub async fn member_move_denial<C: ConnectionTrait>(
+    conn: &C,
     actor_id: Uuid,
     target_department_id: Uuid,
     user_ids: &[Uuid],
-) -> Result<(), AuthError> {
-    let grants = PermissionGrants::load(db, actor_id).await?;
-    let target_path = load_department_path(db, Some(target_department_id)).await?;
-    let user_paths = load_user_department_paths(db, user_ids).await?;
+) -> Result<Option<DepartmentChangeDenial>, AuthError> {
+    let grants = PermissionGrants::load(conn, actor_id).await?;
+    let target_path = load_department_path(conn, Some(target_department_id)).await?;
+    let user_paths = load_user_department_paths(conn, user_ids).await?;
     let sources: Vec<DepartmentScope<'_>> = user_paths
         .values()
         .map(|path| DepartmentScope::from_path(path.as_deref()))
         .collect();
-    let result = check_member_move(
+    if let Err(denial) = check_member_move(
         &grants,
         DepartmentScope::from_path(target_path.as_deref()),
         &sources,
-    );
-    finish(db, actor_id, Some(target_department_id), result).await
+    ) {
+        return Ok(Some(denial));
+    }
+    if grants.holds(PERMISSION_DEPARTMENTS_MANAGE, DepartmentScope::OrgWide) {
+        return Ok(None);
+    }
+    let unassigned = user_paths
+        .iter()
+        .filter(|(_, path)| path.is_none())
+        .map(|(id, _)| *id)
+        .collect();
+    let allowed = all_can_be_taken_in(conn, unassigned).await?;
+    Ok((!allowed).then_some(DepartmentChangeDenial::MemberOutsideScope))
 }
 
 // Moving a member changes the policies that bind them, so it needs the same authority as editing them.
-pub async fn ensure_members_manageable(
-    db: &DatabaseConnection,
+pub async fn ensure_members_manageable<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     user_ids: &[Uuid],
 ) -> Result<(), AuthError> {
@@ -141,22 +208,61 @@ pub async fn ensure_members_manageable(
     Ok(())
 }
 
-pub async fn ensure_member_release_to_parent_allowed(
+// Says whether removed members join the team above. A department admin may take people out of its
+// team, except themselves: they join the team above, whose budget then applies to them. Nothing is
+// above a top-level team, so leaving one means no team budget or model limits, which only someone
+// who manages users across the organization may allow.
+pub async fn removed_members_join_parent(
     db: &DatabaseConnection,
     actor_id: Uuid,
     department_id: Uuid,
-) -> Result<(), AuthError> {
-    let parent_id = departments::Entity::find_by_id(department_id)
+    user_ids: &[Uuid],
+    asked_for_parent: bool,
+) -> Result<bool, AuthError> {
+    if AuthorizationService::new(db)
+        .holds_org_wide(actor_id, PERMISSION_USERS_MANAGE)
+        .await?
+    {
+        return Ok(asked_for_parent);
+    }
+    let denial = if user_ids.contains(&actor_id) {
+        Some(DepartmentChangeDenial::OwnMembership)
+    } else if department_parent(db, department_id).await?.is_none() {
+        Some(DepartmentChangeDenial::LeavesTopLevelTeam)
+    } else {
+        None
+    };
+    match denial {
+        None => Ok(true),
+        Some(denial) => {
+            Err(deny_department_change(db, actor_id, Some(department_id), denial).await)
+        }
+    }
+}
+
+pub async fn department_parent<C: ConnectionTrait>(
+    db: &C,
+    department_id: Uuid,
+) -> Result<Option<Uuid>, AuthError> {
+    departments::Entity::find_by_id(department_id)
         .select_only()
         .column(departments::Column::ParentId)
         .into_tuple::<Option<Uuid>>()
         .one(db)
         .await
+        .map(Option::flatten)
         .map_err(|e| {
             eprintln!("department parent lookup error: {e}");
             AuthError::DbTimeout
-        })?
-        .flatten();
+        })
+}
+
+pub async fn ensure_member_release_to_parent_allowed<C: ConnectionTrait>(
+    db: &C,
+    actor_id: Uuid,
+    department_id: Uuid,
+) -> Result<(), AuthError> {
+    let parent_id = department_parent(db, department_id).await?;
     // Releasing members of a top-level department leaves them unassigned, outside every department
     // policy and budget, which only an org-wide user manager may do.
     let Some(parent_id) = parent_id else {
@@ -176,8 +282,8 @@ pub async fn ensure_member_release_to_parent_allowed(
     finish(db, actor_id, Some(parent_id), result).await
 }
 
-pub async fn ensure_reparent_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_reparent_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Uuid,
     new_parent_id: Option<Uuid>,
@@ -193,8 +299,8 @@ pub async fn ensure_reparent_allowed(
     finish(db, actor_id, Some(department_id), result).await
 }
 
-pub async fn ensure_budget_change_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_budget_change_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Uuid,
     allocator_department_id: Option<Uuid>,
@@ -208,22 +314,31 @@ pub async fn ensure_budget_change_allowed(
     finish(db, actor_id, Some(department_id), result).await
 }
 
-async fn finish(
-    db: &DatabaseConnection,
+async fn finish<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Option<Uuid>,
     result: Result<(), DepartmentChangeDenial>,
 ) -> Result<(), AuthError> {
-    let Err(denial) = result else {
-        return Ok(());
-    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(denial) => Err(deny_department_change(db, actor_id, department_id, denial).await),
+    }
+}
+
+pub async fn deny_department_change<C: ConnectionTrait>(
+    db: &C,
+    actor_id: Uuid,
+    department_id: Option<Uuid>,
+    denial: DepartmentChangeDenial,
+) -> AuthError {
     if let Some(payload) = build_audit_payload(DepartmentChangeDeniedPayload {
         reason: denial.to_string(),
         department_id,
     }) {
         let _ = record_auth_event(db, "auth.permission_denied", Some(actor_id), payload).await;
     }
-    Err(AuthError::PermissionDenied)
+    AuthError::PermissionDenied
 }
 
 #[cfg(test)]
@@ -286,13 +401,33 @@ mod tests {
     }
 
     #[test]
-    fn scoped_admin_cannot_pull_unassigned_user() {
+    fn scoped_admin_can_take_in_unassigned_user() {
         let result = check_member_move(
             &department_admin("a.b"),
             DepartmentScope::Department("a.b"),
             &[DepartmentScope::OrgWide],
         );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn unassigned_user_does_not_let_another_departments_member_through() {
+        let result = check_member_move(
+            &department_admin("a.b"),
+            DepartmentScope::Department("a.b"),
+            &[DepartmentScope::OrgWide, DepartmentScope::Department("a.x")],
+        );
         assert_eq!(result, Err(DepartmentChangeDenial::MemberOutsideScope));
+    }
+
+    #[test]
+    fn scoped_admin_cannot_put_unassigned_user_outside_scope() {
+        let result = check_member_move(
+            &department_admin("a.b"),
+            DepartmentScope::Department("a.x"),
+            &[DepartmentScope::OrgWide],
+        );
+        assert_eq!(result, Err(DepartmentChangeDenial::DepartmentOutsideScope));
     }
 
     #[test]

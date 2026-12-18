@@ -145,6 +145,27 @@ pub async fn reconfigure_domain(
         ));
     }
 
+    if request
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .is_some_and(|email| !reconfigure::valid_contact_email(email))
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(DomainReconfigureResponse {
+                success: false,
+                message: "Email is not a valid address".to_string(),
+                domain,
+                ssl_mode,
+                redirect_url: String::new(),
+                script_path,
+                output: vec![],
+            }),
+        ));
+    }
+
     if !reconfigure::script_exists(&script_path) {
         return Ok((
             StatusCode::OK,

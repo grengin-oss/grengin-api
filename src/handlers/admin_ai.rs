@@ -19,9 +19,9 @@ use crate::{
         ai_engine_defaults::{catalog_starter_models, enabled_after_key},
         ai_plugin::{
             apply_base_url_override, apply_grengin_update, check_replacement_connection,
-            discover_custom_engine_models, ensure_key_follows_destination,
-            key_status_after_listing, require_enable_preconditions, validate_custom_engine,
-            validate_grengin_connection, validation_outcome,
+            compile_key, discover_custom_engine_models, ensure_key_follows_destination,
+            ensure_plugin_config_fits, key_status_after_listing, require_enable_preconditions,
+            validate_custom_engine, validate_grengin_connection, validation_outcome,
         },
         authorization::{AuthorizationService, PermissionScopeMode},
         grengin_consent::set_enabled as set_grengin_enabled,
@@ -69,6 +69,11 @@ pub async fn get_ai_engines(
             None,
         )
         .await?;
+    // A custom engine's manifest can carry literal header values, so someone who may only look at
+    // engines gets neither the manifest nor a preview of the key.
+    let manages = authz
+        .holds_org_wide(claims.user_id, PERMISSION_AI_PLATFORM_MANAGE)
+        .await?;
     let ai_models = load_models_response_refreshed(&app_state).await.ok();
     let selector = ai_engines::Entity::find();
     let mut ai_engines = selector
@@ -94,6 +99,7 @@ pub async fn get_ai_engines(
             let plugin_config = model
                 .plugin_config
                 .as_ref()
+                .filter(|_| manages)
                 .and_then(|value| serde_json::from_value(value.clone()).ok());
             let (icon, icon_dark) = ai_models
                 .as_ref()
@@ -108,7 +114,9 @@ pub async fn get_ai_engines(
                 is_enabled: model.is_enabled,
                 api_key_configured: model.api_key.is_some(),
                 api_key_status: model.api_key_status,
-                api_key_preview: app_state.get_decrypted_api_key_preview(&model.api_key),
+                api_key_preview: app_state
+                    .get_decrypted_api_key_preview(&model.api_key)
+                    .filter(|_| manages),
                 api_key_last_validated_at: model.api_key_validated_at,
                 whitelisted_models: model.whitelist_models,
                 default_model: Some(model.default_model).filter(|model| !model.is_empty()),
@@ -153,6 +161,11 @@ pub async fn get_ai_engines_by_key(
             None,
         )
         .await?;
+    // A custom engine's manifest can carry literal header values, so someone who may only look at
+    // engines gets neither the manifest nor a preview of the key.
+    let manages = authz
+        .holds_org_wide(claims.user_id, PERMISSION_AI_PLATFORM_MANAGE)
+        .await?;
     let model = ai_engines::Entity::find()
         .filter(ai_engines::Column::EngineKey.eq(ai_engine_key))
         .order_by_desc(ai_engines::Column::CreatedAt)
@@ -166,6 +179,7 @@ pub async fn get_ai_engines_by_key(
     let plugin_config = model
         .plugin_config
         .as_ref()
+        .filter(|_| manages)
         .and_then(|value| serde_json::from_value(value.clone()).ok());
     let (icon, icon_dark) = if model.plugin_config.is_some() {
         (None, None)
@@ -185,7 +199,9 @@ pub async fn get_ai_engines_by_key(
         is_enabled: model.is_enabled,
         api_key_configured: model.api_key.is_some(),
         api_key_status: model.api_key_status,
-        api_key_preview: app_state.get_decrypted_api_key_preview(&model.api_key),
+        api_key_preview: app_state
+            .get_decrypted_api_key_preview(&model.api_key)
+            .filter(|_| manages),
         api_key_last_validated_at: model.api_key_validated_at,
         whitelisted_models: model.whitelist_models,
         default_model: Some(model.default_model).filter(|model| !model.is_empty()),
@@ -325,6 +341,7 @@ pub async fn update_ai_engines_by_key(
         )
         .await?;
     let ai_engine = find_engine(&app_state.database, &ai_engine_key).await?;
+    ensure_plugin_config_fits(&ai_engine, req.plugin_config.is_some())?;
     let mut active_model = ai_engine.clone().into_active_model();
     let catalog_grengin = GrenginEngine::is_catalog(&ai_engine);
     let (icon, icon_dark) = if catalog_grengin || ai_engine.plugin_config.is_some() {
@@ -474,12 +491,7 @@ pub async fn update_ai_engines_by_key(
         let manifest = parse_manifest(&config).map_err(|_| AuthError::InvalidRequest {
             field: "plugin_config",
         })?;
-        let compile_key = decrypted_api_key.clone().or_else(|| {
-            (!model.is_enabled)
-                .then(|| manifest.credentials.first())
-                .flatten()
-                .map(|_| "validation-placeholder".to_string())
-        });
+        let compile_key = compile_key(&manifest, decrypted_api_key.clone(), model.is_enabled);
         Some(
             compile_engine(config, &model.engine_key, compile_key, None).map_err(|_| {
                 AuthError::InvalidRequest {
@@ -497,6 +509,7 @@ pub async fn update_ai_engines_by_key(
         active_model.api_key_status = Set(status);
         active_model.api_key_validated_at = Set(Some(Utc::now()));
     }
+    let change = app_state.engine_changes.write().await;
     let model = save_engine_if_unchanged(&app_state.database, &ai_engine, active_model).await?;
     app_state
         .live_models_cache
@@ -522,6 +535,7 @@ pub async fn update_ai_engines_by_key(
     } else {
         unregister_provider(&app_state, &model.engine_key).await;
     }
+    drop(change);
     let plugin_config = model
         .plugin_config
         .as_ref()
@@ -607,6 +621,7 @@ pub async fn delete_ai_engines_api_key_key(
     active_model.updated_at = Set(Utc::now());
     active_model.api_key_status = Set(ApiKeyStatus::NotConfigured);
     active_model.is_enabled = Set(false);
+    let change = app_state.engine_changes.write().await;
     // Persist first: resolve_provider re-registers from the DB on a registry miss, so evicting
     // before the row is disabled lets a concurrent chat put the deleted key back until restart.
     active_model
@@ -631,6 +646,7 @@ pub async fn delete_ai_engines_api_key_key(
             AuthError::DbTimeout
         })?;
     unregister_provider(&app_state, &ai_engine.engine_key).await;
+    drop(change);
     app_state
         .live_models_cache
         .invalidate(&ai_engine.engine_key)

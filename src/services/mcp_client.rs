@@ -14,7 +14,7 @@ use openidconnect::{
     AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet, EndpointSet,
     IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
     RefreshToken, RequestTokenError, Scope, TokenUrl,
-    core::{CoreAuthenticationFlow, CoreClient, CoreJsonWebKeySet},
+    core::{CoreAuthenticationFlow, CoreClient, CoreErrorResponseType, CoreJsonWebKeySet},
 };
 use reqwest::{
     Client as ReqwestClient,
@@ -44,6 +44,10 @@ pub enum McpClientError {
     OAuth(String),
     #[error("oauth token endpoint unreachable: {0}")]
     OAuthUnreachable(String),
+    #[error("oauth grant rejected; sign in again")]
+    OAuthGrantRejected,
+    #[error("oauth access token rejected by the provider")]
+    SignInRejected,
     #[error("invalid oauth configuration: {0}")]
     OAuthConfig(String),
     #[error("invalid tool args: {0}")]
@@ -63,6 +67,11 @@ pub enum McpClientError {
 impl McpClientError {
     fn from_call(error: rmcp::ServiceError) -> Self {
         match error {
+            rmcp::ServiceError::TransportSend(transport)
+                if refused_sign_in(transport.error.as_ref()) =>
+            {
+                Self::SignInRejected
+            }
             rmcp::ServiceError::McpError(error) => Self::App(error.message.to_string()),
             rmcp::ServiceError::Timeout { timeout } => Self::Timeout(timeout),
             error
@@ -76,6 +85,13 @@ impl McpClientError {
     fn from_plugin(error: ConnectorError, timeout: std::time::Duration) -> Self {
         match error {
             ConnectorError::Timeout => Self::Timeout(timeout),
+            // The provider refused the access token the user signed in with; a redirect target never
+            // sees that token, so its 401 says nothing about the sign-in.
+            ConnectorError::Http {
+                status: 401,
+                redirected: false,
+                ..
+            } => Self::SignInRejected,
             ConnectorError::Transport | ConnectorError::Busy => {
                 Self::Unreachable(error.to_string())
             }
@@ -298,7 +314,7 @@ fn tokens_from_response(token_response: &openidconnect::core::CoreTokenResponse)
     let expires_at = token_response.expires_in().and_then(|duration| {
         Duration::from_std(duration)
             .ok()
-            .map(|delta| Utc::now() + delta)
+            .and_then(|delta| Utc::now().checked_add_signed(delta))
     });
     let token_type = Some(format!("{:?}", token_response.token_type()));
     let scopes = token_response
@@ -630,7 +646,14 @@ pub async fn refresh_token(
                 .exchange_refresh_token(&RefreshToken::new(refresh_token.to_string()))
                 .request_async(http_client)
                 .await
-                .map_err(|_| McpClientError::OAuth("token refresh rejected".into()))?;
+                .map_err(|error| match error {
+                    RequestTokenError::ServerResponse(response)
+                        if *response.error() == CoreErrorResponseType::InvalidGrant =>
+                    {
+                        McpClientError::OAuthGrantRejected
+                    }
+                    _ => McpClientError::OAuth("token refresh rejected".into()),
+                })?;
             Ok(tokens_from_response(&token_response))
         }
         McpOAuthFlow::Oauth2 => {
@@ -653,6 +676,10 @@ pub async fn refresh_token(
             let status = response.status();
             let body = token_response_body(response).await?;
             if !status.is_success() {
+                // RFC 6749 5.2: invalid_grant means the refresh token is revoked or expired.
+                if summarize_oauth_error(&body) == "invalid_grant" {
+                    return Err(McpClientError::OAuthGrantRejected);
+                }
                 return Err(McpClientError::OAuth(format!(
                     "token endpoint {status}: {}",
                     summarize_oauth_error(&body)
@@ -906,6 +933,19 @@ async fn connect_rmcp_stdio(
     Ok(service)
 }
 
+// A remote MCP server refused the user's access token: HTTP 401, with or without a challenge.
+// 403 (insufficient scope) and every other status are not a broken sign-in.
+fn refused_sign_in(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    use rmcp::transport::streamable_http_client::StreamableHttpError;
+    match error.downcast_ref::<StreamableHttpError<reqwest_mcp::Error>>() {
+        Some(StreamableHttpError::AuthRequired(_)) => true,
+        Some(StreamableHttpError::UnexpectedServerResponse(message)) => {
+            message.starts_with("HTTP 401 ")
+        }
+        _ => false,
+    }
+}
+
 async fn connect_rmcp_http(
     base_url: &str,
     auth_header: Option<String>,
@@ -917,10 +957,14 @@ async fn connect_rmcp_http(
     }
     let client = mcp_http_client(connection_config)?;
     let transport = StreamableHttpClientTransport::with_client(client, config);
-    let service = ()
-        .serve(transport)
-        .await
-        .map_err(|e| McpClientError::Rmcp(format!("rmcp connect failed: {e}")))?;
+    let service = ().serve(transport).await.map_err(|e| match &e {
+        rmcp::service::ClientInitializeError::TransportError { error, .. }
+            if refused_sign_in(error.error.as_ref()) =>
+        {
+            McpClientError::SignInRejected
+        }
+        _ => McpClientError::Rmcp(format!("rmcp connect failed: {e}")),
+    })?;
     service
         .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
         .await;
@@ -1698,6 +1742,134 @@ mod tests {
         let tokens = result.unwrap();
         assert_eq!(tokens.access_token, "renewed");
         assert!(tokens.refresh_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_remote_mcp_401_means_the_sign_in_was_refused() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        const OK: u8 = 0;
+        const CHALLENGED_401: u8 = 1;
+        const BARE_401: u8 = 2;
+        const FORBIDDEN: u8 = 3;
+        const UNAVAILABLE: u8 = 4;
+        let mode = Arc::new(AtomicU8::new(OK));
+        let reply = mode.clone();
+        let router = Router::new().route(
+            "/mcp",
+            post(move |Json(message): Json<Value>| {
+                let reply = reply.clone();
+                async move {
+                    let challenge = [(
+                        axum::http::header::WWW_AUTHENTICATE,
+                        "Bearer error=\"invalid_token\"",
+                    )];
+                    match reply.load(Ordering::SeqCst) {
+                        CHALLENGED_401 => {
+                            return (StatusCode::UNAUTHORIZED, challenge).into_response();
+                        }
+                        BARE_401 => return StatusCode::UNAUTHORIZED.into_response(),
+                        FORBIDDEN => return StatusCode::FORBIDDEN.into_response(),
+                        UNAVAILABLE => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        _ => {}
+                    }
+                    if message.get("id").is_none() {
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    let result = match message["method"].as_str().unwrap() {
+                        "initialize" => serde_json::json!({
+                            "protocolVersion":message["params"]["protocolVersion"],
+                            "capabilities":{"tools":{}}, "serverInfo":{"name":"test", "version":"1"}
+                        }),
+                        _ => serde_json::json!({"content":[{"type":"text", "text":"pong"}]}),
+                    };
+                    Json(serde_json::json!({"jsonrpc":"2.0", "id":message["id"], "result":result}))
+                        .into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = serde_json::json!({});
+        for (refusal, refused) in [
+            (CHALLENGED_401, true),
+            (BARE_401, true),
+            (FORBIDDEN, false),
+            (UNAVAILABLE, false),
+        ] {
+            mode.store(refusal, Ordering::SeqCst);
+            let connected = connect_rmcp_http(&url, Some("revoked".into()), &config).await;
+            assert_eq!(
+                matches!(connected, Err(McpClientError::SignInRejected)),
+                refused,
+                "connect {refusal}"
+            );
+            assert!(connected.is_err(), "connect {refusal}");
+        }
+        mode.store(OK, Ordering::SeqCst);
+        let service = connect_rmcp_http(&url, Some("current".into()), &config)
+            .await
+            .unwrap();
+        for (refusal, refused) in [
+            (CHALLENGED_401, true),
+            (BARE_401, true),
+            (FORBIDDEN, false),
+            (UNAVAILABLE, false),
+        ] {
+            mode.store(refusal, Ordering::SeqCst);
+            let called = service
+                .call_tool(CallToolRequestParams::new("ping"))
+                .await
+                .map_err(McpClientError::from_call);
+            assert_eq!(
+                matches!(called, Err(McpClientError::SignInRejected)),
+                refused,
+                "call {refusal}: {called:?}"
+            );
+            assert!(called.is_err(), "call {refusal}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn only_an_invalid_grant_refresh_means_the_user_must_sign_in_again() {
+        let rejected = token_endpoint_replying(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#,
+        )
+        .await;
+        assert!(matches!(
+            refresh_token(&oauth2_config(rejected), "revoked", &ReqwestClient::new()).await,
+            Err(McpClientError::OAuthGrantRejected)
+        ));
+        for (status, body) in [
+            (
+                "503 Service Unavailable",
+                r#"{"error":"temporarily_unavailable"}"#,
+            ),
+            ("500 Internal Server Error", r#"{"error":"server_error"}"#),
+            ("400 Bad Request", r#"{"error":"invalid_client"}"#),
+        ] {
+            let endpoint = token_endpoint_replying(status, body).await;
+            let result =
+                refresh_token(&oauth2_config(endpoint), "refresh", &ReqwestClient::new()).await;
+            assert!(
+                matches!(result, Err(McpClientError::OAuth(_))),
+                "{status} {body}"
+            );
+        }
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = format!("http://{}/token", closed.local_addr().unwrap());
+        drop(closed);
+        assert!(!matches!(
+            refresh_token(
+                &oauth2_config(unreachable),
+                "refresh",
+                &ReqwestClient::new()
+            )
+            .await,
+            Err(McpClientError::OAuthGrantRejected) | Ok(_)
+        ));
     }
 
     #[tokio::test]

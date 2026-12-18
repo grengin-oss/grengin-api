@@ -133,10 +133,12 @@ impl SsoHttpClient {
                 .ok()
                 .and_then(|uri| self.proxy_matcher.intercept(&uri))
                 .is_some();
-            let result =
-                tokio::time::timeout(std::time::Duration::from_secs(5), resolve_destination(host))
-                    .await
-                    .unwrap_or(Err(DestinationError::Lookup));
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                resolve_destination(host, true),
+            )
+            .await
+            .unwrap_or(Err(DestinationError::Lookup));
             if let Err(error) = result
                 && !dns_failure_allowed(error, uses_proxy)
             {

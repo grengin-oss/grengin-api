@@ -257,6 +257,16 @@ pub fn validate_redirect_url_for_provider(
     Ok(url)
 }
 
+// Admins paste either the issuer (a Keycloak realm URL) or its discovery document's URL. A trailing
+// slash stays: discovery compares the issuer exactly, and some providers (Auth0) end theirs in one.
+pub fn normalize_issuer_url(value: &str) -> String {
+    let value = value.trim();
+    value
+        .strip_suffix("/.well-known/openid-configuration")
+        .unwrap_or(value)
+        .to_string()
+}
+
 pub fn validate_issuer_url_for_provider(
     provider: &str,
     value: &str,
@@ -291,6 +301,24 @@ pub async fn build_discovered_oidc_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_discovery_url_names_its_issuer() {
+        for pasted in [
+            "https://id.example.com/realms/acme",
+            " https://id.example.com/realms/acme ",
+            "https://id.example.com/realms/acme/.well-known/openid-configuration",
+        ] {
+            assert_eq!(
+                normalize_issuer_url(pasted),
+                "https://id.example.com/realms/acme"
+            );
+        }
+        assert_eq!(
+            normalize_issuer_url("https://tenant.auth0.com/"),
+            "https://tenant.auth0.com/"
+        );
+    }
 
     #[test]
     fn normalizes_valid_provider_slugs() {

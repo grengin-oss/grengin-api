@@ -49,10 +49,11 @@ pub async fn load_administered_department_ids(
         return load_all_department_ids(&app_state.database).await;
     }
 
+    // Read access follows the view permission alone: manage never implies view, so a manage
+    // grant must not widen or replace where the caller may look.
     let rows = user_role_assignments::Entity::find()
         .select_only()
         .column(user_role_assignments::Column::ScopeDepartmentId)
-        .column_as(permissions::Column::Action, "action")
         .join(
             JoinType::InnerJoin,
             user_role_assignments::Relation::Roles.def(),
@@ -64,12 +65,8 @@ pub async fn load_administered_department_ids(
         )
         .filter(user_role_assignments::Column::UserId.eq(claims.user_id))
         .filter(permissions::Column::Domain.eq(scope.domain()))
-        .filter(
-            Condition::any()
-                .add(permissions::Column::Action.eq("manage"))
-                .add(permissions::Column::Action.eq("view")),
-        )
-        .into_tuple::<(Option<Uuid>, String)>()
+        .filter(permissions::Column::Action.eq("view"))
+        .into_tuple::<Option<Uuid>>()
         .all(&app_state.database)
         .await
         .map_err(|e| {
@@ -77,42 +74,24 @@ pub async fn load_administered_department_ids(
             AuthError::DbTimeout
         })?;
 
-    match preferred_department_scope(&rows) {
+    match view_scope(&rows) {
         PermissionScope::OrgWide => load_all_department_ids(&app_state.database).await,
         PermissionScope::Scoped(ids) => Ok(ids),
         PermissionScope::Missing => Ok(Vec::new()),
     }
 }
 
-fn preferred_department_scope(rows: &[(Option<Uuid>, String)]) -> PermissionScope {
-    let manage_scope = permission_scope_from_rows(rows, "manage");
-    if !matches!(manage_scope, PermissionScope::Missing) {
-        return manage_scope;
+fn view_scope(rows: &[Option<Uuid>]) -> PermissionScope {
+    if rows.is_empty() {
+        return PermissionScope::Missing;
     }
-    permission_scope_from_rows(rows, "view")
-}
-
-fn permission_scope_from_rows(rows: &[(Option<Uuid>, String)], action: &str) -> PermissionScope {
-    let mut matched = false;
-    let mut ids = Vec::new();
-    for (scope_id, row_action) in rows {
-        if row_action != action {
-            continue;
-        }
-        matched = true;
-        match scope_id {
-            None => return PermissionScope::OrgWide,
-            Some(id) => ids.push(*id),
-        }
+    if rows.iter().any(Option::is_none) {
+        return PermissionScope::OrgWide;
     }
-
-    if !matched {
-        PermissionScope::Missing
-    } else {
-        ids.sort_unstable();
-        ids.dedup();
-        PermissionScope::Scoped(ids)
-    }
+    let mut ids: Vec<Uuid> = rows.iter().flatten().copied().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    PermissionScope::Scoped(ids)
 }
 
 pub fn needs_effective_permissions_refresh(value: &Option<Value>) -> bool {
@@ -366,38 +345,15 @@ mod tests {
     }
 
     #[test]
-    fn manage_scope_takes_precedence_over_view_scope() {
-        let managed = Uuid::new_v4();
-        let viewed = Uuid::new_v4();
-        let rows = vec![
-            (Some(viewed), "view".to_string()),
-            (Some(managed), "manage".to_string()),
-        ];
-
+    fn view_scope_unions_scoped_grants_and_org_wide_wins() {
+        let [a, b] = std::array::from_fn(|_| Uuid::new_v4());
+        assert_eq!(view_scope(&[]), PermissionScope::Missing);
+        let mut both = vec![a, b];
+        both.sort_unstable();
         assert_eq!(
-            preferred_department_scope(&rows),
-            PermissionScope::Scoped(vec![managed])
+            view_scope(&[Some(a), Some(b), Some(a)]),
+            PermissionScope::Scoped(both)
         );
-    }
-
-    #[test]
-    fn org_wide_scope_wins_within_the_selected_permission() {
-        let rows = vec![
-            (Some(Uuid::new_v4()), "manage".to_string()),
-            (None, "manage".to_string()),
-        ];
-
-        assert_eq!(preferred_department_scope(&rows), PermissionScope::OrgWide);
-    }
-
-    #[test]
-    fn view_scope_is_used_when_manage_permission_is_missing() {
-        let viewed = Uuid::new_v4();
-        let rows = vec![(Some(viewed), "view".to_string())];
-
-        assert_eq!(
-            preferred_department_scope(&rows),
-            PermissionScope::Scoped(vec![viewed])
-        );
+        assert_eq!(view_scope(&[Some(a), None]), PermissionScope::OrgWide);
     }
 }

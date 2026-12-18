@@ -36,7 +36,8 @@ use crate::{
     services::{
         project_helpers::*,
         project_source_processing::{
-            delete_source_chunks, process_source_before_response, write_artifact_file,
+            delete_source_chunks, process_source_before_response, save_artifact_edit,
+            write_artifact_file,
         },
     },
     state::SharedState,
@@ -260,7 +261,7 @@ pub async fn get_project_detail(
         fetch_counts(&[id], &app_state.database).await?;
     let sources = fetch_project_sources(id, &app_state.database).await?;
     let chats = fetch_project_chats(id, claims.user_id, &app_state.database).await?;
-    let mcp_servers = fetch_project_mcp_servers(id, &app_state.database).await?;
+    let mcp_servers = fetch_project_mcp_servers(id, claims.user_id, &app_state.database).await?;
 
     Ok((
         StatusCode::OK,
@@ -407,7 +408,7 @@ pub async fn delete_project(
         (status = 400, content_type = "application/json", body = Error, description = "Invalid role"),
         (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token"),
         (status = 403, content_type = "application/json", body = Error, description = "Only project owner can manage members"),
-        (status = 404, content_type = "application/json", body = Error, description = "Project not found"),
+        (status = 404, content_type = "application/json", body = Error, description = "Project not found, or no active user with this id"),
         (status = 409, content_type = "application/json", body = Error, description = "User is already a member"),
     )
 )]
@@ -433,6 +434,7 @@ pub async fn add_project_member(
     if !matches!(role.as_str(), "member" | "owner") {
         return Err(AuthError::InvalidRequest { field: "role" });
     }
+    ensure_addable_member(&app_state.database, req.user_id).await?;
 
     let existing = project_members::Entity::find()
         .filter(project_members::Column::ProjectId.eq(id))
@@ -888,39 +890,7 @@ pub async fn search_users_for_project(
 
     let limit = query.limit.unwrap_or(20).min(50);
 
-    let member_user_ids: Vec<Uuid> = project_members::Entity::find()
-        .select_only()
-        .column(project_members::Column::UserId)
-        .filter(project_members::Column::ProjectId.eq(id))
-        .into_tuple::<Uuid>()
-        .all(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("db member ids error: {e}");
-            AuthError::DbTimeout
-        })?;
-
-    let mut excluded = member_user_ids;
-    excluded.push(project.owner_id);
-    excluded.dedup();
-
-    let pattern = format!("%{q}%");
-    let mut user_query = users::Entity::find()
-        .filter(
-            Condition::any()
-                .add(users::Column::Name.into_expr().ilike(&pattern))
-                .add(users::Column::Email.into_expr().ilike(&pattern)),
-        )
-        .limit(limit);
-
-    if !excluded.is_empty() {
-        user_query = user_query.filter(users::Column::Id.is_not_in(excluded));
-    }
-
-    let found = user_query.all(&app_state.database).await.map_err(|e| {
-        eprintln!("db user search error: {e}");
-        AuthError::DbTimeout
-    })?;
+    let found = search_addable_members(&app_state.database, &project, &q, limit).await?;
 
     let result = found
         .into_iter()
@@ -1212,10 +1182,9 @@ pub async fn update_project_artifact(
         retrigger_file_id = Some(file_uuid);
     }
 
-    let updated = active.update(&app_state.database).await.map_err(|e| {
-        eprintln!("db artifact update error: {e}");
-        AuthError::DbTimeout
-    })?;
+    let updated = save_artifact_edit(&app_state.database, active)
+        .await
+        .map_err(|_| AuthError::DbTimeout)?;
 
     let source = match retrigger_file_id {
         Some(fid) => process_source_before_response(app_state, claims.user_id, updated, fid).await,
@@ -1299,7 +1268,7 @@ pub async fn list_project_mcp_servers(
 ) -> Result<(StatusCode, Json<Vec<ProjectMcpServerResponse>>), AuthError> {
     let project = get_project_or_404(id, &app_state.database).await?;
     ensure_project_read_access(claims.user_id, &project, &app_state.database).await?;
-    let result = fetch_project_mcp_servers(id, &app_state.database).await?;
+    let result = fetch_project_mcp_servers(id, claims.user_id, &app_state.database).await?;
     Ok((StatusCode::OK, Json(result)))
 }
 

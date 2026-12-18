@@ -13,7 +13,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    auth::permissions::{PERMISSION_DEPARTMENTS_VIEW, split_permission_key},
+    auth::permissions::{PERMISSION_BUDGET_VIEW, split_permission_key},
     dto::notifications::NotificationDto,
     error::AppError,
     models::{
@@ -61,13 +61,23 @@ pub fn to_notification_dto(model: &notifications::Model) -> NotificationDto {
 }
 
 pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Result<(), AppError> {
-    let department_id =
-        crate::services::budget_allocation::budget_owner_id(&state.database, department_id)
+    let owners =
+        crate::services::budget_allocation::budget_owner_ids(&state.database, department_id)
             .await
             .map_err(|error| {
                 eprintln!("budget notification owner lookup failed: {error}");
                 AppError::DbTimeout
             })?;
+    for owner in owners {
+        emit_department_budget_alert(state, owner).await?;
+    }
+    Ok(())
+}
+
+async fn emit_department_budget_alert(
+    state: &SharedState,
+    department_id: Uuid,
+) -> Result<(), AppError> {
     let dept = departments::Entity::find()
         .select_only()
         .column(departments::Column::Name)
@@ -134,7 +144,7 @@ pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Res
     recipient_ids.extend(department_members);
 
     recipient_ids
-        .extend(org_wide_permission_holders(&state.database, PERMISSION_DEPARTMENTS_VIEW).await?);
+        .extend(org_wide_permission_holders(&state.database, PERMISSION_BUDGET_VIEW).await?);
 
     let (title, body) = match kind {
         BUDGET_EXHAUSTED_KIND => (

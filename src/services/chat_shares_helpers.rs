@@ -681,9 +681,7 @@ pub async fn update_share(
     if let Some(access) = request.access {
         active.access = Set(access);
     }
-    if request.notify.is_some() {
-        active.notify = Set(notify);
-    }
+    active.notify = Set(notify);
     if request.clear_expiry || request.expires_at.is_some() {
         active.expires_at = Set(request.expires_at);
     }

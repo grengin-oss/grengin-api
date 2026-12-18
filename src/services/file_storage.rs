@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    dto::files::{Attachment, FileUploadRequest},
+    dto::files::FileUploadRequest,
     error::AppError,
     models::files::{self, FileUploadStatus},
 };
@@ -10,8 +10,7 @@ use chrono::Utc;
 use openssl::sha::sha256;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
-    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QuerySelect, Statement, TransactionTrait,
-    TryIntoModel,
+    DatabaseConnection, DbErr, EntityTrait, QueryFilter, Statement, TransactionTrait, TryIntoModel,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
@@ -384,19 +383,17 @@ pub async fn read_file_for_user(
     Ok((model, bytes))
 }
 
-pub async fn read_attachments_for_user(
+pub async fn uploaded_files_for_user(
     db: &DatabaseConnection,
-    root: &Path,
     user_id: Uuid,
     file_ids: &[Uuid],
-) -> Result<HashMap<Uuid, Attachment>, AppError> {
-    if file_ids.is_empty() {
+) -> Result<HashMap<Uuid, files::Model>, AppError> {
+    let unique_ids = file_ids.iter().copied().collect::<HashSet<_>>();
+    if unique_ids.is_empty() {
         return Ok(HashMap::new());
     }
-
-    let unique_ids = file_ids.iter().copied().collect::<HashSet<_>>();
     let models = files::Entity::find()
-        .filter(files::Column::Id.is_in(unique_ids.iter().copied()))
+        .filter(files::Column::Id.is_in(unique_ids))
         .filter(files::Column::UserId.eq(user_id))
         .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
         .all(db)
@@ -405,94 +402,7 @@ pub async fn read_attachments_for_user(
             eprintln!("file metadata batch lookup failed: {error}");
             AppError::DbTimeout
         })?;
-    if models.len() != unique_ids.len() {
-        return Err(AppError::ResourceNotFound);
-    }
-
-    let mut attachments = HashMap::with_capacity(models.len());
-    for model in models {
-        let bytes = read_model_bytes(root, &model).await?;
-        attachments.insert(
-            model.id,
-            Attachment {
-                file: Some(bytes),
-                name: model.name,
-                content_type: model.content_type,
-            },
-        );
-    }
-    Ok(attachments)
-}
-
-pub async fn stored_attachments_size(
-    db: &DatabaseConnection,
-    user_id: Uuid,
-    file_ids: &[Uuid],
-) -> Result<u64, AppError> {
-    if file_ids.is_empty() {
-        return Ok(0);
-    }
-    let unique_ids = file_ids.iter().copied().collect::<HashSet<_>>();
-    let sizes = files::Entity::find()
-        .select_only()
-        .column(files::Column::Size)
-        .filter(files::Column::Id.is_in(unique_ids.iter().copied()))
-        .filter(files::Column::UserId.eq(user_id))
-        .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
-        .into_tuple::<i64>()
-        .all(db)
-        .await
-        .map_err(|error| {
-            eprintln!("file size batch lookup failed: {error}");
-            AppError::DbTimeout
-        })?;
-    if sizes.len() != unique_ids.len() {
-        return Err(AppError::ResourceNotFound);
-    }
-    Ok(sizes.into_iter().map(|size| size.max(0) as u64).sum())
-}
-
-pub struct StoredAttachment {
-    pub size: i64,
-    pub content_type: String,
-    pub name: String,
-}
-
-pub async fn stored_attachments(
-    db: &DatabaseConnection,
-    user_id: Uuid,
-    file_ids: &[Uuid],
-) -> Result<Vec<StoredAttachment>, AppError> {
-    if file_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let unique_ids = file_ids.iter().copied().collect::<HashSet<_>>();
-    let rows = files::Entity::find()
-        .select_only()
-        .column(files::Column::Size)
-        .column(files::Column::ContentType)
-        .column(files::Column::Name)
-        .filter(files::Column::Id.is_in(unique_ids.iter().copied()))
-        .filter(files::Column::UserId.eq(user_id))
-        .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
-        .into_tuple::<(i64, String, String)>()
-        .all(db)
-        .await
-        .map_err(|error| {
-            eprintln!("file attachment lookup failed: {error}");
-            AppError::DbTimeout
-        })?;
-    if rows.len() != unique_ids.len() {
-        return Err(AppError::ResourceNotFound);
-    }
-    Ok(rows
-        .into_iter()
-        .map(|(size, content_type, name)| StoredAttachment {
-            size,
-            content_type,
-            name,
-        })
-        .collect())
+    Ok(models.into_iter().map(|model| (model.id, model)).collect())
 }
 
 pub async fn read_model_bytes(root: &Path, model: &files::Model) -> Result<Vec<u8>, AppError> {

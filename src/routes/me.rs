@@ -5,7 +5,7 @@ use crate::{
     handlers::me::{
         get_my_administered_department_analytics, get_my_administered_department_members,
         get_my_administered_department_user_analytics, get_my_administered_departments_list,
-        get_my_administered_departments_tree, get_my_metadata, get_my_permissions,
+        get_my_administered_departments_tree, get_my_metadata, get_my_permissions, get_my_usage,
         update_my_metadata,
     },
     handlers::me_prompts::{
@@ -24,6 +24,7 @@ use axum::{
 pub fn me_routes() -> Router<SharedState> {
     Router::new()
         .route("/me/permissions", get(get_my_permissions))
+        .route("/me/usage", get(get_my_usage))
         .route("/me/notifications", get(list_my_notifications))
         .route("/me/notifications/stream", get(stream_my_notifications))
         .route(

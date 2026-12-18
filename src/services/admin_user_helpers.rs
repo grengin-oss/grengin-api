@@ -3,19 +3,30 @@
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, IntoActiveModel, QueryFilter, TransactionTrait,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    IntoActiveModel, PaginatorTrait, QueryFilter, TransactionTrait,
+    sea_query::{Expr, Func},
 };
 use uuid::Uuid;
 
 use crate::{
-    auth::{error::AuthError, permissions::ROLE_USER},
+    auth::{
+        error::AuthError,
+        permissions::{PERMISSION_DEPARTMENTS_MANAGE, PERMISSION_USERS_VIEW, ROLE_USER},
+    },
     dto::admin_user::UserCreate,
     models::{
         roles, user_role_assignments,
         users::{self, TourGuideMetadata, UserStatus},
     },
-    services::role_assignment::{SuperAdminLoss, ensure_active_super_admin_remains},
+    services::{
+        authorization::{AuthorizationService, PermissionScopeMode},
+        department_access::can_be_taken_in,
+        role_assignment::{SuperAdminLoss, ensure_active_super_admin_remains},
+        visible_departments::VisibleDepartments,
+    },
 };
 
 fn db_error(context: &str) -> impl FnOnce(sea_orm::DbErr) -> AuthError + '_ {
@@ -33,6 +44,67 @@ async fn commit(txn: DatabaseTransaction) -> Result<(), AuthError> {
     txn.commit().await.map_err(db_error("admin user commit"))
 }
 
+// A department admin lists their own people plus, when they may add members, the unassigned users
+// they could take in. Everyone else stays visible to org-wide viewers only.
+pub async fn listable_users(
+    db: &DatabaseConnection,
+    actor_id: Uuid,
+) -> Result<Condition, AuthError> {
+    let visible = VisibleDepartments::load(db, actor_id, PERMISSION_USERS_VIEW, None).await?;
+    let VisibleDepartments::Within(departments) = visible else {
+        return Ok(Condition::all());
+    };
+    let mut listed = Condition::any().add(users::Column::DepartmentId.is_in(departments));
+    if AuthorizationService::new(db)
+        .user_has_permission(
+            actor_id,
+            PERMISSION_DEPARTMENTS_MANAGE,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+        )
+        .await?
+    {
+        listed = listed.add(can_be_taken_in());
+    }
+    Ok(Condition::all()
+        .add(users::Column::Status.ne(UserStatus::Deleted))
+        .add(listed))
+}
+
+// Checking an email is free and writing it must not interleave with another such write. The API
+// runs as one instance, so a process lock is enough; existing duplicates rule out a unique index.
+static EMAIL_CLAIMS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn claim_email_writes() -> tokio::sync::MutexGuard<'static, ()> {
+    EMAIL_CLAIMS.lock().await
+}
+
+// Sign-in picks the oldest account with an email, so a second one could never be used.
+pub async fn ensure_email_free<C: ConnectionTrait>(
+    db: &C,
+    email: &str,
+    except: Option<Uuid>,
+) -> Result<(), AuthError> {
+    let mut taken = users::Entity::find()
+        .filter(
+            Expr::expr(Func::lower(Expr::col(users::Column::Email)))
+                .eq(Func::lower(Expr::val(email.trim()))),
+        )
+        .filter(users::Column::Status.ne(UserStatus::Deleted));
+    if let Some(user_id) = except {
+        taken = taken.filter(users::Column::Id.ne(user_id));
+    }
+    if taken
+        .count(db)
+        .await
+        .map_err(db_error("email lookup error"))?
+        > 0
+    {
+        return Err(AuthError::EmailAlreadyExist);
+    }
+    Ok(())
+}
+
 // The account and its role are one write: an account an admin was told failed must not stay
 // behind, because a proxy sign-in with its email accepts it as an invitation.
 pub async fn add_invited_user(
@@ -44,6 +116,7 @@ pub async fn add_invited_user(
     let now = Utc::now();
     let email = req.email.trim().to_string();
     let hd = email.split_once('@').map(|(_, domain)| domain.to_string());
+    let user_email = email.clone();
     let user = users::ActiveModel {
         id: Set(user_id),
         status: Set(UserStatus::Active),
@@ -67,7 +140,9 @@ pub async fn add_invited_user(
         metadata: Set(TourGuideMetadata::default().merge_into(None)),
         identities: Set(None),
     };
+    let _claim = claim_email_writes().await;
     let txn = begin(db).await?;
+    ensure_email_free(&txn, &user_email, None).await?;
     user.insert(&txn).await.map_err(db_error("insert error"))?;
     let role = roles::Entity::find()
         .filter(roles::Column::Name.eq(ROLE_USER))
@@ -96,9 +171,19 @@ pub async fn set_user_status(
     user: users::Model,
     status: UserStatus,
 ) -> Result<(), AuthError> {
+    let _claim = claim_email_writes().await;
     let txn = begin(db).await?;
+    // Read again under the lock: the row may have been deleted or given another email meanwhile.
+    let user = users::Entity::find_by_id(user.id)
+        .one(&txn)
+        .await
+        .map_err(db_error("user lookup error"))?
+        .ok_or(AuthError::EmailDoesNotExist)?;
     if status != UserStatus::Active {
         ensure_active_super_admin_remains(&txn, SuperAdminLoss::User(user.id)).await?;
+    }
+    if user.status == UserStatus::Deleted && status != UserStatus::Deleted {
+        ensure_email_free(&txn, &user.email, Some(user.id)).await?;
     }
     let mut active = user.into_active_model();
     active.status = Set(status);

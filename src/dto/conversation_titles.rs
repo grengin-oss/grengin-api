@@ -4,7 +4,7 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::dto::files::File;
+use crate::{dto::files::File, services::model_pricing::ModelPricing};
 
 pub struct NewConversation {
     pub user_id: Uuid,
@@ -16,6 +16,5 @@ pub struct NewConversation {
     pub metadata: Value,
     pub is_image_gen: bool,
     pub via_gateway: bool,
-    pub input_rate: Option<f64>,
-    pub output_rate: Option<f64>,
+    pub pricing: ModelPricing,
 }

@@ -67,6 +67,12 @@ pub async fn init_app() -> Result<(), Error> {
     }
 
     let app_state = AppState::from_settings(settings).await?;
+    if let Err(error) =
+        crate::services::role_definitions::give_super_admin_every_permission(&app_state.database)
+            .await
+    {
+        eprintln!("Super Admin permissions were not checked: {error:?}");
+    }
     spawn_deleted_connector_cleanup(app_state.clone());
     crate::services::grengin_consent::spawn_reconciler(app_state.clone());
     crate::services::starter_connectors::spawn_starter_connector_seeding(app_state.clone());

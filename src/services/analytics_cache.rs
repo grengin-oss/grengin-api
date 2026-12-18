@@ -131,7 +131,10 @@ fn department_cache_suffix(query: &DepartmentAnalyticsQuery, limit: u64, offset:
     let search = json_key(&query.search);
     let sort = json_key(&query.sort);
     let ascending = query.ascending.unwrap_or(false);
-    format!("limit={limit}&offset={offset}&search={search}&sort={sort}&ascending={ascending}")
+    let department = json_key(&query.department_id);
+    format!(
+        "limit={limit}&offset={offset}&search={search}&sort={sort}&ascending={ascending}&department={department}"
+    )
 }
 
 fn timeseries_cache_suffix(query: &TimeSeriesQuery, granularity: &str) -> String {
@@ -280,32 +283,12 @@ pub async fn get_department_analytics_cached(
             }
         }
 
-        let result = analytics_service::get_department_analytics(
-            db,
-            Some(window.start_date),
-            Some(window.end_date),
-            Some(limit),
-            Some(offset),
-            query.search.clone(),
-            query.sort.clone(),
-            query.ascending,
-        )
-        .await?;
+        let result = analytics_service::get_department_analytics(db, query).await?;
         save_cached_response(db, &key, CACHE_CATEGORY_DEPARTMENTS, &window, &result).await?;
         return Ok(result);
     }
 
-    analytics_service::get_department_analytics(
-        db,
-        query.start_date,
-        query.end_date,
-        Some(limit),
-        Some(offset),
-        query.search,
-        query.sort,
-        query.ascending,
-    )
-    .await
+    analytics_service::get_department_analytics(db, query).await
 }
 
 pub async fn get_timeseries_analytics_cached(
@@ -388,22 +371,12 @@ async fn refresh_cache_window(db: &DatabaseConnection, window: CacheWindow) -> R
         sort: None,
         ascending: None,
     };
-    let departments = analytics_service::get_department_analytics(
-        db,
-        Some(window.start_date),
-        Some(window.end_date),
-        Some(20),
-        Some(0),
-        None,
-        None,
-        None,
-    )
-    .await?;
     let dept_key = cache_key(
         CACHE_CATEGORY_DEPARTMENTS,
         &window.key,
         &department_cache_suffix(&dept_query, 20, 0),
     );
+    let departments = analytics_service::get_department_analytics(db, dept_query).await?;
     save_cached_response(
         db,
         &dept_key,

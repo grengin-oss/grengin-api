@@ -23,11 +23,15 @@ use crate::dto::admin_reconfigure_dto::{
     DomainReconfigureResponse, ReconfigureAvailableResponse, ReconfigureScriptAvailability,
 };
 use crate::dto::admin_roles::{
-    PermissionDto, PermissionsResponse, RoleDto, RoleRequest, RoleUpdateRequest, RolesResponse,
+    FailedRoleOperation, PermissionDto, PermissionsResponse, RoleBatchError,
+    RoleBatchFailureReason, RoleBatchOperationType, RoleDto, RoleRequest, RoleUpdateRequest,
+    RolesResponse, UserRoleAssignmentBatchRequest, UserRoleAssignmentBatchResponse,
     UserRoleAssignmentDto, UserRoleAssignmentInput, UserRoleAssignmentsResponse,
 };
 use crate::dto::admin_sso_providers::{
-    GrenginProxySetupRequest, GrenginProxySetupValidationRequest, SsoProvider, SsoProviderUpdate,
+    DeploymentType, GrenginProxySetupRequest, GrenginProxySetupValidationRequest, SsoCallbackUrl,
+    SsoHealthReason, SsoHealthStatus, SsoProvider, SsoProviderCatalog, SsoProviderCatalogEntry,
+    SsoProviderCreate, SsoProviderGroup, SsoProviderHealth, SsoProviderStatus, SsoProviderUpdate,
     SsoProviderValidationRequest, SsoProviderValidationResponse,
 };
 use crate::dto::admin_user::{PaginatedUsers, User, UserCreate, UserPatchRequest, UserUpdate};
@@ -47,7 +51,7 @@ use crate::dto::chat::{
     PaginatedConversations, SelectBranchRequest, TokenUsage,
 };
 use crate::dto::chat_shares::*;
-use crate::dto::chat_stream::{ChatInput, ChatStream};
+use crate::dto::chat_stream::{ChatInput, ChatStream, McpReconnectRequiredEvent};
 use crate::dto::common::{PaginationQuery, SortRule};
 use crate::dto::connector_console::*;
 use crate::dto::discovery::{
@@ -57,12 +61,12 @@ use crate::dto::discovery::{
 use crate::dto::files::{Attachment, File, FileResponse, FileUploadRequest};
 use crate::dto::mcp::{
     BulkToolAccessUpdate, BulkToolAccessUpdateResponse, McpAccessRule, McpAccessRuleInput,
-    McpAuthorize, McpCredentialRequest, McpDisconnect, McpEffectiveAccessResponse,
-    McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback, McpResolvedVia, McpServer,
-    McpServerAccessList, McpServerAccessUpdate, McpServerCatalogEntry, McpServerCatalogResponse,
-    McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult, McpTool, McpToolAccess,
-    McpToolAccessUpdate, McpToolExecution, McpToolSummary, McpTools, McpUserConnection,
-    McpUserConnections, PaginatedMcpServers, PaginatedMcpToolExecutions,
+    McpAuthorize, McpChatPreference, McpChatPreferenceUpdate, McpCredentialRequest, McpDisconnect,
+    McpEffectiveAccessResponse, McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback,
+    McpResolvedVia, McpServer, McpServerAccessList, McpServerAccessUpdate, McpServerCatalogEntry,
+    McpServerCatalogResponse, McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult,
+    McpTool, McpToolAccess, McpToolAccessUpdate, McpToolExecution, McpToolSummary, McpTools,
+    McpUserConnection, McpUserConnections, PaginatedMcpServers, PaginatedMcpToolExecutions,
 };
 use crate::dto::me::EffectivePermissionsResponse;
 use crate::dto::me::MeDepartmentUsersResponse;
@@ -195,6 +199,8 @@ use utoipa::OpenApi;
         admin_sso_provider::quick_setup_grengin_proxy,
         admin_sso_provider::update_sso_provider_by_id,
         admin_sso_provider::delete_sso_provider_by_id,
+        admin_sso_provider::get_sso_provider_catalog,
+        admin_sso_provider::get_sso_callback_url,
         file::get_file_by_id,
         file::get_files,
         file::delete_file_by_id,
@@ -230,6 +236,7 @@ use utoipa::OpenApi;
         admin_roles::delete_role,
         admin_roles::list_user_role_assignments,
         admin_roles::assign_role_to_user,
+        admin_roles::apply_user_role_batch,
         admin_roles::remove_role_from_user,
         admin_mcp::get_mcp_server_access,
         admin_mcp::update_mcp_server_access,
@@ -255,6 +262,7 @@ use utoipa::OpenApi;
         me_prompts::submit_prompt_feedback,
         mcp::list_mcp_servers,
         mcp::list_public_mcp_servers,
+        mcp::update_mcp_chat_preference,
         mcp::create_mcp_server,
         mcp::get_mcp_server,
         mcp::update_mcp_server,
@@ -274,6 +282,7 @@ use utoipa::OpenApi;
         mcp::mcp_oauth_callback,
         mcp::get_mcp_effective_access,
         me::get_my_permissions,
+        me::get_my_usage,
         notifications::list_my_notifications,
         notifications::mark_notification_read,
         notifications::stream_my_notifications,
@@ -385,7 +394,17 @@ use utoipa::OpenApi;
             AiModel,
             AiModelCapabilities,
             SsoProvider,
+            SsoProviderCreate,
             SsoProviderUpdate,
+            SsoProviderStatus,
+            SsoProviderHealth,
+            SsoHealthStatus,
+            SsoHealthReason,
+            SsoProviderCatalog,
+            SsoProviderCatalogEntry,
+            SsoProviderGroup,
+            DeploymentType,
+            SsoCallbackUrl,
             SsoProviderValidationRequest,
             SsoProviderValidationResponse,
             GrenginProxySetupValidationRequest,
@@ -436,6 +455,12 @@ use utoipa::OpenApi;
             UserRoleAssignmentDto,
             UserRoleAssignmentInput,
             UserRoleAssignmentsResponse,
+            UserRoleAssignmentBatchRequest,
+            UserRoleAssignmentBatchResponse,
+            RoleBatchError,
+            FailedRoleOperation,
+            RoleBatchOperationType,
+            RoleBatchFailureReason,
             McpAccessDefault,
             McpServerAccess,
             McpServer,
@@ -463,6 +488,9 @@ use utoipa::OpenApi;
             PaginatedMcpToolExecutions,
             McpServerCatalogEntry,
             McpServerCatalogResponse,
+            McpChatPreference,
+            McpChatPreferenceUpdate,
+            McpReconnectRequiredEvent,
             McpAccessRule,
             McpAccessRuleInput,
             McpServerAccessList,

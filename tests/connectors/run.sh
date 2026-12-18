@@ -38,7 +38,8 @@ for _ in $(seq 1 60); do
 done
 port=$(docker port "$container" 5432/tcp | sed 's/.*://')
 export DATABASE_URL="postgres://local:$password@127.0.0.1:$port/grengin_connectors_test"
-export GRENGIN_CONNECTOR_TEST_DATABASE_URL="$DATABASE_URL"
+docker exec "$container" createdb -U local grengin_security_test
+export GRENGIN_SECURITY_TEST_DATABASE_URL="postgres://local:$password@127.0.0.1:$port/grengin_security_test"
 export GRENGIN_BACKEND_BINARY="$CARGO_TARGET_DIR/debug/grengin-api"
 export GRENGIN_BACKEND_ROOT="$root"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \

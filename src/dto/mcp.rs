@@ -20,6 +20,7 @@ pub struct ListServersQuery {
 pub struct ListPublicMcpServersQuery {
     pub connected: Option<bool>,
     pub transport_type: Option<McpTransportType>,
+    pub chat_tools: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,11 +96,24 @@ pub struct McpServerCatalogEntry {
     pub connected: bool,
     pub integration: crate::dto::connector_console::ConnectorIntegration,
     pub connection_state: crate::dto::connector_console::ConnectorConnectionState,
+    pub enabled_in_chat: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct McpServerCatalogResponse {
     pub servers: Vec<McpServerCatalogEntry>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpChatPreferenceUpdate {
+    pub enabled_in_chat: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct McpChatPreference {
+    pub server_id: Uuid,
+    pub enabled_in_chat: bool,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -194,10 +208,6 @@ pub struct McpToolExecution {
     pub conversation_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
     pub user_email: Option<String>,
-    #[schema(value_type = Object)]
-    pub arguments: Option<JsonValue>,
-    #[schema(value_type = Object)]
-    pub result: Option<JsonValue>,
     pub is_error: bool,
     pub duration_ms: Option<i32>,
     pub executed_at: DateTime<Utc>,

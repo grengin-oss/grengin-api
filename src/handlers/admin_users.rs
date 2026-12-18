@@ -19,7 +19,9 @@ use crate::{
         users::{self, UserStatus},
     },
     services::{
-        admin_user_helpers::{self, add_invited_user, set_user_status},
+        admin_user_helpers::{
+            self, add_invited_user, claim_email_writes, ensure_email_free, set_user_status,
+        },
         authorization::{AuthorizationService, PermissionScopeMode},
         role_assignment::{ensure_user_management_allowed, ensure_user_unassignment_allowed},
     },
@@ -57,6 +59,15 @@ pub async fn get_user_by_id(
     State(app_state): State<SharedState>,
     Path(user_id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<User>), AuthError> {
+    AuthorizationService::new(&app_state.database)
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_USERS_VIEW,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
     let user = users::Entity::find_by_id(user_id)
         .one(&app_state.database)
         .await
@@ -131,15 +142,7 @@ pub async fn get_users(
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<PaginatedUsers>), AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_USERS_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            None,
-        )
-        .await?;
+    let visible = admin_user_helpers::listable_users(&app_state.database, claims.user_id).await?;
     let limit = page_limit(query.limit, 30);
     let offset = query.offset.unwrap_or(0);
     let page = offset / limit;
@@ -163,7 +166,8 @@ pub async fn get_users(
         .column_as(users::Column::UpdatedAt, "updated_at")
         .column_as(users::Column::LastLoginAt, "last_login_at")
         .join(JoinType::LeftJoin, users::Relation::Departments.def())
-        .column_as(departments::Column::Name, "department_name");
+        .column_as(departments::Column::Name, "department_name")
+        .filter(visible);
     if let Some(search) = &query.search {
         select = select.filter(
             Condition::any()
@@ -330,6 +334,15 @@ pub async fn update_user(
     Path(user_id): Path<Uuid>,
     Json(req): Json<UserUpdate>,
 ) -> Result<StatusCode, AuthError> {
+    AuthorizationService::new(&app_state.database)
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_USERS_MANAGE,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
     let model = users::Entity::find_by_id(user_id)
         .one(&app_state.database)
         .await
@@ -354,8 +367,13 @@ pub async fn update_user(
     let mut active: users::ActiveModel = model.into();
     let mut department_changed = false;
 
+    let _email_claim = match req.email {
+        Some(_) => Some(claim_email_writes().await),
+        None => None,
+    };
     if let Some(email) = req.email {
         let email = email.trim().to_string();
+        ensure_email_free(&app_state.database, &email, Some(user_id)).await?;
         active.email = Set(email.clone());
         active.hd = Set(email.split('@').nth(1).map(|s| s.to_string()));
         active.email_verified = Set(false);
@@ -426,6 +444,15 @@ pub async fn patch_user_status(
     Path(user_id): Path<Uuid>,
     Json(req): Json<UserPatchRequest>,
 ) -> Result<(StatusCode, &'static str), AuthError> {
+    AuthorizationService::new(&app_state.database)
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_USERS_MANAGE,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
     let authz = AuthorizationService::new(&app_state.database);
     let is_super_admin = authz
         .user_has_role_name(claims.user_id, "Super Admin")
@@ -484,6 +511,15 @@ pub async fn delete_user(
     State(app_state): State<SharedState>,
     Path(user_id): Path<Uuid>,
 ) -> Result<StatusCode, AuthError> {
+    AuthorizationService::new(&app_state.database)
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_USERS_MANAGE,
+            None,
+            PermissionScopeMode::AllowAnyScope,
+            None,
+        )
+        .await?;
     let user = users::Entity::find_by_id(user_id)
         .one(&app_state.database)
         .await

@@ -18,9 +18,9 @@ use chrono::{Duration, Utc};
 use futures_util::stream;
 use llm_plugin::{
     ChatCapabilities, ChatProvider, ChatRequest, ChatSession, EmbeddingProvider, EmbeddingRequest,
-    EmbeddingResult, ModelId, ModelProvider, ProviderCapabilities, ProviderDescriptor,
-    ProviderError, ProviderEvent, ProviderEventStream, ProviderId, ProviderModel,
-    ProviderModelType, ProviderPlugin, TokenUsage, ToolResult,
+    EmbeddingResult, FinishReason, ModelId, ModelProvider, ProviderCapabilities,
+    ProviderDescriptor, ProviderError, ProviderEvent, ProviderEventStream, ProviderId,
+    ProviderModel, ProviderModelType, ProviderPlugin, TokenUsage, ToolCallId, ToolResult,
 };
 use rust_decimal::Decimal;
 use sea_orm::{
@@ -71,9 +71,18 @@ struct Calls {
     invalid_embedding_price: AtomicBool,
     omit_text_price: AtomicBool,
     pause_chat: AtomicBool,
+    empty_reply: AtomicBool,
+    pause_embed: AtomicBool,
+    embed_started: tokio::sync::Notify,
+    embed_release: tokio::sync::Notify,
     chat_started: tokio::sync::Notify,
     chat_release: tokio::sync::Notify,
     chat_requests: std::sync::Mutex<Vec<String>>,
+    tool_to_call: std::sync::Mutex<Option<String>>,
+    listings: AtomicUsize,
+    delete_key_after_lookup: std::sync::Mutex<Option<DatabaseConnection>>,
+    tool_runs: AtomicUsize,
+    continued: AtomicUsize,
 }
 
 struct FakeProvider {
@@ -99,7 +108,17 @@ impl ProviderPlugin for FakeProvider {
         None
     }
 
+    // The first thing a caller does with a provider it looked up is ask what it can list.
     fn models(&self) -> Option<&dyn ModelProvider> {
+        if let Some(db) = self.calls.delete_key_after_lookup.lock().unwrap().take() {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(db.execute_unprepared(&format!(
+                    r#"UPDATE ai_engines SET "apiKey" = NULL, "isEnabled" = false WHERE "engineKey" = '{}'"#,
+                    self.descriptor.id
+                )))
+            })
+            .expect("key deleted");
+        }
         Some(self)
     }
 }
@@ -120,17 +139,37 @@ impl ChatProvider for FakeProvider {
         }
         Ok(Box::new(FakeSession {
             omit_usage: self.calls.omit_usage.load(Ordering::SeqCst),
+            tool_to_call: (!request.tools.is_empty())
+                .then(|| self.calls.tool_to_call.lock().unwrap().take())
+                .flatten(),
+            calls: self.calls.clone(),
         }))
     }
 }
 
 struct FakeSession {
     omit_usage: bool,
+    tool_to_call: Option<String>,
+    calls: Arc<Calls>,
 }
 
 #[async_trait]
 impl ChatSession for FakeSession {
     async fn stream(&mut self) -> Result<ProviderEventStream, ProviderError> {
+        if let Some(name) = self.tool_to_call.take() {
+            let id = ToolCallId::new("call-1");
+            return Ok(Box::pin(stream::iter([
+                Ok(ProviderEvent::ToolCallStart {
+                    id: id.clone(),
+                    name,
+                    index: 0,
+                }),
+                Ok(ProviderEvent::ToolCallEnd { id }),
+                Ok(ProviderEvent::Completed {
+                    finish_reason: Some(FinishReason::ToolCalls),
+                }),
+            ])));
+        }
         let mut events = vec![
             Ok(ProviderEvent::TextDelta {
                 text: "Fixture notes about quarterly budgets and owners.".to_string(),
@@ -146,6 +185,9 @@ impl ChatSession for FakeSession {
                 finish_reason: None,
             }),
         ];
+        if self.calls.empty_reply.load(Ordering::SeqCst) {
+            drop(events.remove(0));
+        }
         if self.omit_usage {
             events.retain(|event| !matches!(event, Ok(ProviderEvent::Usage { .. })));
         }
@@ -156,7 +198,8 @@ impl ChatSession for FakeSession {
         &mut self,
         _results: Vec<ToolResult>,
     ) -> Result<ProviderEventStream, ProviderError> {
-        Err(ProviderError::UnsupportedCapability("tools"))
+        self.calls.continued.fetch_add(1, Ordering::SeqCst);
+        self.stream().await
     }
 }
 
@@ -165,6 +208,10 @@ impl EmbeddingProvider for FakeProvider {
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResult, ProviderError> {
         assert_eq!(request.model.as_str(), EMBED_MODEL);
         self.calls.embed.fetch_add(1, Ordering::SeqCst);
+        if self.calls.pause_embed.load(Ordering::SeqCst) {
+            self.calls.embed_started.notify_one();
+            self.calls.embed_release.notified().await;
+        }
         let dimensions = request.dimensions.unwrap_or(1536) as usize;
         Ok(EmbeddingResult {
             vectors: request
@@ -183,6 +230,7 @@ impl EmbeddingProvider for FakeProvider {
 #[async_trait]
 impl ModelProvider for FakeProvider {
     async fn list_models(&self) -> Result<Vec<ProviderModel>, ProviderError> {
+        self.calls.listings.fetch_add(1, Ordering::SeqCst);
         Ok(self.static_models())
     }
 
@@ -397,6 +445,28 @@ impl Fixture {
                 .await;
         }
         fixture
+    }
+
+    async fn register_with_tools(&self) {
+        let mut descriptor = self
+            .state
+            .provider_registry
+            .get_by_str(&self.engine_key)
+            .await
+            .expect("registered provider")
+            .descriptor()
+            .clone();
+        if let Some(chat) = descriptor.capabilities.chat.as_mut() {
+            chat.tools = true;
+        }
+        self.state
+            .provider_registry
+            .register(Arc::new(FakeProvider {
+                descriptor,
+                calls: self.calls.clone(),
+                text_model: TEXT_MODEL.to_string(),
+            }))
+            .await;
     }
 
     async fn conversation(&self) -> Uuid {
@@ -734,13 +804,423 @@ async fn files_saved_without_embeddings_become_searchable_once_enabled() {
         "the file saved while embeddings were off is embedded"
     );
     assert!(
-        chunks.iter().all(|(chunk_source, _)| *chunk_source != legacy),
+        chunks
+            .iter()
+            .all(|(chunk_source, _)| *chunk_source != legacy),
         "legacy sources are not re-read automatically"
     );
     assert!(chunks.iter().all(|(_, embedded)| *embedded));
     let charges = charges_for(&ledger, "source_embedding");
-    assert_eq!(charges.len(), 1, "one embedding charge for the one stored source");
+    assert_eq!(
+        charges.len(),
+        1,
+        "one embedding charge for the one stored source"
+    );
     assert!(charges.iter().all(|charge| charge.user_id == owner.user));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn the_backfill_passes_over_files_it_cannot_embed_and_runs_once_at_a_time() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    fixture.set_embeddings_enabled(false).await;
+    let (project, blocked_project, blocked_owner) =
+        (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                 VALUES ('{blocked_owner}', 'suspended', 'blocked-{blocked_owner}@example.invalid', true, false, now(), now(), now());
+               INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Notes', 'general', 'private', '{}', now(), now()),
+                        ('{blocked_project}', 'Blocked', 'general', 'private', '{blocked_owner}', now(), now())"#,
+            fixture.user
+        ))
+        .await
+        .expect("projects");
+    for index in 0..6 {
+        for project in [project, blocked_project] {
+            fixture
+                .text_source(project, &format!("{index}.txt"), "A short note.", "pending")
+                .await;
+        }
+    }
+    fixture.set_embeddings_enabled(true).await;
+    tokio::join!(
+        crate::services::project_source_processing::embed_pending_project_sources(&fixture.state),
+        crate::services::project_source_processing::embed_pending_project_sources(&fixture.state),
+    );
+    let charges = charges_for(&fixture.ledger().await, "source_embedding");
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"DELETE FROM project_source_chunks WHERE "projectId" = '{blocked_project}';
+               DELETE FROM project_sources WHERE "projectId" = '{blocked_project}';
+               DELETE FROM projects WHERE id = '{blocked_project}';
+               DELETE FROM users WHERE id = '{blocked_owner}'"#
+        ))
+        .await
+        .expect("blocked owner cleanup");
+    fixture.cleanup().await;
+    assert_eq!(charges.len(), 6, "every file that can be embedded, once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_backfill_during_an_upload_does_not_embed_the_same_file_again() {
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    let project = Uuid::new_v4();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Overlap', 'general', 'private', '{}', now(), now())"#,
+            fixture.user
+        ))
+        .await
+        .expect("project");
+    fixture.calls.pause_embed.store(true, Ordering::SeqCst);
+    let state = fixture.state.clone();
+    let backfill = async {
+        // The upload has sent its text to the provider and has not saved the result yet.
+        fixture.calls.embed_started.notified().await;
+        fixture.calls.pause_embed.store(false, Ordering::SeqCst);
+        let run = tokio::spawn(async move {
+            crate::services::project_source_processing::embed_pending_project_sources(&state).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!run.is_finished(), "the backfill waits for the upload");
+        fixture.calls.embed_release.notify_one();
+        run.await.expect("backfill");
+    };
+    tokio::join!(
+        fixture.text_source(project, "note.txt", "A short note.", "pending"),
+        backfill,
+    );
+    let calls = fixture.calls.embed.load(Ordering::SeqCst);
+    let charges = charges_for(&fixture.ledger().await, "source_embedding");
+    fixture.cleanup().await;
+    assert_eq!((calls, charges.len()), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn very_long_files_are_stored_whole_and_embedded_in_batches() {
+    use crate::models::project_source_chunks::{Column, Entity};
+    use sea_orm::QuerySelect;
+    let fixture = Fixture::with_memory(false, false, 8000).await;
+    let project = Uuid::new_v4();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                 VALUES ('{project}', 'Long', 'general', 'private', '{}', now(), now())"#,
+            fixture.user
+        ))
+        .await
+        .expect("project");
+    // Each chunk after the first adds 1,050 characters.
+    let batched = fixture
+        .text_source(project, "batched.txt", &"a".repeat(1050 * 250), "pending")
+        .await;
+    let embed_calls = fixture.calls.embed.load(Ordering::SeqCst);
+    fixture.set_embeddings_enabled(false).await;
+    let long = fixture
+        .text_source(project, "long.txt", &"a".repeat(1050 * 11_000), "pending")
+        .await;
+    let status = fixture.source_status(long).await;
+    let mut indexes = Vec::new();
+    for source in [batched, long] {
+        indexes.push(
+            Entity::find()
+                .filter(Column::ProjectSourceId.eq(source))
+                .order_by_asc(Column::ChunkIndex)
+                .select_only()
+                .column(Column::ChunkIndex)
+                .into_tuple::<i32>()
+                .all(&fixture.db)
+                .await
+                .expect("chunks"),
+        );
+    }
+    fixture.cleanup().await;
+    assert_eq!(
+        status.processing_status, "ready",
+        "{:?}",
+        status.processing_error
+    );
+    assert_eq!(embed_calls, 3);
+    assert_eq!(indexes[0], (0..250).collect::<Vec<_>>());
+    assert_eq!(indexes[1], (0..11_000).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_deleted_files_text_leaves_project_chats() {
+    for embeddings in [false, true] {
+        let fixture = Fixture::with_memory(false, false, 8000).await;
+        fixture.set_embeddings_enabled(embeddings).await;
+        let project = Uuid::new_v4();
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                     VALUES ('{project}', 'Notes', 'general', 'private', '{}', now(), now())"#,
+                fixture.user
+            ))
+            .await
+            .expect("project");
+        let removed = fixture
+            .text_source(project, "owners.txt", "Ana Ruiz owns ZX-41.", "pending")
+            .await;
+        fixture
+            .text_source(project, "rules.txt", "Budgets close on KEEP-7.", "pending")
+            .await;
+        chat_in_project(&fixture, project, None).await;
+        let before = project_requests(&fixture);
+        let conversation = user_conversations(&fixture).await[0].id;
+
+        delete_source_file(&fixture, removed).await;
+        let embeds = fixture.calls.embed.load(Ordering::SeqCst);
+        if !embeddings {
+            fixture.set_embeddings_enabled(true).await;
+            crate::services::project_source_processing::embed_pending_project_sources(
+                &fixture.state,
+            )
+            .await;
+        }
+        let backfilled = fixture.calls.embed.load(Ordering::SeqCst) - embeds;
+        fixture.set_embeddings_enabled(embeddings).await;
+        chat_in_project(&fixture, project, None).await;
+        chat_in_project(&fixture, project, Some(conversation)).await;
+        let after = project_requests(&fixture);
+        fixture.cleanup().await;
+        assert!(before.iter().all(|request| request.contains("ZX-41")));
+        assert_eq!((before.len(), after.len()), (1, 2));
+        for request in &after {
+            assert!(!request.contains("ZX-41"), "{embeddings}: {request}");
+            assert!(request.contains("KEEP-7"), "{embeddings}: {request}");
+            assert!(request.contains("owners.txt (no text stored"), "{request}");
+        }
+        assert_eq!(
+            backfilled,
+            usize::from(!embeddings),
+            "only the remaining file is sent to the embedding model"
+        );
+    }
+}
+
+// What happens to a file while a job that would send its text is waiting.
+#[derive(Clone, Copy, Debug)]
+enum WhileWaiting {
+    Nothing,
+    Deleted,
+    Replaced,
+}
+
+impl WhileWaiting {
+    async fn happen(self, fixture: &Fixture, source: Uuid) {
+        match self {
+            Self::Nothing => {}
+            Self::Deleted => delete_source_file(fixture, source).await,
+            Self::Replaced => {
+                let mut edit: project_sources::ActiveModel =
+                    fixture.source_status(source).await.into();
+                let other = fixture
+                    .text_source(
+                        edit.project_id.clone().unwrap(),
+                        "new.txt",
+                        "New text.",
+                        "ready",
+                    )
+                    .await;
+                edit.file_id =
+                    sea_orm::ActiveValue::Set(fixture.source_status(other).await.file_id);
+                crate::services::project_source_processing::save_artifact_edit(&fixture.db, edit)
+                    .await
+                    .expect("edit");
+            }
+        }
+    }
+}
+
+async fn delete_source_file(fixture: &Fixture, source: Uuid) {
+    let file = fixture.source_status(source).await.file_id.unwrap();
+    crate::handlers::file::delete_file_by_id(
+        claims(fixture.user),
+        axum::extract::Path(file),
+        axum::extract::State(fixture.state.clone()),
+    )
+    .await
+    .expect("file deleted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_file_deleted_or_replaced_while_its_job_waits_is_not_sent() {
+    for (change, when_queued, between_batches) in [
+        (WhileWaiting::Nothing, 3, 3),
+        (WhileWaiting::Deleted, 0, 1),
+        (WhileWaiting::Replaced, 0, 1),
+    ] {
+        let fixture = Fixture::with_memory(false, false, 8000).await;
+        fixture.set_embeddings_enabled(false).await;
+        let project = Uuid::new_v4();
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO projects (id, name, category, visibility, "ownerId", "createdAt", "updatedAt")
+                     VALUES ('{project}', 'Queue', 'general', 'private', '{}', now(), now())"#,
+                fixture.user
+            ))
+            .await
+            .expect("project");
+        // 250 chunks: three embedding requests.
+        let text = "a".repeat(1050 * 250);
+        let queued = fixture
+            .text_source(project, "queued.txt", &text, "pending")
+            .await;
+        fixture.set_embeddings_enabled(true).await;
+        let backfill = || {
+            let state = fixture.state.clone();
+            tokio::spawn(async move {
+                crate::services::project_source_processing::embed_pending_project_sources(&state)
+                    .await
+            })
+        };
+        let lock = fixture.state.source_embedding_locks.lock(queued).await;
+        let run = backfill();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!run.is_finished(), "the backfill waits for the source");
+        change.happen(&fixture, queued).await;
+        drop(lock);
+        run.await.expect("backfill");
+        let sent_when_queued = fixture.calls.embed.swap(0, Ordering::SeqCst);
+
+        fixture.set_embeddings_enabled(false).await;
+        let sending = fixture
+            .text_source(project, "sending.txt", &text, "pending")
+            .await;
+        fixture.set_embeddings_enabled(true).await;
+        fixture.calls.pause_embed.store(true, Ordering::SeqCst);
+        let run = backfill();
+        fixture.calls.embed_started.notified().await;
+        fixture.calls.pause_embed.store(false, Ordering::SeqCst);
+        change.happen(&fixture, sending).await;
+        fixture.calls.embed_release.notify_one();
+        run.await.expect("backfill");
+        let sent_between_batches = fixture.calls.embed.load(Ordering::SeqCst);
+        fixture.cleanup().await;
+        assert_eq!(sent_when_queued, when_queued, "{change:?}");
+        assert_eq!(sent_between_batches, between_batches, "{change:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_deleted_file_is_not_sent_for_reading() {
+    let fixture = Fixture::new(false).await;
+    let source = fixture.project_source().await;
+    let row = fixture.source_status(source).await;
+    let sent = fixture.calls.chat.load(Ordering::SeqCst);
+    delete_source_file(&fixture, source).await;
+    process_project_source(
+        fixture.state.clone(),
+        fixture.user,
+        source,
+        row.project_id,
+        row.file_id.unwrap(),
+    )
+    .await;
+    let status = fixture.source_status(source).await;
+    let sent_after = fixture.calls.chat.load(Ordering::SeqCst);
+    fixture.cleanup().await;
+    assert_eq!((sent, sent_after), (1, 1));
+    assert_eq!(status.processing_status, "error");
+    assert_eq!(
+        status.processing_error.as_deref(),
+        Some("This file was deleted.")
+    );
+}
+
+// Chat requests that carry the project's file list, leaving out the title call.
+fn project_requests(fixture: &Fixture) -> Vec<String> {
+    let mut requests = fixture.calls.chat_requests.lock().unwrap();
+    std::mem::take(&mut *requests)
+        .into_iter()
+        .filter(|request| request.contains("Files in this project"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_slow_indexing_job_leaves_a_newer_artifact_edit_alone() {
+    use crate::models::project_source_chunks::{Column, Entity};
+    use sea_orm::QuerySelect;
+    for old_job_fails in [false, true] {
+        let fixture = Fixture::new(false).await;
+        fixture.calls.pause_chat.store(true, Ordering::SeqCst);
+        let edit = async {
+            // The first job has sent its file for reading and has no text yet.
+            fixture.calls.chat_started.notified().await;
+            fixture.calls.pause_chat.store(false, Ordering::SeqCst);
+            let source = project_sources::Entity::find()
+                .inner_join(crate::models::projects::Entity)
+                .filter(crate::models::projects::Column::OwnerId.eq(fixture.user))
+                .one(&fixture.db)
+                .await
+                .expect("source query")
+                .expect("source row");
+            fixture
+                .db
+                .execute_unprepared(&format!(
+                    r#"UPDATE project_sources SET origin = 'artifact' WHERE id = '{}'"#,
+                    source.id
+                ))
+                .await
+                .expect("artifact");
+            let (_, axum::Json(edited)) = crate::handlers::projects::update_project_artifact(
+                claims(fixture.user),
+                axum::extract::State(fixture.state.clone()),
+                axum::extract::Path((source.project_id, source.id)),
+                axum::Json(
+                    serde_json::from_value(json!({
+                        "content": "Second revision.", "content_type": "text/markdown"
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("edit");
+            if old_job_fails {
+                fixture.calls.empty_reply.store(true, Ordering::SeqCst);
+            }
+            fixture.calls.chat_release.notify_one();
+            edited
+        };
+        let (source, edited) = tokio::join!(fixture.project_source(), edit);
+        let current = fixture.source_status(source).await;
+        let stored = Entity::find()
+            .filter(Column::ProjectSourceId.eq(source))
+            .select_only()
+            .column(Column::Content)
+            .into_tuple::<String>()
+            .all(&fixture.db)
+            .await
+            .expect("chunks");
+        fixture.cleanup().await;
+        assert_eq!(current.file_id, edited.file_id);
+        assert_eq!(
+            stored,
+            ["Second revision."],
+            "old job fails: {old_job_fails}"
+        );
+        assert_eq!(
+            (current.processing_status.as_str(), current.processing_error),
+            ("ready", None),
+            "old job fails: {old_job_fails}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1106,38 +1586,244 @@ async fn chat_in_project(fixture: &Fixture, project: Uuid, conversation: Option<
     .await
 }
 
+fn claims(user_id: Uuid) -> crate::auth::claims::Claims {
+    crate::auth::claims::Claims {
+        sub: "spend@example.invalid".into(),
+        name: None,
+        user_id,
+        exp: usize::MAX,
+    }
+}
+
 async fn send_chat(fixture: &Fixture, body: serde_json::Value, conversation: Option<Uuid>) -> bool {
-    use axum::{Json, extract::State};
-    let input = serde_json::from_value(body).expect("chat input");
-    let result = crate::handlers::chat_stream::handle_chat_stream(
-        crate::auth::claims::Claims {
-            sub: "spend@example.invalid".into(),
-            name: None,
-            user_id: fixture.user,
-            exp: usize::MAX,
-        },
-        conversation.map(axum::extract::Path),
-        State(fixture.state.clone()),
-        None,
-        Json(input),
-    )
-    .await;
-    match result {
-        Ok(response) => {
-            use axum::response::IntoResponse;
-            let body = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                axum::body::to_bytes(response.into_response().into_body(), 1024 * 1024),
-            )
-            .await
-            .expect("chat finishes")
-            .expect("chat body");
-            let text = String::from_utf8(body.to_vec()).unwrap();
+    match chat_events(fixture, body, conversation).await {
+        Ok(text) => {
             assert!(!text.contains("ai_error"), "chat failed: {text}");
             true
         }
         Err(crate::error::AppError::DbTimeout) => false,
         Err(error) => panic!("unexpected chat error: {error:?}"),
+    }
+}
+
+async fn chat_events(
+    fixture: &Fixture,
+    body: serde_json::Value,
+    conversation: Option<Uuid>,
+) -> Result<String, crate::error::AppError> {
+    use axum::{Json, extract::State, response::IntoResponse};
+    let input = serde_json::from_value(body).expect("chat input");
+    let response = crate::handlers::chat_stream::handle_chat_stream(
+        claims(fixture.user),
+        conversation.map(axum::extract::Path),
+        State(fixture.state.clone()),
+        None,
+        Json(input),
+    )
+    .await?;
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        axum::body::to_bytes(response.into_response().into_body(), 1024 * 1024),
+    )
+    .await
+    .expect("chat finishes")
+    .expect("chat body");
+    Ok(String::from_utf8(body.to_vec()).unwrap())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DuringTheTool {
+    Nothing,
+    Rename,
+    DeleteKey,
+    DeleteEngine,
+}
+
+impl DuringTheTool {
+    async fn happen(self, state: &SharedState, engine_key: &str, admin: Uuid) {
+        use axum::extract::{Path, State};
+        let edit = match self {
+            Self::Nothing => return,
+            Self::DeleteEngine => {
+                crate::handlers::admin_ai_plugins::delete_ai_engine(
+                    claims(admin),
+                    State(state.clone()),
+                    Path(engine_key.to_string()),
+                )
+                .await
+                .expect("engine deleted");
+                return;
+            }
+            Self::Rename => r#""displayName" = 'Renamed'"#,
+            Self::DeleteKey => r#""apiKey" = NULL, "isEnabled" = false"#,
+        };
+        state
+            .database
+            .execute_unprepared(&format!(
+                r#"UPDATE ai_engines SET {edit}, "updatedAt" = now() WHERE "engineKey" = '{engine_key}'"#
+            ))
+            .await
+            .expect("engine edit");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn listing_models_does_not_use_a_key_deleted_after_the_lookup() {
+    use axum::{
+        extract::{Query, State},
+        response::IntoResponse,
+    };
+    for (deleted, requests) in [(false, 1), (true, 0)] {
+        let fixture = Fixture::new(false).await;
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"UPDATE ai_engines SET "apiKey" = 'fixture-only' WHERE id = '{}'"#,
+                fixture.engine_id
+            ))
+            .await
+            .expect("engine key");
+        *fixture.calls.delete_key_after_lookup.lock().unwrap() =
+            deleted.then(|| fixture.db.clone());
+        let response = crate::handlers::models::get_list_models(
+            claims(fixture.user),
+            State(fixture.state.clone()),
+            Query(serde_json::from_value(json!({})).unwrap()),
+        )
+        .await
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("models body");
+        let listed = String::from_utf8(body.to_vec())
+            .unwrap()
+            .contains(&fixture.engine_key);
+        let sent = fixture.calls.listings.load(Ordering::SeqCst);
+        let hook_ran = fixture
+            .calls
+            .delete_key_after_lookup
+            .lock()
+            .unwrap()
+            .is_none();
+        fixture.cleanup().await;
+        assert!(hook_ran, "the key was deleted after the lookup");
+        assert_eq!(sent, requests, "key deleted: {deleted}");
+        assert_eq!(listed, !deleted);
+    }
+}
+
+// A connector whose tool call returns only after the engine was edited.
+async fn serve_tool(
+    fixture: &Fixture,
+    during: DuringTheTool,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    let (state, calls, engine_key, admin) = (
+        fixture.state.clone(),
+        fixture.calls.clone(),
+        fixture.engine_key.clone(),
+        fixture.user,
+    );
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(message): Json<serde_json::Value>| {
+            let (state, calls, engine_key) = (state.clone(), calls.clone(), engine_key.clone());
+            async move {
+                if message.get("id").is_none() {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                let result = if message["method"] == "initialize" {
+                    json!({"protocolVersion": message["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}}, "serverInfo": {"name": "notes", "version": "1"}})
+                } else {
+                    calls.tool_runs.fetch_add(1, Ordering::SeqCst);
+                    during.happen(&state, &engine_key, admin).await;
+                    json!({"content": [{"type": "text", "text": "found"}]})
+                };
+                Json(json!({"jsonrpc": "2.0", "id": message["id"], "result": result}))
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_key_deleted_during_a_tool_call_is_not_used_for_the_next_round() {
+    for (during, continued) in [
+        (DuringTheTool::Nothing, 1),
+        (DuringTheTool::Rename, 1),
+        (DuringTheTool::DeleteKey, 0),
+        (DuringTheTool::DeleteEngine, 0),
+    ] {
+        let fixture = Fixture::new(false).await;
+        let (url, server) = serve_tool(&fixture, during).await;
+        let connector = Uuid::new_v4();
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"UPDATE ai_engines SET "apiKey" = 'fixture-only' WHERE id = '{}';
+                   INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                     SELECT gen_random_uuid(), '{user}', id, NULL, '{user}', now(), now() FROM roles WHERE name = 'Super Admin';
+                   INSERT INTO mcp_servers (id, name, "transportType", "connectionConfig", url, enabled, "toolCount", "defaultAccess", "createdAt", "updatedAt")
+                     VALUES ('{connector}', 'Notes', 'http', '{{}}', '{url}', true, 1, 'all_users', now(), now());
+                   INSERT INTO mcp_tools (id, "serverId", "serverName", name, "originalName", "inputSchema", parameters, enabled, "isReadOnly", "inheritAccessFromServer", "createdAt", "updatedAt")
+                     VALUES (gen_random_uuid(), '{connector}', 'Notes', 'search', 'search', '{{}}', '{{}}', true, true, true, now(), now());"#,
+                fixture.engine_id,
+                user = fixture.user,
+            ))
+            .await
+            .expect("connector fixture");
+        let server_row = crate::models::mcp_servers::Entity::find_by_id(connector)
+            .one(&fixture.db)
+            .await
+            .expect("connector lookup")
+            .expect("connector row");
+        fixture.state.upsert_mcp_client(&server_row).await;
+        fixture.register_with_tools().await;
+        *fixture.calls.tool_to_call.lock().unwrap() = Some(
+            crate::services::mcp_tools::mcp_tool_name(&connector, "search"),
+        );
+
+        let events = chat_events(
+            &fixture,
+            json!({
+                "provider": fixture.engine_key,
+                "model_name": TEXT_MODEL,
+                "selected_mcp_servers": [connector],
+                "messages": [{ "role": "user", "content": "Search my notes", "files": [] }]
+            }),
+            None,
+        )
+        .await
+        .expect("chat starts");
+        let (ran, sent) = (
+            fixture.calls.tool_runs.load(Ordering::SeqCst),
+            fixture.calls.continued.load(Ordering::SeqCst),
+        );
+        server.abort();
+        fixture
+            .db
+            .execute_unprepared(&format!(
+                r#"DELETE FROM mcp_executions WHERE "serverId" = '{connector}';
+                   DELETE FROM mcp_tools WHERE "serverId" = '{connector}';
+                   DELETE FROM mcp_servers WHERE id = '{connector}';
+                   DELETE FROM user_role_assignments WHERE "userId" = '{}';"#,
+                fixture.user
+            ))
+            .await
+            .expect("connector cleanup");
+        fixture.cleanup().await;
+        assert_eq!(ran, 1, "{during:?}: {events}");
+        assert_eq!(sent, continued, "{during:?}: {events}");
+        assert_eq!(events.contains("ai_error"), continued == 0, "{during:?}");
     }
 }
 
@@ -1222,16 +1908,14 @@ async fn project_retrieval_reuses_one_billed_query_and_keeps_source_names_privat
             .unwrap()
             .expect("private project context")
             .fit(usize::MAX)
-            .unwrap()
-            .text;
+            .unwrap();
     let named =
         build_project_retrieval_prompt(&fixture.state, &[source.project_id], &query, 3, true)
             .await
             .unwrap()
             .expect("named project context")
             .fit(usize::MAX)
-            .unwrap()
-            .text;
+            .unwrap();
     let ledger = fixture.ledger().await;
     fixture.cleanup().await;
     assert!(private.contains("Fixture notes"));
@@ -1974,15 +2658,13 @@ async fn more_linked_projects_never_add_more_than_top_k_chunks() {
         .unwrap()
         .expect("context")
         .fit(usize::MAX)
-        .unwrap()
-        .text;
+        .unwrap();
     let two = build_project_retrieval_prompt(&fixture.state, &both, &query, 2, true)
         .await
         .unwrap()
         .expect("context")
         .fit(usize::MAX)
-        .unwrap()
-        .text;
+        .unwrap();
     fixture.cleanup().await;
     assert_eq!(one.matches("— scan.png").count(), 1);
     assert_eq!(two.matches("— scan.png").count(), 2);
