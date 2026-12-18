@@ -203,6 +203,7 @@ pub fn disable_proxy_update(
     set_sign_in_options(&mut active, &provider, req.configuration)?;
     active.client_id = Set(EMPTY_VALUE.to_string());
     active.client_secret = Set(EMPTY_VALUE.to_string());
+    active.client_secret_expires_at = Set(None);
     active.is_enabled = Set(false);
     active.use_grengin_proxy = Set(false);
     if let Some(allowed_domains) = req.allowed_domains {
@@ -660,6 +661,7 @@ mod tests {
         )
         .expect("disable");
         assert_eq!(active.client_id, Set(EMPTY_VALUE.to_string()));
+        assert_eq!(active.client_secret_expires_at, Set(None));
         assert_eq!(active.is_enabled, Set(false));
         assert_eq!(active.use_grengin_proxy, Set(false));
         assert_eq!(active.jit_provisioning, Set(false));

@@ -1500,6 +1500,12 @@ fn render_template(template: &str, context: &MappingContext) -> Result<String, P
             ProviderError::PayloadMapping(format!("template path does not exist: {path}"))
         })?;
         let value = scalar_to_string(value, "path template")?;
+        // Dots stay unencoded, so a value that is only dots would still be a path segment.
+        if value == "." || value == ".." {
+            return Err(ProviderError::UrlNotAllowed(format!(
+                "path template value is a dot segment: {path}"
+            )));
+        }
         output.push_str(&utf8_percent_encode(&value, PATH_VALUE).to_string());
         remainder = &expression[end + 1..];
     }
@@ -2383,6 +2389,22 @@ mod tests {
         assert_eq!(
             render_template("models/${request.model}:stream", &context).unwrap(),
             "models/gpt-4.1-mini_v2~beta:stream"
+        );
+    }
+
+    #[test]
+    fn path_templates_refuse_a_value_that_is_a_dot_segment() {
+        for model in [".", ".."] {
+            let context = MappingContext::new(json!({"request": {"model": model}}));
+            assert!(matches!(
+                render_template("models/${request.model}/chat", &context),
+                Err(crate::ProviderError::UrlNotAllowed(_))
+            ));
+        }
+        let context = MappingContext::new(json!({"request": {"model": "..v2"}}));
+        assert_eq!(
+            render_template("models/${request.model}", &context).unwrap(),
+            "models/..v2"
         );
     }
 

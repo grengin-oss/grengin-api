@@ -538,6 +538,12 @@ fn resolve_audit_action(method: &Method, route: &str) -> Option<AuditRouteAction
             snapshot_target: SnapshotTarget::None,
         }),
 
+        ("PUT", "/mcp-servers/{server_id}/chat-preference") => Some(AuditRouteAction {
+            action: "mcp_chat_preference_set",
+            resource_type: Some("mcp_server"),
+            resource_param: Some("server_id"),
+            snapshot_target: SnapshotTarget::None,
+        }),
         ("POST", "/mcp/connections/{server_id}/authorize") => Some(AuditRouteAction {
             action: "mcp_connection_authorized",
             resource_type: Some("mcp_connection"),
@@ -1053,6 +1059,21 @@ mod tests {
             action.snapshot_target,
             SnapshotTarget::UserRolesByUser
         ));
+        assert!(
+            crate::dto::audit_logs::AuditLogAction::all()
+                .iter()
+                .any(|entry| entry.as_str() == action.action)
+        );
+    }
+
+    #[test]
+    fn a_chat_tools_preference_change_is_audited() {
+        let action = resolve_audit_action(
+            &axum::http::Method::PUT,
+            "/mcp-servers/{server_id}/chat-preference",
+        )
+        .expect("chat preference route is audited");
+        assert_eq!(action.resource_param, Some("server_id"));
         assert!(
             crate::dto::audit_logs::AuditLogAction::all()
                 .iter()
