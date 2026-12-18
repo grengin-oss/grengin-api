@@ -19,7 +19,7 @@ use crate::{
         users::{self, UserStatus},
     },
     services::{
-        admin_user_helpers::{self, add_invited_user, set_user_status},
+        admin_user_helpers::{self, add_invited_user, ensure_email_free, set_user_status},
         authorization::{AuthorizationService, PermissionScopeMode},
         role_assignment::{ensure_user_management_allowed, ensure_user_unassignment_allowed},
     },
@@ -349,6 +349,7 @@ pub async fn update_user(
 
     if let Some(email) = req.email {
         let email = email.trim().to_string();
+        ensure_email_free(&app_state.database, &email, Some(user_id)).await?;
         active.email = Set(email.clone());
         active.hd = Set(email.split('@').nth(1).map(|s| s.to_string()));
         active.email_verified = Set(false);

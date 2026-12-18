@@ -20,8 +20,8 @@ use crate::{
         ai_plugin::{
             apply_base_url_override, apply_grengin_update, check_replacement_connection,
             compile_key, discover_custom_engine_models, ensure_key_follows_destination,
-            key_status_after_listing, require_enable_preconditions, validate_custom_engine,
-            validate_grengin_connection, validation_outcome,
+            ensure_plugin_config_fits, key_status_after_listing, require_enable_preconditions,
+            validate_custom_engine, validate_grengin_connection, validation_outcome,
         },
         authorization::{AuthorizationService, PermissionScopeMode},
         grengin_consent::set_enabled as set_grengin_enabled,
@@ -341,6 +341,7 @@ pub async fn update_ai_engines_by_key(
         )
         .await?;
     let ai_engine = find_engine(&app_state.database, &ai_engine_key).await?;
+    ensure_plugin_config_fits(&ai_engine, req.plugin_config.is_some())?;
     let mut active_model = ai_engine.clone().into_active_model();
     let catalog_grengin = GrenginEngine::is_catalog(&ai_engine);
     let (icon, icon_dark) = if catalog_grengin || ai_engine.plugin_config.is_some() {

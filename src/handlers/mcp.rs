@@ -34,7 +34,7 @@ use crate::{
     error::AppError,
     models::{
         mcp_access_policies,
-        mcp_access_policies::{McpAccessTarget, McpAccessType},
+        mcp_access_policies::{McpAccessTarget, McpAccessType, McpPermission},
         mcp_connections, mcp_servers,
         mcp_servers::{McpDefaultAccess, McpTransportType},
         mcp_tools,
@@ -1168,6 +1168,9 @@ pub async fn get_mcp_effective_access(
             resolve_server_access_with_rules(&state.database, &access_context, &server, rules)
                 .await
                 .map_err(map_mcp_access_error)?;
+        if server_access.permission == McpPermission::Denied {
+            continue;
+        }
 
         let mut tools_out = Vec::new();
         if let Some(server_tools) = tools_by_server.get(&server.id) {

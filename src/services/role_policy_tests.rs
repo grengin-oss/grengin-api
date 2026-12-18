@@ -1000,3 +1000,169 @@ async fn two_batches_at_once_cannot_both_mix_scopes() {
     }
     w.fresh.remove().await;
 }
+
+async fn pin_prompt(w: &Workspace, name: &str, prompt: Uuid) -> Result<(), AuthError> {
+    crate::handlers::me_prompts::set_my_system_prompt(
+        w.claims(name).await,
+        State(w.state.clone()),
+        Json(crate::dto::prompts::UserPromptPreferenceRequest {
+            prompt_id: Some(prompt),
+            custom_prompt_text: None,
+            is_active: Some(true),
+        }),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn delete_prompt(w: &Workspace, prompt: Uuid) -> Result<(), AuthError> {
+    crate::handlers::admin_prompts::delete_role_prompt(
+        w.claims("owner").await,
+        Path(prompt),
+        State(w.state.clone()),
+    )
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_member_pins_only_prompts_offered_to_them_and_deleting_one_drops_the_pins() {
+    use crate::models::user_prompt_preferences;
+    use sea_orm::PaginatorTrait;
+    let w = Workspace::create().await;
+    let [hr_prompt, base_prompt, sales_prompt] = std::array::from_fn(|_| Uuid::new_v4());
+    w.fresh
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO role_prompts (id, name, "roleId", "promptText", "isSystem", "createdAt", "updatedAt", "usageCount")
+                 SELECT '{hr_prompt}'::uuid, 'HR only', id, 'hr text', false, now(), now(), 0 FROM roles WHERE name = '{ROLE_HR_ADMIN}'
+                 UNION ALL SELECT '{base_prompt}'::uuid, 'Everyone', id, 'hello', false, now(), now(), 0 FROM roles WHERE name = '{ROLE_USER}'
+                 UNION ALL SELECT '{sales_prompt}'::uuid, 'Sales team', id, 'sell', false, now(), now(), 0 FROM roles WHERE name = '{ROLE_FINANCE_ADMIN}';
+               INSERT INTO department_prompt_assignments (id, "departmentId", "promptId", priority, "createdAt", "updatedAt")
+                 VALUES (gen_random_uuid(), '{}', '{sales_prompt}', 0, now(), now());"#,
+            w.sales
+        ))
+        .await
+        .expect("prompt fixture");
+
+    assert!(denied(pin_prompt(&w, "member", hr_prompt).await));
+    assert!(denied(pin_prompt(&w, "submember", sales_prompt).await));
+    assert!(matches!(
+        pin_prompt(&w, "member", Uuid::new_v4()).await,
+        Err(AuthError::ResourceNotFound)
+    ));
+    pin_prompt(&w, "member", sales_prompt).await.unwrap();
+    pin_prompt(&w, "member", base_prompt).await.unwrap();
+    pin_prompt(&w, "hr", hr_prompt).await.unwrap();
+
+    let pins = |prompt: Uuid| {
+        user_prompt_preferences::Entity::find()
+            .filter(user_prompt_preferences::Column::PromptId.eq(prompt))
+            .count(&w.fresh.db)
+    };
+    delete_prompt(&w, hr_prompt).await.unwrap();
+    assert_eq!(pins(hr_prompt).await.unwrap(), 0);
+    delete_prompt(&w, base_prompt).await.unwrap();
+    assert_eq!(pins(base_prompt).await.unwrap(), 0);
+    assert!(matches!(
+        delete_prompt(&w, sales_prompt).await,
+        Err(AuthError::DbConflict)
+    ));
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn an_email_in_use_cannot_be_invited_or_taken_again() {
+    use crate::{dto::admin_user::UserCreate, services::admin_user_helpers::add_invited_user};
+    let w = Workspace::create().await;
+    let owner = w.user("owner").await.id;
+    let invite = |email: &str| UserCreate {
+        email: email.into(),
+        name: "Ada".into(),
+        department_id: None,
+    };
+    assert!(matches!(
+        add_invited_user(&w.fresh.db, owner, invite(" MEMBER@Example.invalid ")).await,
+        Err(AuthError::EmailAlreadyExist)
+    ));
+    assert!(matches!(
+        change_email(&w, "member", "HR@example.invalid").await,
+        Err(AuthError::EmailAlreadyExist)
+    ));
+    change_email(&w, "member", "Member@example.invalid")
+        .await
+        .unwrap();
+
+    w.fresh
+        .db
+        .execute_unprepared("UPDATE users SET status = 'deleted' WHERE name = 'observer'")
+        .await
+        .unwrap();
+    add_invited_user(&w.fresh.db, owner, invite("observer@example.invalid"))
+        .await
+        .unwrap();
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn moving_a_funded_department_refreshes_both_old_and_new_parent_budgets() {
+    use crate::{
+        dto::admin_department::DepartmentMove,
+        services::budget_allocation::refresh_all_budget_available,
+    };
+    use rust_decimal::Decimal;
+    let w = Workspace::create().await;
+    let ops = Uuid::new_v4();
+    w.fresh
+        .db
+        .execute_unprepared(&format!(
+            r#"UPDATE departments SET "budgetAllocated" = 40 WHERE id = '{}';
+               INSERT INTO departments (id, name, description, path, depth, "parentId", "budgetAllocated", "budgetAvailable", "createdAt", "updatedAt")
+                 VALUES ('{ops}', 'Ops', '', 'ops', 0, NULL, 100, 0, now(), now());"#,
+            w.emea
+        ))
+        .await
+        .unwrap();
+    refresh_all_budget_available(&w.fresh.db).await;
+    assert_eq!(cached(&w, w.sales).await, Decimal::from(60));
+    assert_eq!(cached(&w, ops).await, Decimal::from(100));
+
+    admin_department::move_department(
+        w.claims("owner").await,
+        State(w.state.clone()),
+        Path(w.emea),
+        Json(DepartmentMove { new_parent_id: ops }),
+    )
+    .await
+    .map(|_| ())
+    .unwrap();
+    assert_eq!(cached(&w, w.sales).await, Decimal::from(100));
+    assert_eq!(cached(&w, ops).await, Decimal::from(60));
+    w.fresh.remove().await;
+}
+
+async fn change_email(w: &Workspace, target: &str, email: &str) -> Result<(), AuthError> {
+    admin_users::update_user(
+        w.claims("owner").await,
+        State(w.state.clone()),
+        Path(w.user(target).await.id),
+        Json(serde_json::from_value(json!({ "email": email })).unwrap()),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn cached(w: &Workspace, id: Uuid) -> rust_decimal::Decimal {
+    use crate::models::departments;
+    departments::Entity::find_by_id(id)
+        .select_only()
+        .column(departments::Column::BudgetAvailable)
+        .into_tuple::<rust_decimal::Decimal>()
+        .one(&w.fresh.db)
+        .await
+        .unwrap()
+        .expect("department")
+}

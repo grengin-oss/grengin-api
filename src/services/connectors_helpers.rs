@@ -741,6 +741,7 @@ pub async fn complete_connection(
     if row.status == ConnectorStatus::Revoked || row.encrypted_grant.is_none() {
         return Err(AppError::DbConflict.into());
     }
+    allowed_connection(state, &row).await?;
     let reply:BrokerStatus=ConnectorBroker::from_env()?.post(&format!("/v1/connectors/{id}/complete"),
         &json!({"user_id":user,"connection_grant":grant(state,&row)?,"confirmation_code":request.confirmation_code})).await?;
     Ok(public(save_status(state, user, row, reply).await?))

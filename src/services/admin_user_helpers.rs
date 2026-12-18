@@ -3,8 +3,11 @@
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter, TransactionTrait,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    IntoActiveModel, PaginatorTrait, QueryFilter, TransactionTrait,
+    sea_query::{Expr, Func},
 };
 use uuid::Uuid;
 
@@ -68,6 +71,32 @@ pub async fn listable_users(
         .add(listed))
 }
 
+// Sign-in picks the oldest account with an email, so a second one could never be used.
+pub async fn ensure_email_free<C: ConnectionTrait>(
+    db: &C,
+    email: &str,
+    except: Option<Uuid>,
+) -> Result<(), AuthError> {
+    let mut taken = users::Entity::find()
+        .filter(
+            Expr::expr(Func::lower(Expr::col(users::Column::Email)))
+                .eq(Func::lower(Expr::val(email.trim()))),
+        )
+        .filter(users::Column::Status.ne(UserStatus::Deleted));
+    if let Some(user_id) = except {
+        taken = taken.filter(users::Column::Id.ne(user_id));
+    }
+    if taken
+        .count(db)
+        .await
+        .map_err(db_error("email lookup error"))?
+        > 0
+    {
+        return Err(AuthError::EmailAlreadyExist);
+    }
+    Ok(())
+}
+
 // The account and its role are one write: an account an admin was told failed must not stay
 // behind, because a proxy sign-in with its email accepts it as an invitation.
 pub async fn add_invited_user(
@@ -79,6 +108,7 @@ pub async fn add_invited_user(
     let now = Utc::now();
     let email = req.email.trim().to_string();
     let hd = email.split_once('@').map(|(_, domain)| domain.to_string());
+    let user_email = email.clone();
     let user = users::ActiveModel {
         id: Set(user_id),
         status: Set(UserStatus::Active),
@@ -103,6 +133,7 @@ pub async fn add_invited_user(
         identities: Set(None),
     };
     let txn = begin(db).await?;
+    ensure_email_free(&txn, &user_email, None).await?;
     user.insert(&txn).await.map_err(db_error("insert error"))?;
     let role = roles::Entity::find()
         .filter(roles::Column::Name.eq(ROLE_USER))

@@ -4,10 +4,14 @@
 use std::collections::HashMap;
 
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
+};
 use uuid::Uuid;
 
 use crate::{
+    auth::permissions::ROLE_USER,
     dto::prompts::PromptSource,
     models::{
         department_prompt_assignments, departments, role_prompts, roles, user_prompt_preferences,
@@ -20,6 +24,88 @@ pub struct ResolvedPrompt {
     pub prompt_text: String,
     pub source: PromptSource,
     pub variables: Option<Vec<String>>,
+}
+
+pub enum PromptChoice {
+    Allowed,
+    Missing,
+    NotOffered,
+}
+
+pub async fn prompt_choice(
+    db: &sea_orm::DatabaseConnection,
+    user_id: Uuid,
+    prompt_id: Uuid,
+) -> Result<PromptChoice, sea_orm::DbErr> {
+    let Some(prompt) = role_prompts::Entity::find_by_id(prompt_id).one(db).await? else {
+        return Ok(PromptChoice::Missing);
+    };
+
+    let holds_role = user_role_assignments::Entity::find()
+        .filter(user_role_assignments::Column::UserId.eq(user_id))
+        .filter(user_role_assignments::Column::RoleId.eq(prompt.role_id))
+        .count(db)
+        .await?
+        > 0;
+    let base_role = roles::Entity::find_by_id(prompt.role_id)
+        .filter(roles::Column::Name.eq(ROLE_USER))
+        .count(db)
+        .await?
+        > 0;
+    if holds_role || base_role {
+        return Ok(PromptChoice::Allowed);
+    }
+
+    let department_id = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .and_then(|user| user.department_id);
+    let Some(department_id) = department_id else {
+        return Ok(PromptChoice::NotOffered);
+    };
+    let assigned = department_prompt_assignments::Entity::find()
+        .filter(department_prompt_assignments::Column::DepartmentId.eq(department_id))
+        .filter(department_prompt_assignments::Column::PromptId.eq(prompt_id))
+        .count(db)
+        .await?
+        > 0;
+    Ok(if assigned {
+        PromptChoice::Allowed
+    } else {
+        PromptChoice::NotOffered
+    })
+}
+
+pub async fn delete_role_prompt(
+    db: &sea_orm::DatabaseConnection,
+    prompt_id: Uuid,
+) -> Result<(), sea_orm::DbErr> {
+    let txn = db.begin().await?;
+    forget_pinned_prompt(&txn, prompt_id).await?;
+    role_prompts::Entity::delete_by_id(prompt_id)
+        .exec(&txn)
+        .await?;
+    txn.commit().await
+}
+
+async fn forget_pinned_prompt<C: ConnectionTrait>(
+    db: &C,
+    prompt_id: Uuid,
+) -> Result<(), sea_orm::DbErr> {
+    user_prompt_preferences::Entity::delete_many()
+        .filter(user_prompt_preferences::Column::PromptId.eq(prompt_id))
+        .filter(user_prompt_preferences::Column::CustomPromptText.is_null())
+        .exec(db)
+        .await?;
+    user_prompt_preferences::Entity::update_many()
+        .col_expr(
+            user_prompt_preferences::Column::PromptId,
+            Expr::value(Option::<Uuid>::None),
+        )
+        .filter(user_prompt_preferences::Column::PromptId.eq(prompt_id))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 pub async fn resolve_system_prompt(
@@ -156,7 +242,7 @@ async fn resolve_system_default(
         let user_role_id = roles::Entity::find()
             .select_only()
             .column(roles::Column::Id)
-            .filter(roles::Column::Name.eq("User"))
+            .filter(roles::Column::Name.eq(ROLE_USER))
             .into_tuple::<Uuid>()
             .one(db)
             .await?;

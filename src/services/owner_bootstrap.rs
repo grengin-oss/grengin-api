@@ -31,7 +31,7 @@ pub async fn lock_first_user_bootstrap<C: ConnectionTrait>(connection: &C) -> Re
         .map(|_| ())
 }
 
-fn valid_email(value: &str) -> bool {
+pub fn valid_email(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };

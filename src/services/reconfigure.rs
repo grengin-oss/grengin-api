@@ -171,6 +171,11 @@ impl BinaryUpdatePlan {
     }
 }
 
+// The email reaches a root script as an argument, so it must not read as an option.
+pub fn valid_contact_email(value: &str) -> bool {
+    !value.starts_with('-') && crate::services::owner_bootstrap::valid_email(value)
+}
+
 pub fn domain_reconfigure_script_path() -> String {
     if let Some(explicit) = std::env::var("DOMAIN_RECONFIGURE_SCRIPT")
         .or_else(|_| std::env::var("GRENGIN_DOMAIN_RECONFIGURE_SCRIPT"))
@@ -499,6 +504,20 @@ mod tests {
     use super::*;
 
     const MIRROR: &str = "https://mirror.example.com/grengin";
+
+    #[test]
+    fn a_contact_email_cannot_pass_as_a_script_option() {
+        assert!(valid_contact_email("ops@example.com"));
+        for email in [
+            "--staging@example.com",
+            "-x@example.com",
+            "ops@localhost",
+            "a b@example.com",
+            "nobody",
+        ] {
+            assert!(!valid_contact_email(email), "{email}");
+        }
+    }
 
     fn plan(release_base_url: &str) -> BinaryUpdatePlan {
         BinaryUpdatePlan {

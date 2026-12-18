@@ -26,7 +26,7 @@ use crate::{
     },
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
-        budget_allocation::refresh_department_budget_available,
+        budget_allocation::refresh_all_budget_available,
         department_access::{ensure_members_manageable, removed_members_join_parent},
         department_changes::{
             check_department_move, check_department_update, check_new_department, settle_checks,
@@ -170,6 +170,7 @@ pub async fn create_department(
         eprintln!("department create commit error: {e}");
         AuthError::DbTimeout
     })?;
+    refresh_all_budget_available(&app_state.database).await;
     written_admin_changes.finish(&authz).await;
 
     let (_, Json(response)) = get_department_by_id(claims, State(app_state), Path(id)).await?;
@@ -813,9 +814,8 @@ pub async fn update_department(
         written.finish(&authz).await;
     }
 
-    if let Err(e) = refresh_department_budget_available(&app_state.database, department_id).await {
-        eprintln!("refresh budget available error: {e}");
-    } else if let Err(e) = emit_budget_alerts(&app_state, department_id).await {
+    refresh_all_budget_available(&app_state.database).await;
+    if let Err(e) = emit_budget_alerts(&app_state, department_id).await {
         eprintln!("emit budget alert error: {:?}", e);
     }
 
@@ -872,6 +872,7 @@ pub async fn move_department(
         eprintln!("department move commit error: {e}");
         AuthError::DbTimeout
     })?;
+    refresh_all_budget_available(&app_state.database).await;
 
     let _ = AuthorizationService::new(&app_state.database)
         .recompute_effective_permissions_for_department_scope(department_id)
@@ -911,6 +912,7 @@ pub async fn delete_department(
         .await?;
     delete_department_with_scoped_assignments(&app_state.database, department_id, claims.user_id)
         .await?;
+    refresh_all_budget_available(&app_state.database).await;
     let _ = authz.recompute_effective_permissions_for_all_users().await;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1260,6 +1260,37 @@ async fn delete_oauth_state(state: &SharedState, oauth_state_id: Uuid) -> Result
 mod tests {
     use super::{OAuthCallbackOutcome, retain_refresh_token};
 
+    async fn fixture_server(
+        txn: &sea_orm::DatabaseTransaction,
+    ) -> crate::models::mcp_servers::Model {
+        use crate::models::mcp_servers::{self, McpDefaultAccess, McpTransportType};
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+        let now = chrono::Utc::now();
+        mcp_servers::ActiveModel {
+            id: Set(uuid::Uuid::new_v4()),
+            name: Set("Fixture connector".into()),
+            description: Set(None),
+            icon: Set(None),
+            transport_type: Set(McpTransportType::Http),
+            url: Set(Some("https://fixture.example/mcp".into())),
+            connection_config: Set(serde_json::json!({})),
+            client_id: Set(None),
+            client_secret: Set(None),
+            enabled: Set(true),
+            status: Set(Some("disconnected".into())),
+            status_message: Set(None),
+            tool_count: Set(0),
+            default_access: Set(McpDefaultAccess::AllUsers),
+            last_connected_at: Set(None),
+            last_synced_at: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(txn)
+        .await
+        .unwrap()
+    }
+
     #[test]
     fn synced_tools_keep_title_hints_and_output_schema() {
         use crate::models::mcp_tools;
@@ -1351,11 +1382,7 @@ mod tests {
             .await
             .unwrap()
             .expect("fixture user");
-        let server = mcp_servers::Entity::find()
-            .one(&txn)
-            .await
-            .unwrap()
-            .expect("fixture MCP server");
+        let server = fixture_server(&txn).await;
         mcp_connections::Entity::delete_many()
             .filter(mcp_connections::Column::UserId.eq(user.id))
             .filter(mcp_connections::Column::ServerId.eq(server.id))
@@ -1482,11 +1509,7 @@ mod tests {
         let txn = db.begin().await.unwrap();
         let users = users::Entity::find().limit(2).all(&txn).await.unwrap();
         let (user, other) = (users[0].id, users.get(1).expect("two fixture users").id);
-        let server = mcp_servers::Entity::find()
-            .one(&txn)
-            .await
-            .unwrap()
-            .expect("fixture MCP server");
+        let server = fixture_server(&txn).await;
         mcp_oauth_states::Entity::delete_many()
             .filter(mcp_oauth_states::Column::ServerId.eq(server.id))
             .exec(&txn)
