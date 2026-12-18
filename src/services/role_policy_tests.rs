@@ -1130,7 +1130,7 @@ async fn moving_a_funded_department_refreshes_both_old_and_new_parent_budgets() 
         ))
         .await
         .unwrap();
-    refresh_all_budget_available(&w.fresh.db).await;
+    refresh_all_budget_available(&w.fresh.db).await.unwrap();
     assert_eq!(cached(&w, w.sales).await, Decimal::from(60));
     assert_eq!(cached(&w, ops).await, Decimal::from(100));
 
@@ -1329,6 +1329,24 @@ async fn a_refused_batch_removal_does_not_reveal_the_role_it_held() {
         assert!(failure.operation.is_none_or(|operation| {
             operation.role_id.is_none() && operation.scope_department_id.is_none()
         }));
+    }
+    let Err(unknown) = w.batch("lead", "hr", &[], &[Uuid::new_v4()]).await else {
+        panic!("lead may not probe HR's assignments");
+    };
+    assert!(matches!(unknown.error, AuthError::PermissionDenied));
+    for (_, scope, assignment) in w.held("member").await {
+        if scope.is_some() {
+            continue;
+        }
+        let Err(failure) = w.batch("lead", "member", &[], &[assignment]).await else {
+            panic!("lead may not remove an organization-wide role");
+        };
+        assert!(matches!(failure.error, AuthError::PermissionDenied));
+        let operation = failure.operation.expect("names the refused removal");
+        assert_eq!(
+            (operation.role_id, operation.scope_department_id),
+            (None, None)
+        );
     }
     w.fresh.remove().await;
 }

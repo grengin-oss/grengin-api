@@ -37,7 +37,8 @@ use crate::{
         role_assignment::{
             SuperAdminLoss, changed_permissions, ensure_active_super_admin_remains,
             ensure_role_assignment_allowed, ensure_role_definition_allowed,
-            ensure_role_grant_allowed, ensure_role_holder_change_allowed, resolve_permission_ids,
+            ensure_role_grant_allowed, ensure_role_holder_change_allowed,
+            ensure_user_management_allowed, resolve_permission_ids,
         },
         role_assignment_batch::{RoleBatchFailure, apply_role_batch},
         role_definitions,
@@ -750,6 +751,7 @@ pub async fn remove_role_from_user(
             None,
         )
         .await?;
+    ensure_user_management_allowed(&app_state.database, claims.user_id, user_id).await?;
 
     let assignment = user_role_assignments::Entity::find_by_id(assignment_id)
         .one(&app_state.database)

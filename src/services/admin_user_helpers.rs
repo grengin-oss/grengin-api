@@ -173,6 +173,12 @@ pub async fn set_user_status(
 ) -> Result<(), AuthError> {
     let _claim = claim_email_writes().await;
     let txn = begin(db).await?;
+    // Read again under the lock: the row may have been deleted or given another email meanwhile.
+    let user = users::Entity::find_by_id(user.id)
+        .one(&txn)
+        .await
+        .map_err(db_error("user lookup error"))?
+        .ok_or(AuthError::EmailDoesNotExist)?;
     if status != UserStatus::Active {
         ensure_active_super_admin_remains(&txn, SuperAdminLoss::User(user.id)).await?;
     }

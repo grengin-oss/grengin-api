@@ -170,7 +170,9 @@ pub async fn create_department(
         eprintln!("department create commit error: {e}");
         AuthError::DbTimeout
     })?;
-    refresh_all_budget_available(&app_state.database).await;
+    if let Err(e) = refresh_all_budget_available(&app_state.database).await {
+        eprintln!("refresh budget available error: {e}");
+    }
     written_admin_changes.finish(&authz).await;
 
     let (_, Json(response)) = get_department_by_id(claims, State(app_state), Path(id)).await?;
@@ -814,8 +816,9 @@ pub async fn update_department(
         written.finish(&authz).await;
     }
 
-    refresh_all_budget_available(&app_state.database).await;
-    if let Err(e) = emit_budget_alerts(&app_state, department_id).await {
+    if let Err(e) = refresh_all_budget_available(&app_state.database).await {
+        eprintln!("refresh budget available error: {e}");
+    } else if let Err(e) = emit_budget_alerts(&app_state, department_id).await {
         eprintln!("emit budget alert error: {:?}", e);
     }
 
@@ -872,7 +875,9 @@ pub async fn move_department(
         eprintln!("department move commit error: {e}");
         AuthError::DbTimeout
     })?;
-    refresh_all_budget_available(&app_state.database).await;
+    if let Err(e) = refresh_all_budget_available(&app_state.database).await {
+        eprintln!("refresh budget available error: {e}");
+    }
 
     let _ = AuthorizationService::new(&app_state.database)
         .recompute_effective_permissions_for_department_scope(department_id)
@@ -912,7 +917,9 @@ pub async fn delete_department(
         .await?;
     delete_department_with_scoped_assignments(&app_state.database, department_id, claims.user_id)
         .await?;
-    refresh_all_budget_available(&app_state.database).await;
+    if let Err(e) = refresh_all_budget_available(&app_state.database).await {
+        eprintln!("refresh budget available error: {e}");
+    }
     let _ = authz.recompute_effective_permissions_for_all_users().await;
     Ok(StatusCode::NO_CONTENT)
 }
