@@ -25,6 +25,7 @@ use crate::{
         users::{self, TourGuideMetadata, UserStatus},
     },
     services::{
+        admin_user_helpers::claim_email_writes,
         ai_engine_defaults::GatewayStarter,
         authorization::AuthorizationService,
         oidc_proxy::verify_proxy_assertion,
@@ -733,6 +734,9 @@ async fn resolve_sso_user_with_attachment(
         eprintln!("db error while locking first-user bootstrap {e:?}");
         AuthError::ServiceTemporarilyUnavailable
     })?;
+    // A new account claims its email like an admin invite does. The admin paths never take the
+    // bootstrap lock, so taking this one after it can't deadlock.
+    let _email_claim = claim_email_writes().await;
     // Concurrent first logins of one identity all miss above; whoever waited on the lock must
     // see the row the winner committed instead of inserting a duplicate.
     if let Some(user) = claim_existing_user(&txn, login).await? {

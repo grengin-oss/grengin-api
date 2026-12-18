@@ -13,11 +13,11 @@ use crate::{
         PromptMetricsQuery, PromptMetricsResponse, RolePromptCreate, RolePromptListQuery,
         RolePromptResponse, RolePromptUpdate, to_assignment_response, to_role_prompt_response,
     },
-    models::{
-        department_prompt_assignments, departments, prompt_feedback, role_prompts, roles,
-        user_prompt_preferences,
+    models::{department_prompt_assignments, departments, prompt_feedback, role_prompts, roles},
+    services::{
+        authorization::{AuthorizationService, PermissionScopeMode},
+        system_prompts,
     },
-    services::authorization::{AuthorizationService, PermissionScopeMode},
     state::SharedState,
 };
 use axum::{
@@ -311,21 +311,11 @@ pub async fn delete_role_prompt(
             AuthError::DbTimeout
         })?;
 
-    let user_prefs_count = user_prompt_preferences::Entity::find()
-        .filter(user_prompt_preferences::Column::PromptId.eq(prompt_id))
-        .count(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("user prompt preferences lookup error: {e}");
-            AuthError::DbTimeout
-        })?;
-
-    if assignments_count > 0 || user_prefs_count > 0 {
+    if assignments_count > 0 {
         return Err(AuthError::DbConflict);
     }
 
-    role_prompts::Entity::delete_by_id(prompt_id)
-        .exec(&app_state.database)
+    system_prompts::delete_role_prompt(&app_state.database, prompt_id)
         .await
         .map_err(|e| {
             eprintln!("role prompt delete error: {e}");

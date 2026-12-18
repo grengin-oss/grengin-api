@@ -34,7 +34,7 @@ use crate::{
     error::AppError,
     models::{
         mcp_access_policies,
-        mcp_access_policies::{McpAccessTarget, McpAccessType},
+        mcp_access_policies::{McpAccessTarget, McpAccessType, McpPermission},
         mcp_connections, mcp_servers,
         mcp_servers::{McpDefaultAccess, McpTransportType},
         mcp_tools,
@@ -1197,6 +1197,10 @@ pub async fn get_mcp_effective_access(
             }
         }
 
+        // A denied server still matters when one of its tools is granted on its own.
+        if server_access.permission == McpPermission::Denied && tools_out.is_empty() {
+            continue;
+        }
         servers_out.push(McpEffectiveServerAccess {
             server_id: server.id,
             server_name: server.name.clone(),

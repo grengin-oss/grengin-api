@@ -200,6 +200,7 @@ pub async fn get_my_administered_department_analytics(
     State(app_state): State<SharedState>,
     Query(query): Query<DepartmentAnalyticsQuery>,
 ) -> Result<(StatusCode, Json<DepartmentAnalytics>), AuthError> {
+    analytics::ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(
@@ -254,6 +255,7 @@ pub async fn get_my_administered_department_user_analytics(
     State(app_state): State<SharedState>,
     Query(query): Query<ScopedUserAnalyticsQuery>,
 ) -> Result<(StatusCode, Json<UserAnalytics>), AuthError> {
+    analytics::ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(

@@ -517,6 +517,22 @@ pub async fn refresh_department_budget_available(
     Ok(())
 }
 
+// Budget alerts read the cached value. A budget, move or delete anywhere can change what the
+// departments above have left, and a move changes which departments are above, so all are redone.
+pub async fn refresh_all_budget_available(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
+    let nodes = load_budget_nodes(db).await?;
+    let now = Utc::now();
+    for (&id, node) in &nodes {
+        let available = if node.allocated > Decimal::ZERO {
+            funds_of(db, &nodes, id, now).await?.available
+        } else {
+            Decimal::ZERO
+        };
+        store_available(db, id, available).await?;
+    }
+    Ok(())
+}
+
 pub struct DepartmentBudgetStatus {
     pub allocated: Decimal,
     pub available: Decimal,

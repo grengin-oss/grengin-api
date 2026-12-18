@@ -741,6 +741,7 @@ pub async fn complete_connection(
     if row.status == ConnectorStatus::Revoked || row.encrypted_grant.is_none() {
         return Err(AppError::DbConflict.into());
     }
+    allowed_connection(state, &row).await?;
     let reply:BrokerStatus=ConnectorBroker::from_env()?.post(&format!("/v1/connectors/{id}/complete"),
         &json!({"user_id":user,"connection_grant":grant(state,&row)?,"confirmation_code":request.confirmation_code})).await?;
     Ok(public(save_status(state, user, row, reply).await?))
@@ -763,6 +764,11 @@ pub async fn resolve_mcp_connection_token(
     };
     let _lock = LOCKS.lock(user, lock_id(&row.connector_key)).await;
     let mut row = owned(state, user, row.id).await?;
+    // A stopped connection has no token to hand out, and once its grant is gone the access check
+    // can't open it. Answering "no token" lets the caller tell needs-reconnect from never connected.
+    if row.encrypted_grant.is_none() || stopped(&row.status) {
+        return Ok(Some(None));
+    }
     allowed_connection(state, &row).await?;
     if matches!(
         row.status,

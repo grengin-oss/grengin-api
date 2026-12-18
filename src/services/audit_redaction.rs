@@ -113,7 +113,9 @@ pub fn redact_path_credentials(route: &str, path: &str) -> String {
         .map(|(index, segment)| {
             if template
                 .get(index)
-                .is_some_and(|parameter| parameter.starts_with('{') && is_credential_key(parameter))
+                .and_then(|parameter| parameter.strip_prefix('{'))
+                .and_then(|parameter| parameter.strip_suffix('}'))
+                .is_some_and(|name| is_credential_key(&normalize_key(name)))
                 || (index == 2 && path.starts_with("/share/"))
             {
                 "[REDACTED]"
@@ -180,12 +182,19 @@ fn is_credential_key(key: &str) -> bool {
     .any(|sensitive| key.contains(sensitive))
 }
 
-// Free-form settings of connectors and AI engines. People paste credentials into them under any
-// name: a custom header, a query parameter, an endpoint. changed_fields still says they changed.
+// Free-form settings of connectors, AI engines and SSO providers. People paste credentials into
+// them under any name: a custom header, a query parameter, an endpoint. changed_fields still says
+// they changed.
 fn is_configuration_key(key: &str) -> bool {
     matches!(
         key,
-        "connectionconfig" | "pluginconfig" | "url" | "baseurloverride" | "statusmessage"
+        "connectionconfig"
+            | "pluginconfig"
+            | "url"
+            | "baseurloverride"
+            | "statusmessage"
+            | "apiheaders"
+            | "authorizationparams"
     )
 }
 
@@ -207,6 +216,31 @@ fn is_prompt_content_key(key: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn credential_path_parameters_are_matched_by_normalized_name() {
+        assert_eq!(
+            redact_path_credentials("/example/{api_key}/action", "/example/sk-live/action"),
+            "/example/[REDACTED]/action"
+        );
+        assert_eq!(
+            redact_path_credentials("/example/{Connection-Grant}/x", "/example/grant/x"),
+            "/example/[REDACTED]/x"
+        );
+        assert_eq!(
+            redact_path_credentials("/admin/users/{user_id}", "/admin/users/42"),
+            "/admin/users/42"
+        );
+    }
+
+    #[test]
+    fn sso_free_form_settings_are_redacted() {
+        let value = json!({"configuration": {"oauth2": {"apiHeaders": {"X-Vendor": "s"}}, "authorizationParams": {"key": "s"}}});
+        let redacted = redact_snapshots(None, Some(value), SnapshotContent::Configuration)
+            .after
+            .unwrap();
+        assert!(!redacted.to_string().contains("\"s\""), "{redacted}");
+    }
 
     const REDACTED: &str = "[REDACTED]";
 

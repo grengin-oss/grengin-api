@@ -26,7 +26,8 @@ use crate::{
         permission_grants::{DepartmentScope, PermissionGrants, load_department_path},
         role_assignment::{
             check_user_unassignment, ensure_role_assignment_allowed,
-            ensure_role_assignment_allowed_at, load_role_permission_keys,
+            ensure_role_assignment_allowed_at, ensure_user_management_allowed,
+            load_role_permission_keys,
         },
     },
     utils::ltree::ltree_label_from_uuid,
@@ -536,6 +537,9 @@ pub async fn plan_new_department_admins<C: ConnectionTrait>(
         &to_add,
     )
     .await?;
+    for user_id in &to_add {
+        ensure_user_management_allowed(db, actor_id, *user_id).await?;
+    }
     if assign_creator && !to_add.contains(&actor_id) {
         let grants = PermissionGrants::load(db, actor_id).await?;
         let role_permissions = load_role_permission_keys(db, role.id).await?;
@@ -648,6 +652,9 @@ pub async fn plan_department_admin_sync<C: ConnectionTrait>(
         .collect();
     ensure_role_assignment_allowed(db, actor_id, &role, Some(department_id), &changed_users)
         .await?;
+    for user_id in &changed_users {
+        ensure_user_management_allowed(db, actor_id, *user_id).await?;
+    }
 
     Ok(DepartmentAdminChanges {
         role_id: role.id,

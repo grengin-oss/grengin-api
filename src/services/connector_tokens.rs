@@ -276,6 +276,42 @@ mod tests {
         fresh.remove().await;
     }
 
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn a_failed_broker_sign_in_without_its_grant_asks_for_a_reconnect() {
+        use crate::{
+            services::{
+                department_helpers::tests::security_test_settings, test_database::FreshDatabase,
+            },
+            state::AppState,
+        };
+        use sea_orm::ConnectionTrait;
+
+        let fresh = FreshDatabase::create().await;
+        let [user, server, connection] = std::array::from_fn(|_| Uuid::new_v4());
+        fresh
+            .db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                     VALUES ('{user}', 'active', 'member@example.invalid', true, false, now(), now(), now());
+                   INSERT INTO mcp_servers (id, name, "transportType", "connectionConfig", url, enabled, "toolCount", "defaultAccess", "createdAt", "updatedAt")
+                     VALUES ('{server}', 'Gmail', 'http', '{{"oauth_broker":{{}}}}', 'https://gmail.example', true, 1, 'all_users', now(), now());
+                   INSERT INTO connectors (id, "userId", "connectorKey", "catalogVersion", "serverId", status, scopes, "connectedAt", "createdAt", "updatedAt")
+                     VALUES ('{connection}', '{user}', 'gmail', '1.0.0', '{server}', 'failed', '[]'::jsonb, now(), now(), now());"#
+            ))
+            .await
+            .expect("fixture");
+        let state = AppState::for_tests(
+            fresh.db.clone(),
+            security_test_settings("postgres://unused".into()),
+        );
+        assert!(matches!(
+            user_token(&state, user, server, Some("https://gmail.example")).await,
+            UserToken::ReconnectRequired
+        ));
+        fresh.remove().await;
+    }
+
     #[test]
     fn reconnect_and_outage_errors_read_differently_in_the_browser() {
         let summary = |failure: ToolFailure| {

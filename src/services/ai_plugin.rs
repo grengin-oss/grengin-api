@@ -473,6 +473,19 @@ fn require_usable_custom_key(
     Ok(())
 }
 
+// A plugin config is what makes an engine custom; a catalog engine must stay on its catalog plugin.
+pub fn ensure_plugin_config_fits(
+    engine: &ai_engines::Model,
+    plugin_config_supplied: bool,
+) -> Result<(), AuthError> {
+    if plugin_config_supplied && engine.plugin_config.is_none() {
+        return Err(AuthError::InvalidRequest {
+            field: "plugin_config",
+        });
+    }
+    Ok(())
+}
+
 // An enabled engine keeps serving on its working connection until the replacement passes the
 // same check as Test. A plugin with no model-list operation has nothing to check.
 pub async fn check_replacement_connection(
@@ -1233,6 +1246,18 @@ mod tests {
         );
         // An engine that is already enabled stays editable after its key is rejected.
         assert!(require_enable_preconditions(&rejected, &rejected, false).is_ok());
+    }
+
+    #[test]
+    fn a_catalog_engine_cannot_be_given_a_plugin_config() {
+        assert!(matches!(
+            ensure_plugin_config_fits(&engine(None), true),
+            Err(AuthError::InvalidRequest {
+                field: "plugin_config"
+            })
+        ));
+        assert!(ensure_plugin_config_fits(&engine(None), false).is_ok());
+        assert!(ensure_plugin_config_fits(&engine(Some(serde_json::json!({}))), true).is_ok());
     }
 
     #[test]
