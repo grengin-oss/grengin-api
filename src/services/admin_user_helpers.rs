@@ -71,6 +71,14 @@ pub async fn listable_users(
         .add(listed))
 }
 
+// Checking an email is free and writing it must not interleave with another such write. The API
+// runs as one instance, so a process lock is enough; existing duplicates rule out a unique index.
+static EMAIL_CLAIMS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn claim_email_writes() -> tokio::sync::MutexGuard<'static, ()> {
+    EMAIL_CLAIMS.lock().await
+}
+
 // Sign-in picks the oldest account with an email, so a second one could never be used.
 pub async fn ensure_email_free<C: ConnectionTrait>(
     db: &C,
@@ -132,6 +140,7 @@ pub async fn add_invited_user(
         metadata: Set(TourGuideMetadata::default().merge_into(None)),
         identities: Set(None),
     };
+    let _claim = claim_email_writes().await;
     let txn = begin(db).await?;
     ensure_email_free(&txn, &user_email, None).await?;
     user.insert(&txn).await.map_err(db_error("insert error"))?;
@@ -162,9 +171,13 @@ pub async fn set_user_status(
     user: users::Model,
     status: UserStatus,
 ) -> Result<(), AuthError> {
+    let _claim = claim_email_writes().await;
     let txn = begin(db).await?;
     if status != UserStatus::Active {
         ensure_active_super_admin_remains(&txn, SuperAdminLoss::User(user.id)).await?;
+    }
+    if user.status == UserStatus::Deleted && status != UserStatus::Deleted {
+        ensure_email_free(&txn, &user.email, Some(user.id)).await?;
     }
     let mut active = user.into_active_model();
     active.status = Set(status);

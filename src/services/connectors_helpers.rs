@@ -764,6 +764,11 @@ pub async fn resolve_mcp_connection_token(
     };
     let _lock = LOCKS.lock(user, lock_id(&row.connector_key)).await;
     let mut row = owned(state, user, row.id).await?;
+    // A stopped connection has no token to hand out, and once its grant is gone the access check
+    // can't open it. Answering "no token" lets the caller tell needs-reconnect from never connected.
+    if row.encrypted_grant.is_none() || stopped(&row.status) {
+        return Ok(Some(None));
+    }
     allowed_connection(state, &row).await?;
     if matches!(
         row.status,

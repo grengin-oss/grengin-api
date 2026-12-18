@@ -571,10 +571,11 @@ fn ensure_complete_for_enabling(
         .map(normalize_issuer_url)
         .unwrap_or_else(|| model.issuer_url.clone());
     let redirect_url = if req.redirect_url.is_some() || req.frontend_hosted_url.is_some() {
-        new_provider_redirect_url(
+        resolve_redirect_url(
             &provider,
             req.redirect_url.as_ref(),
             req.frontend_hosted_url.as_ref(),
+            &model.redirect_url,
         )
         .unwrap_or_default()
     } else {

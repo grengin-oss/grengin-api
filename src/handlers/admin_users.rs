@@ -19,7 +19,9 @@ use crate::{
         users::{self, UserStatus},
     },
     services::{
-        admin_user_helpers::{self, add_invited_user, ensure_email_free, set_user_status},
+        admin_user_helpers::{
+            self, add_invited_user, claim_email_writes, ensure_email_free, set_user_status,
+        },
         authorization::{AuthorizationService, PermissionScopeMode},
         role_assignment::{ensure_user_management_allowed, ensure_user_unassignment_allowed},
     },
@@ -365,6 +367,10 @@ pub async fn update_user(
     let mut active: users::ActiveModel = model.into();
     let mut department_changed = false;
 
+    let _email_claim = match req.email {
+        Some(_) => Some(claim_email_writes().await),
+        None => None,
+    };
     if let Some(email) = req.email {
         let email = email.trim().to_string();
         ensure_email_free(&app_state.database, &email, Some(user_id)).await?;

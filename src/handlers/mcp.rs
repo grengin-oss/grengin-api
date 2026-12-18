@@ -1168,9 +1168,6 @@ pub async fn get_mcp_effective_access(
             resolve_server_access_with_rules(&state.database, &access_context, &server, rules)
                 .await
                 .map_err(map_mcp_access_error)?;
-        if server_access.permission == McpPermission::Denied {
-            continue;
-        }
 
         let mut tools_out = Vec::new();
         if let Some(server_tools) = tools_by_server.get(&server.id) {
@@ -1200,6 +1197,10 @@ pub async fn get_mcp_effective_access(
             }
         }
 
+        // A denied server still matters when one of its tools is granted on its own.
+        if server_access.permission == McpPermission::Denied && tools_out.is_empty() {
+            continue;
+        }
         servers_out.push(McpEffectiveServerAccess {
             server_id: server.id,
             server_name: server.name.clone(),

@@ -161,7 +161,14 @@ async fn resolve_user_preference(
         }));
     }
 
-    if let Some(prompt_id) = preference.prompt_id {
+    // A pin stops counting once the prompt is no longer offered to the user, for example after
+    // they lose the role or leave the department.
+    if let Some(prompt_id) = preference.prompt_id
+        && matches!(
+            prompt_choice(db, user.id, prompt_id).await?,
+            PromptChoice::Allowed
+        )
+    {
         if let Some(prompt) = role_prompts::Entity::find_by_id(prompt_id).one(db).await? {
             let rendered = render_prompt(db, user, &prompt.prompt_text).await?;
             let variables = parse_variables(&prompt.variables);

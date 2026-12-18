@@ -171,9 +171,26 @@ impl BinaryUpdatePlan {
     }
 }
 
-// The email reaches a root script as an argument, so it must not read as an option.
+// The email reaches a root script, so only plain address characters pass: nothing a shell or a
+// config file would treat specially, and no leading '-' that would read as an option.
 pub fn valid_contact_email(value: &str) -> bool {
-    !value.starts_with('-') && crate::services::owner_bootstrap::valid_email(value)
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    let label = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    value.len() <= 254
+        && !local.is_empty()
+        && !local.starts_with('-')
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(label)
 }
 
 pub fn domain_reconfigure_script_path() -> String {
@@ -507,13 +524,22 @@ mod tests {
 
     #[test]
     fn a_contact_email_cannot_pass_as_a_script_option() {
-        assert!(valid_contact_email("ops@example.com"));
+        for email in ["ops@example.com", "first.last+tls@mail.example.co.uk"] {
+            assert!(valid_contact_email(email), "{email}");
+        }
         for email in [
             "--staging@example.com",
             "-x@example.com",
             "ops@localhost",
             "a b@example.com",
             "nobody",
+            "$(id)@example.com",
+            "`id`@example.com",
+            "a;b@example.com",
+            "ops@.example.com",
+            "ops@-bad.example.com",
+            "ops@example.com;reboot",
+            "ops\u{a0}@example.com",
         ] {
             assert!(!valid_contact_email(email), "{email}");
         }

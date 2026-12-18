@@ -1103,6 +1103,10 @@ async fn an_email_in_use_cannot_be_invited_or_taken_again() {
     add_invited_user(&w.fresh.db, owner, invite("observer@example.invalid"))
         .await
         .unwrap();
+    assert!(matches!(
+        w.set_status("owner", "observer", "active").await,
+        Err(AuthError::EmailAlreadyExist)
+    ));
     w.fresh.remove().await;
 }
 
@@ -1257,6 +1261,74 @@ async fn a_member_learns_nothing_about_users_or_roles_from_admin_endpoints() {
             .await
             .map(|_| ())
         ));
+    }
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_pinned_prompt_stops_applying_when_it_is_no_longer_offered() {
+    let w = Workspace::create().await;
+    let sales_prompt = Uuid::new_v4();
+    w.fresh
+        .db
+        .execute_unprepared(&format!(
+            r#"INSERT INTO role_prompts (id, name, "roleId", "promptText", "isSystem", "createdAt", "updatedAt", "usageCount")
+                 SELECT '{sales_prompt}'::uuid, 'Sales team', id, 'sell', false, now(), now(), 0 FROM roles WHERE name = '{ROLE_FINANCE_ADMIN}';
+               INSERT INTO department_prompt_assignments (id, "departmentId", "promptId", priority, "createdAt", "updatedAt")
+                 VALUES (gen_random_uuid(), '{}', '{sales_prompt}', 0, now(), now());"#,
+            w.sales
+        ))
+        .await
+        .expect("prompt fixture");
+    pin_prompt(&w, "member", sales_prompt).await.unwrap();
+    let resolved = |w: &Workspace| {
+        let db = w.fresh.db.clone();
+        async move {
+            let member = users::Entity::find()
+                .filter(users::Column::Name.eq("member"))
+                .one(&db)
+                .await
+                .unwrap()
+                .expect("member");
+            crate::services::system_prompts::resolve_system_prompt(&db, member.id)
+                .await
+                .unwrap()
+                .and_then(|prompt| prompt.prompt_id)
+        }
+    };
+    assert_eq!(resolved(&w).await, Some(sales_prompt));
+    w.fresh
+        .db
+        .execute_unprepared(r#"UPDATE users SET "departmentId" = NULL WHERE name = 'member'"#)
+        .await
+        .unwrap();
+    assert_ne!(resolved(&w).await, Some(sales_prompt));
+    w.fresh.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_refused_batch_removal_does_not_reveal_the_role_it_held() {
+    let w = Workspace::create().await;
+    w.fresh
+        .db
+        .execute_unprepared(
+            r#"INSERT INTO role_permissions ("roleId", "permissionId")
+                 SELECT r.id, p.id FROM roles r, permissions p
+                 WHERE r.name = 'Department Admin' AND p.domain = 'roles' AND p.action = 'assign'
+               ON CONFLICT DO NOTHING"#,
+        )
+        .await
+        .expect("Department Admin may assign roles");
+    for (_, _, assignment) in w.held("hr").await {
+        let Err(failure) = w.batch("lead", "hr", &[], &[assignment]).await else {
+            panic!("lead may not remove HR's roles");
+        };
+        assert!(matches!(failure.error, AuthError::PermissionDenied));
+        assert!(failure.operation.is_none_or(|operation| {
+            operation.role_id.is_none() && operation.scope_department_id.is_none()
+        }));
     }
     w.fresh.remove().await;
 }

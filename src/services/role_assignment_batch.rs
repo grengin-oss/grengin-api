@@ -33,6 +33,7 @@ use crate::{
         role_assignment::{
             SuperAdminLoss, ensure_active_super_admin_remains, ensure_role_assignment_allowed,
             ensure_role_grant_allowed, ensure_role_holder_change_allowed,
+            ensure_user_management_allowed,
         },
     },
 };
@@ -178,6 +179,19 @@ async fn check(
         )
         .await?;
     find_user(db, user_id).await?;
+    // Before any assignment is looked up, so whether one exists can't be told from the answer.
+    if let Some(&assignment_id) = removes.first() {
+        ensure_user_management_allowed(db, actor_id, user_id)
+            .await
+            .map_err(|error| {
+                Operation::Remove {
+                    assignment_id,
+                    role_id: None,
+                    scope: None,
+                }
+                .checked(error)
+            })?;
+    }
 
     let assignments: HashMap<Uuid, user_role_assignments::Model> =
         user_role_assignments::Entity::find()
@@ -254,7 +268,16 @@ async fn check(
             ensure_role_assignment_allowed(db, actor_id, role, scope, &[user_id]).await?;
             ensure_role_holder_change_allowed(db, actor_id, role, scope, user_id).await
         };
-        checks.await.map_err(|error| operation.checked(error))?;
+        // A caller refused this removal is not told which role or scope it held.
+        checks.await.map_err(|error| match error {
+            AuthError::PermissionDenied => Operation::Remove {
+                assignment_id,
+                role_id: None,
+                scope: None,
+            }
+            .checked(error),
+            error => operation.checked(error),
+        })?;
         checked.removes.push((assignment.clone(), role.clone()));
     }
     for (role_id, scope) in adds {
