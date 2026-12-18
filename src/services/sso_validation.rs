@@ -86,7 +86,7 @@ fn normalize_secret_for_compare(value: &str) -> String {
     }
 }
 
-fn resolve_redirect_url(
+pub fn resolve_redirect_url(
     provider: &str,
     requested_redirect_url: Option<&String>,
     frontend_hosted_url: Option<&String>,
@@ -205,10 +205,10 @@ pub fn build_draft_config(
         provider,
         tenant_id,
         client_id: client_id
-            .cloned()
+            .map(|value| value.trim().to_string())
             .unwrap_or_else(|| model.client_id.clone()),
         client_secret: client_secret
-            .cloned()
+            .map(|value| value.trim().to_string())
             .unwrap_or_else(|| decrypted_existing_secret.clone()),
         issuer_url,
         redirect_url,

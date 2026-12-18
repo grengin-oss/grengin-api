@@ -13,7 +13,7 @@ use crate::{
         identity::VerifiedIdentity,
         oauth2_identity::OAuth2AdapterError,
         permissions::{ROLE_SUPER_ADMIN, ROLE_USER},
-        provider_config::EmailLinkingMode,
+        provider_config::{EmailLinkingMode, normalize_provider_slug},
     },
     config::setting::OidcClient,
     dto::{
@@ -756,6 +756,11 @@ pub async fn oidc_oauth_callback(
     app_state: SharedState,
     exchange_mode: CallbackExchangeMode,
 ) -> Result<(StatusCode, Json<AuthToken>), AuthError> {
+    // One spelling from here on: the runtime lookup tolerates padding and case, so a padded name
+    // would reach a provider while skipping checks and identity keys that compare it exactly.
+    let provider = normalize_provider_slug(&provider).map_err(|_| AuthError::InvalidProvider {
+        provider: Some(provider.clone()),
+    })?;
     let apple_display_name = provider
         .eq_ignore_ascii_case("apple")
         .then(|| apple_callback_display_name(cb.user.as_deref()))
@@ -1046,7 +1051,11 @@ pub async fn oidc_oauth_callback(
         picture,
         hosted_domain: hd,
     } = identity;
-    record_sign_in(&app_state.database, &provider, Ok(())).await;
+    // The mobile app signs in through Microsoft's public client, which says nothing about the
+    // workspace's own client: its success must not hide that client's failures.
+    if !is_mobile_redirect {
+        record_sign_in(&app_state.database, &provider, Ok(())).await;
+    }
 
     ensure_email_domain_allowed(email.as_deref(), email_verified, &runtime.allowed_domains)?;
     let managed_starter =

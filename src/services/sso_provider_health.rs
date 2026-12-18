@@ -226,6 +226,31 @@ pub struct HealthInputs<'a> {
     pub now: DateTime<Utc>,
 }
 
+fn current_failure(recorded: Option<&sso_provider_health::Model>) -> Option<SignInFailure> {
+    recorded
+        .filter(|row| row.last_failure_at > row.last_success_at)
+        .and_then(|row| row.last_failure_reason.clone())
+        .and_then(|code| SignInFailure::try_from(code).ok())
+}
+
+// The proxy's secret is Grengin's own; an expiry entered for the workspace's client doesn't apply.
+fn secret_expiry(provider: &sso_providers::Model) -> Option<DateTime<Utc>> {
+    provider
+        .client_secret_expires_at
+        .filter(|_| !provider.use_grengin_proxy)
+}
+
+// Sign-in is known not to work: the secret has expired, or since the last success the provider
+// turned the workspace away. Pass no record when the change replaces the credentials it was about.
+pub fn sign_in_known_broken(
+    provider: &sso_providers::Model,
+    recorded: Option<&sso_provider_health::Model>,
+    now: DateTime<Utc>,
+) -> bool {
+    secret_expiry(provider).is_some_and(|at| at <= now)
+        || current_failure(recorded).is_some_and(SignInFailure::blocks_sign_in)
+}
+
 pub fn provider_health(inputs: HealthInputs<'_>) -> SsoProviderHealth {
     let HealthInputs {
         provider,
@@ -236,13 +261,8 @@ pub fn provider_health(inputs: HealthInputs<'_>) -> SsoProviderHealth {
     } = inputs;
     let last_sign_in_at = recorded.and_then(|row| row.last_success_at);
     let last_failure_at = recorded.and_then(|row| row.last_failure_at);
-    let current_failure = recorded
-        .filter(|row| row.last_failure_at > row.last_success_at)
-        .and_then(|row| row.last_failure_reason.clone())
-        .and_then(|code| SignInFailure::try_from(code).ok());
-    let expires_at = provider
-        .client_secret_expires_at
-        .filter(|_| !provider.use_grengin_proxy);
+    let current_failure = current_failure(recorded);
+    let expires_at = secret_expiry(provider);
     let day = |at: DateTime<Utc>| at.format("%-d %b %Y").to_string();
 
     let (status, reason, message) = if provider.is_enabled && !loaded {

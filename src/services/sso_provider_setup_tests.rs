@@ -295,3 +295,69 @@ async fn a_provider_moves_from_draft_to_configured_and_reports_its_health() {
 
     admins.fresh.remove().await;
 }
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_draft_keeps_what_was_entered_and_fills_in_what_follows_from_it() {
+    let admins = Admins::create().await;
+
+    let azure = admins
+        .add(json!({"provider": "azure", "save_as_draft": true}))
+        .await
+        .expect("an azure draft without a tenant");
+    assert_eq!(azure.issuer_url, "");
+    let tenant = "11111111-2222-3333-4444-555555555555";
+    let with_tenant = admins
+        .update(
+            azure.id,
+            json!({"save_as_draft": true, "tenant_id": tenant}),
+        )
+        .await
+        .expect("tenant added");
+    assert_eq!(
+        with_tenant.issuer_url,
+        format!("https://login.microsoftonline.com/{tenant}/v2.0")
+    );
+    let entered = "https://login.microsoftonline.com/organizations/v2.0";
+    admins
+        .update(
+            azure.id,
+            json!({"save_as_draft": true, "issuer_url": entered}),
+        )
+        .await
+        .expect("own issuer");
+    let other_tenant = admins
+        .update(
+            azure.id,
+            json!({"save_as_draft": true, "tenant_id": "66666666-7777-8888-9999-000000000000"}),
+        )
+        .await
+        .expect("tenant changed");
+    assert_eq!(other_tenant.issuer_url, entered, "an entered issuer stays");
+
+    let callback = "https://api.example.com/auth/apple/callback";
+    let apple = admins
+        .add(json!({
+            "provider": "apple",
+            "save_as_draft": true,
+            "use_pkce": false,
+            "redirect_url": callback,
+            "configuration": {
+                "scopes": ["openid", "email", "name"],
+                "authorizationParams": {"response_mode": "form_post"},
+                "pkce": "disabled"
+            }
+        }))
+        .await
+        .expect("an apple draft");
+    let saved = admins
+        .update(
+            apple.id,
+            json!({"save_as_draft": true, "frontend_hosted_url": "https://chat.example.com"}),
+        )
+        .await
+        .expect("the frontend address doesn't move Apple's callback");
+    assert_eq!(saved.redirect_url, callback);
+
+    admins.fresh.remove().await;
+}

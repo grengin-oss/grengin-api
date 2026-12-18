@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    auth::{encryption::encrypt_key, error::AuthError},
+    auth::{encryption::encrypt_key, error::AuthError, provider_config::OidcProviderConfiguration},
     dto::admin_sso_providers::SsoProviderUpdate,
     models::sso_providers,
     services::{
+        sso_provider_setup::default_issuer_url,
         sso_seed::{EMPTY_VALUE, GRENGIN_PROXY_CLIENT, grengin_proxy_available_for_provider},
         sso_validation::{
             build_draft_config, config_hash, grengin_proxy_config_hash, has_sensitive_changes,
@@ -37,6 +38,8 @@ pub struct GrenginProxySettings {
     pub redirect_url: String,
     pub tenant_id: Option<String>,
     pub allowed_domains: Vec<String>,
+    // A draft saved without an issuer gets the provider's own, or its runtime couldn't start.
+    issuer_url: Option<String>,
 }
 
 impl GrenginProxySettings {
@@ -62,10 +65,17 @@ impl GrenginProxySettings {
         }
         ensure_proxy_tenant(model, tenant_id)?;
         let tenant_id = (model.provider == "azure").then(|| PROXY_AZURE_TENANT.to_string());
+        let issuer_url = model
+            .issuer_url
+            .trim()
+            .is_empty()
+            .then(|| default_issuer_url(&model.provider, tenant_id.as_deref()))
+            .flatten();
         Ok(Self {
             redirect_url: parsed.to_string(),
             tenant_id,
             allowed_domains: normalize_allowed_domains(allowed_domains),
+            issuer_url,
         })
     }
 
@@ -90,11 +100,15 @@ impl GrenginProxySettings {
             })?;
         active.client_id = Set(GRENGIN_PROXY_CLIENT.to_string());
         active.client_secret = Set(managed_secret);
+        active.client_secret_expires_at = Set(None);
         active.redirect_url = Set(self.redirect_url);
         active.allowed_domains = Set(self.allowed_domains);
         active.use_grengin_proxy = Set(true);
         if self.tenant_id.is_some() {
             active.tenant_id = Set(self.tenant_id);
+        }
+        if let Some(issuer_url) = self.issuer_url {
+            active.issuer_url = Set(issuer_url);
         }
         Ok(())
     }
@@ -144,6 +158,7 @@ pub async fn proxy_update(
     req: SsoProviderUpdate,
 ) -> Result<sso_providers::ActiveModel, AuthError> {
     ensure_no_direct_settings(&model, &req)?;
+    let provider = model.provider.clone();
     let entering = !model.use_grengin_proxy;
     // Only entering proxy mode sets the managed client and callback; an ordinary edit keeps the
     // stored callback, which can differ from today's REDIRECT_URL and is what sign-in uses.
@@ -173,6 +188,7 @@ pub async fn proxy_update(
         }
     }
     active.is_enabled = Set(is_enabled);
+    set_sign_in_options(&mut active, &provider, req.configuration)?;
     apply_common_fields(&mut active, req.name, req.jit_provisioning);
     Ok(active)
 }
@@ -182,7 +198,9 @@ pub fn disable_proxy_update(
     req: SsoProviderUpdate,
 ) -> Result<sso_providers::ActiveModel, AuthError> {
     ensure_no_direct_settings(&model, &req)?;
+    let provider = model.provider.clone();
     let mut active = model.into_active_model();
+    set_sign_in_options(&mut active, &provider, req.configuration)?;
     active.client_id = Set(EMPTY_VALUE.to_string());
     active.client_secret = Set(EMPTY_VALUE.to_string());
     active.is_enabled = Set(false);
@@ -236,8 +254,9 @@ pub fn direct_update(
     if let Some(allowed_domains) = req.allowed_domains {
         active_model.allowed_domains = Set(normalize_allowed_domains(&allowed_domains));
     }
-    if let Some(client_id) = req.client_id {
-        active_model.client_id = Set(client_id);
+    // The saved credentials are the trimmed ones the validation token was issued for.
+    if req.client_id.is_some() {
+        active_model.client_id = Set(draft.client_id.clone());
     }
     if let Some(is_enabled) = req.is_enabled {
         active_model.is_enabled = Set(is_enabled);
@@ -257,10 +276,10 @@ pub fn direct_update(
         None if req.client_secret.is_some() => active_model.client_secret_expires_at = Set(None),
         None => {}
     }
-    if let Some(client_secret) = req.client_secret {
+    if req.client_secret.is_some() {
         active_model.client_secret = Set(encrypt_key(
             &app_state.settings.auth.app_key,
-            client_secret.as_bytes(),
+            draft.client_secret.as_bytes(),
         )
         .map_err(|e| {
             eprintln!("Sso key encryption error {:?}", e);
@@ -325,6 +344,44 @@ fn ensure_proxy_tenant(
     }
 }
 
+// Proxy mode owns the endpoints, but whether people link by verified email, and PKCE, stay the
+// workspace's choice.
+fn changes_more_than_sign_in_options(
+    model: &sso_providers::Model,
+    configuration: &OidcProviderConfiguration,
+) -> bool {
+    let Ok(mut stored) = OidcProviderConfiguration::from_value_for_provider(
+        model.configuration.as_ref(),
+        &model.provider,
+    ) else {
+        return true;
+    };
+    stored.pkce = configuration.pkce;
+    stored.email_linking = configuration.email_linking.clone();
+    stored != *configuration
+}
+
+fn set_sign_in_options(
+    active: &mut sso_providers::ActiveModel,
+    provider: &str,
+    configuration: Option<OidcProviderConfiguration>,
+) -> Result<(), AuthError> {
+    let Some(configuration) = configuration else {
+        return Ok(());
+    };
+    configuration
+        .validate_for_provider(provider)
+        .map_err(|_| AuthError::InvalidRequest {
+            field: "configuration",
+        })?;
+    active.configuration = Set(Some(serde_json::to_value(configuration).map_err(|_| {
+        AuthError::InvalidRequest {
+            field: "configuration",
+        }
+    })?));
+    Ok(())
+}
+
 // Proxy mode owns the client, issuer and redirect; an echoed current value is not a change.
 fn ensure_no_direct_settings(
     model: &sso_providers::Model,
@@ -352,7 +409,11 @@ fn ensure_no_direct_settings(
         Some("redirect_url")
     } else if req.frontend_hosted_url.is_some() {
         Some("frontend_hosted_url")
-    } else if req.configuration.is_some() {
+    } else if req
+        .configuration
+        .as_ref()
+        .is_some_and(|configuration| changes_more_than_sign_in_options(model, configuration))
+    {
         Some("configuration")
     } else if req.client_secret_expires_at.flatten().is_some() {
         Some("client_secret_expires_at")
@@ -368,6 +429,7 @@ fn ensure_no_direct_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::ActiveValue::Unchanged;
     use serde_json::json;
 
     fn provider(use_grengin_proxy: bool) -> sso_providers::Model {
@@ -499,6 +561,40 @@ mod tests {
     }
 
     #[test]
+    fn proxy_mode_lets_the_workspace_choose_email_linking_but_nothing_else() {
+        use crate::auth::provider_config::EmailLinkingMode;
+        let model = provider(true);
+        let stored = OidcProviderConfiguration::from_value_for_provider(
+            model.configuration.as_ref(),
+            &model.provider,
+        )
+        .expect("stored configuration");
+        let mut linking = stored.clone();
+        linking.email_linking = if stored.email_linking == EmailLinkingMode::Disabled {
+            EmailLinkingMode::VerifiedEmail
+        } else {
+            EmailLinkingMode::Disabled
+        };
+        let request = update(json!({ "configuration": linking }));
+        assert!(ensure_no_direct_settings(&model, &request).is_ok());
+        let mut active = model.clone().into_active_model();
+        set_sign_in_options(&mut active, &model.provider, request.configuration).expect("saved");
+        assert_eq!(
+            active.configuration,
+            Set(Some(serde_json::to_value(&linking).unwrap()))
+        );
+
+        let mut scopes = stored;
+        scopes.scopes.push("offline_access".to_string());
+        assert!(matches!(
+            ensure_no_direct_settings(&model, &update(json!({ "configuration": scopes }))),
+            Err(AuthError::InvalidRequest {
+                field: "configuration"
+            })
+        ));
+    }
+
+    #[test]
     fn only_google_and_azure_have_proxy_settings() {
         let mut model = provider(false);
         model.provider = "keycloak".to_string();
@@ -512,6 +608,32 @@ mod tests {
                 .expect("azure settings");
         assert_eq!(settings.tenant_id.as_deref(), Some("common"));
         assert_eq!(settings.allowed_domains, vec!["example.com".to_string()]);
+    }
+
+    #[test]
+    fn a_draft_without_an_issuer_gets_the_providers_own_on_the_proxy() {
+        for (name, issuer) in [
+            ("google", "https://accounts.google.com"),
+            ("azure", "https://login.microsoftonline.com/common/v2.0"),
+        ] {
+            let mut model = provider(false);
+            model.provider = name.to_string();
+            model.issuer_url = String::new();
+            let mut active = model.clone().into_active_model();
+            GrenginProxySettings::for_provider(&model, &[], None)
+                .expect("settings")
+                .apply(&mut active, &[7; 32])
+                .expect("applied");
+            assert_eq!(active.issuer_url, Set(issuer.to_string()));
+        }
+        let model = provider(false);
+        let mut active = model.clone().into_active_model();
+        GrenginProxySettings::for_provider(&model, &[], None)
+            .expect("settings")
+            .apply(&mut active, &[7; 32])
+            .expect("applied");
+        assert_eq!(active.issuer_url, Unchanged(model.issuer_url));
+        assert_eq!(active.client_secret_expires_at, Set(None));
     }
 
     #[test]

@@ -677,6 +677,12 @@ fn resolve_audit_action(method: &Method, route: &str) -> Option<AuditRouteAction
             resource_param: Some("user_id"),
             snapshot_target: SnapshotTarget::UserRolesByUser,
         }),
+        ("POST", "/admin/users/{user_id}/roles/batch") => Some(AuditRouteAction {
+            action: "admin_user_roles_changed",
+            resource_type: Some("user_roles"),
+            resource_param: Some("user_id"),
+            snapshot_target: SnapshotTarget::UserRolesByUser,
+        }),
 
         ("POST", "/admin/mcp-servers") => Some(AuditRouteAction {
             action: "admin_mcp_server_created",
@@ -1033,6 +1039,25 @@ mod tests {
                     .any(|entry| entry.as_str() == action.action)
             );
         }
+    }
+
+    #[test]
+    fn role_batches_are_audited_like_single_role_changes() {
+        let action = resolve_audit_action(
+            &axum::http::Method::POST,
+            "/admin/users/{user_id}/roles/batch",
+        )
+        .expect("batch route is audited");
+        assert_eq!(action.resource_param, Some("user_id"));
+        assert!(matches!(
+            action.snapshot_target,
+            SnapshotTarget::UserRolesByUser
+        ));
+        assert!(
+            crate::dto::audit_logs::AuditLogAction::all()
+                .iter()
+                .any(|entry| entry.as_str() == action.action)
+        );
     }
 
     #[test]

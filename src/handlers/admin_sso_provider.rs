@@ -215,6 +215,7 @@ pub async fn delete_sso_provider_by_id(
     let mut active_model = model.into_active_model();
     active_model.client_id = Set("<empty>".to_string());
     active_model.client_secret = Set("<empty>".to_string());
+    active_model.client_secret_expires_at = Set(None);
     active_model.updated_at = Set(Utc::now());
     active_model.is_default = Set(false);
     active_model.is_enabled = Set(false);
