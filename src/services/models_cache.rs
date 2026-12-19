@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{Error, anyhow};
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::{OnceCell, RwLock};
@@ -33,6 +37,11 @@ const TITLE_GENERATORS_URL: &str = "https://meta.grengin.com/common/title_genera
 const REFRESH_AFTER: Duration = Duration::from_secs(60 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 static LAST_REFRESH_ATTEMPT: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+// A download older than this may have been frozen with its Lambda environment between
+// invocations; its connections are likely dead, so later callers start their own.
+const JOIN_WINDOW: Duration = Duration::from_secs(20);
+static INITIAL_LOAD: LazyLock<SingleFlight<ProvidersCache>> =
+    LazyLock::new(|| SingleFlight::new(JOIN_WINDOW));
 
 #[derive(Clone)]
 pub struct ProvidersCache {
@@ -65,13 +74,77 @@ pub async fn load_models_cache(req_client: &reqwest::Client) -> Result<Providers
         return Ok(cached.clone());
     }
 
-    let cache = build_providers_cache(fetch_all(req_client, None).await?);
-    let mut write_guard = providers_cache().await.write().await;
-    if let Some(cached) = write_guard.as_ref() {
-        return Ok(cached.clone());
+    let (load, joined) = INITIAL_LOAD.join_or_start(|| initial_download(req_client.clone()));
+    match load.await {
+        Ok(cache) => Ok(cache),
+        // Joining saves a download, never an attempt: a caller whose joined load failed gets one
+        // of its own, shared with the other callers that joined the failed one.
+        Err(_) if joined => INITIAL_LOAD
+            .join_or_start(|| initial_download(req_client.clone()))
+            .0
+            .await
+            .map_err(|error| anyhow!("{error:#}")),
+        Err(error) => Err(anyhow!("{error:#}")),
     }
-    *write_guard = Some(cache.clone());
-    Ok(cache)
+}
+
+// The first request after a cold start would otherwise wait for the whole catalog download.
+pub fn spawn_models_cache_prefetch(req_client: reqwest::Client) {
+    tokio::spawn(async move {
+        if let Err(error) = load_models_cache(&req_client).await {
+            eprintln!("models catalog prefetch failed; the first request will retry: {error}");
+        }
+    });
+}
+
+type SharedLoad<T> = Shared<BoxFuture<'static, Result<T, Arc<Error>>>>;
+
+struct SingleFlight<T: Clone> {
+    join_window: Duration,
+    current: Mutex<Option<(Instant, SharedLoad<T>)>>,
+}
+
+impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
+    fn new(join_window: Duration) -> Self {
+        Self {
+            join_window,
+            current: Mutex::new(None),
+        }
+    }
+
+    fn join_or_start(
+        &self,
+        start: impl FnOnce() -> BoxFuture<'static, Result<T, Arc<Error>>>,
+    ) -> (SharedLoad<T>, bool) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((started, load)) = current.as_ref()
+            && started.elapsed() < self.join_window
+            && !matches!(load.peek(), Some(Err(_)))
+        {
+            return (load.clone(), true);
+        }
+        let load = start().shared();
+        *current = Some((Instant::now(), load.clone()));
+        (load, false)
+    }
+}
+
+fn initial_download(
+    req_client: reqwest::Client,
+) -> BoxFuture<'static, Result<ProvidersCache, Arc<Error>>> {
+    async move {
+        let cache = build_providers_cache(fetch_all(&req_client, None).await.map_err(Arc::new)?);
+        let mut write_guard = providers_cache().await.write().await;
+        if let Some(cached) = write_guard.as_ref() {
+            return Ok(cached.clone());
+        }
+        *write_guard = Some(cache.clone());
+        Ok(cache)
+    }
+    .boxed()
 }
 
 // One background refresh at a time, and a failing catalog is retried every few minutes,
@@ -763,6 +836,65 @@ mod tests {
         .expect("legacy catalog fallback");
 
         assert_eq!(value[0]["key"], "fallback-provider");
+    }
+
+    fn counted_load(
+        starts: &Arc<std::sync::atomic::AtomicUsize>,
+        result: Result<u32, &'static str>,
+    ) -> BoxFuture<'static, Result<u32, Arc<Error>>> {
+        starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move { result.map_err(|error| Arc::new(anyhow!(error))) }.boxed()
+    }
+
+    #[tokio::test]
+    async fn callers_during_a_download_share_it_instead_of_starting_another() {
+        let flight = SingleFlight::new(Duration::from_secs(60));
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let started = starts.clone();
+        let (first, first_joined) = flight.join_or_start(move || {
+            started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                released.await.expect("release the download");
+                Ok(7)
+            }
+            .boxed()
+        });
+        let (second, second_joined) = flight.join_or_start(|| counted_load(&starts, Ok(8)));
+        release.send(()).expect("download is waiting");
+
+        assert!(!first_joined && second_joined);
+        assert_eq!(first.await.expect("first"), 7);
+        assert_eq!(second.await.expect("second"), 7);
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_is_not_handed_to_later_callers() {
+        let flight = SingleFlight::new(Duration::from_secs(60));
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (failed, _) = flight.join_or_start(|| counted_load(&starts, Err("catalog down")));
+        assert!(failed.await.is_err());
+
+        let (retry, joined) = flight.join_or_start(|| counted_load(&starts, Ok(9)));
+        assert!(!joined);
+        assert_eq!(retry.await.expect("retry"), 9);
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_download_older_than_the_join_window_is_not_joined() {
+        let flight = SingleFlight::new(Duration::ZERO);
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (_stalled, _) = flight.join_or_start(|| {
+            starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            futures_util::future::pending().boxed()
+        });
+
+        let (fresh, joined) = flight.join_or_start(|| counted_load(&starts, Ok(10)));
+        assert!(!joined);
+        assert_eq!(fresh.await.expect("fresh"), 10);
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

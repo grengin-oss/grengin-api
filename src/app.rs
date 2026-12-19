@@ -17,6 +17,7 @@ use crate::{
         audit_logs::spawn_audit_log_retention_worker, auth_session::SessionGuard,
         connectors_helpers::spawn_deleted_connector_cleanup,
         deployment_health::load_deployment_health, file_storage::prepare_storage_root,
+        http_client::short_call_client, models_cache::spawn_models_cache_prefetch,
         startup_migrations::run_startup_migrations, storage_alerts::spawn_storage_alerts,
     },
     state::{AppState, SharedState},
@@ -56,6 +57,8 @@ pub async fn init_app() -> Result<(), Error> {
     tracing_subscriber::fmt::init();
     let settings = Settings::from_env()?;
     let address = format!("{}:{}", settings.server.host, settings.server.port);
+    // Started before the database work so the download overlaps it.
+    spawn_models_cache_prefetch(short_call_client()?);
 
     prepare_storage_root(&settings.file_storage_root)
         .await
