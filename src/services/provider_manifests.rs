@@ -8,13 +8,14 @@ use std::{
 };
 
 use anyhow::{Error, anyhow};
-use llm_plugin::ProviderManifestV1;
+use llm_plugin::{BalanceOperation, ProviderManifestV1};
+use serde_json::Value;
 
 use crate::{
     models::ai_engines::PluginConfig,
     services::{
         catalog_download::{MAX_CATALOG_DOCUMENT_BYTES, read_body_capped},
-        models_cache::load_plugin_urls_cached,
+        models_cache::{load_plugin_balance_cached, load_plugin_urls_cached},
     },
 };
 
@@ -143,6 +144,10 @@ async fn fetch_plugin_config(
             manifest.id
         ));
     }
+    let manifest = with_catalog_balance(
+        manifest,
+        load_plugin_balance_cached(req_client, engine_key).await,
+    );
     Ok(PluginConfig {
         manifest: serde_json::to_value(&manifest)?,
         configuration: serde_json::json!({}),
@@ -150,4 +155,87 @@ async fn fetch_plugin_config(
         allow_insecure_http: false,
         allow_private_network: false,
     })
+}
+
+// A broken balance spec must never stop the engine itself from loading.
+fn with_catalog_balance(
+    manifest: ProviderManifestV1,
+    balance: Option<Value>,
+) -> ProviderManifestV1 {
+    let Some(balance) = balance else {
+        return manifest;
+    };
+    if manifest.operations.balance.is_some() {
+        return manifest;
+    }
+    let mut candidate = manifest.clone();
+    let outcome = serde_json::from_value::<BalanceOperation>(balance)
+        .map_err(|error| error.to_string())
+        .and_then(|operation| {
+            candidate.operations.balance = Some(operation);
+            candidate.validate().map_err(|error| error.to_string())
+        });
+    match outcome {
+        Ok(()) => candidate,
+        Err(error) => {
+            eprintln!(
+                "catalog balance spec for AI engine {} ignored: {error}",
+                manifest.id
+            );
+            manifest
+        }
+    }
+}
+
+#[cfg(test)]
+mod balance_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn manifest() -> ProviderManifestV1 {
+        let value = json!({
+            "manifestVersion": "1.0",
+            "id": "deepseek",
+            "version": "1.0",
+            "name": "DeepSeek",
+            "baseUrl": "https://api.deepseek.com/v1/",
+            "credentials": [{"id": "api_key", "type": "secret", "required": true}],
+            "capabilities": {},
+            "operations": {}
+        });
+        ProviderManifestV1::from_json(&serde_json::to_vec(&value).unwrap()).unwrap()
+    }
+
+    fn spec(credential: &str) -> Value {
+        json!({
+            "method": "GET",
+            "bodyEncoding": "none",
+            "path": "/user/balance",
+            "fromOrigin": true,
+            "headers": {"Authorization": {"secret": credential, "prefix": "Bearer "}},
+            "response": {"currency": "CNY", "availablePointer": "/total"}
+        })
+    }
+
+    #[test]
+    fn a_valid_catalog_balance_spec_joins_the_manifest() {
+        let merged = with_catalog_balance(manifest(), Some(spec("api_key")));
+        assert!(merged.operations.balance.is_some_and(|op| op.from_origin));
+        assert!(
+            with_catalog_balance(manifest(), None)
+                .operations
+                .balance
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_invalid_catalog_balance_spec_is_ignored_not_fatal() {
+        let unknown_credential = with_catalog_balance(manifest(), Some(spec("other_key")));
+        assert!(unknown_credential.operations.balance.is_none());
+        let malformed = with_catalog_balance(manifest(), Some(json!({"path": 3})));
+        assert!(malformed.operations.balance.is_none());
+        assert_eq!(malformed.id, "deepseek");
+    }
 }
