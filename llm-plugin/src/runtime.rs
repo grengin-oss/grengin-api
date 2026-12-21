@@ -23,6 +23,7 @@ use tokio::{net::lookup_host, sync::Mutex};
 use url::{Host, Url};
 
 use crate::{
+    AccountBalance, BalanceOperation, BalanceProvider, BalanceReport, BalanceResponseSpec,
     BodyEncoding, ChatMessage, ChatOperation, ChatProvider, ChatRequest, ChatRole, ChatSession,
     ContentPart, CredentialType, EmbeddingOperation, EmbeddingProvider, EmbeddingRequest,
     EmbeddingResult, GeneratedImage, HeaderValueSpec, HttpMethod, ImageBodyEncoding,
@@ -40,6 +41,8 @@ use crate::{
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_BALANCE_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_BALANCE_ENTRIES: usize = 16;
 const MAX_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONFIGURATION_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_COUNT: u8 = 16;
@@ -265,6 +268,7 @@ impl DeclarativeProvider {
 
     async fn prepare_request<T: Serialize>(
         &self,
+        base: &Url,
         spec: &RequestSpec,
         request: &T,
         session: &Value,
@@ -272,13 +276,10 @@ impl DeclarativeProvider {
     ) -> Result<(RequestBuilder, Option<String>), ProviderError> {
         let context = MappingContext::for_request(request, &self.runtime.configuration, session)?;
         let path = render_template(&spec.path, &context)?;
-        let mut url = self
-            .base_url
-            .join(path.trim_start_matches('/'))
-            .map_err(|error| {
-                ProviderError::UrlNotAllowed(format!("invalid operation path: {error}"))
-            })?;
-        ensure_within_base(&self.base_url, &url)?;
+        let mut url = base.join(path.trim_start_matches('/')).map_err(|error| {
+            ProviderError::UrlNotAllowed(format!("invalid operation path: {error}"))
+        })?;
+        ensure_within_base(base, &url)?;
 
         let mut mapped_query = Vec::new();
         for (name, mapping) in &spec.query {
@@ -408,6 +409,7 @@ impl DeclarativeProvider {
     /// more with a new grant; no other failure is ever replayed.
     async fn dispatch<T: Serialize>(
         &self,
+        base: &Url,
         spec: &RequestSpec,
         request: &T,
         session: &Value,
@@ -416,7 +418,9 @@ impl DeclarativeProvider {
         let authorized = self.authorization.is_some();
         let mut retried = false;
         loop {
-            let (builder, token) = self.prepare_request(spec, request, session, mode).await?;
+            let (builder, token) = self
+                .prepare_request(base, spec, request, session, mode)
+                .await?;
             let response = builder
                 .send()
                 .await
@@ -507,7 +511,13 @@ impl DeclarativeProvider {
         session: &Value,
     ) -> Result<(HeaderMap, Vec<u8>), ProviderError> {
         let response = self
-            .dispatch(spec, request, session, RequestMode::Buffered)
+            .dispatch(
+                &self.base_url,
+                spec,
+                request,
+                session,
+                RequestMode::Buffered,
+            )
             .await?;
         let headers = response.headers().clone();
         let bytes = read_limited(response, self.response_limit_for(spec))
@@ -525,6 +535,7 @@ impl DeclarativeProvider {
     ) -> Result<ProviderEventStream, ProviderError> {
         let response = self
             .dispatch(
+                &self.base_url,
                 &operation.request,
                 &request,
                 &session,
@@ -679,6 +690,147 @@ impl ProviderPlugin for DeclarativeProvider {
             None
         }
     }
+
+    // An API-authorized provider has no credential of its own, so it has no account to read.
+    fn balance(&self) -> Option<&dyn BalanceProvider> {
+        (self.manifest.operations.balance.is_some() && self.authorization.is_none())
+            .then_some(self as _)
+    }
+}
+
+#[async_trait]
+impl BalanceProvider for DeclarativeProvider {
+    async fn balance(&self) -> Result<BalanceReport, ProviderError> {
+        let operation = self
+            .manifest
+            .operations
+            .balance
+            .as_ref()
+            .filter(|_| self.authorization.is_none())
+            .ok_or(ProviderError::UnsupportedCapability("balance"))?;
+        match self.read_balance(operation).await {
+            Err(ProviderError::HttpStatus {
+                status: 401 | 403, ..
+            }) if operation.on_refused.is_some() => {
+                let fallback = operation.on_refused.as_deref().unwrap_or(operation);
+                self.read_balance(fallback).await
+            }
+            result => result,
+        }
+    }
+}
+
+impl DeclarativeProvider {
+    async fn read_balance(
+        &self,
+        operation: &BalanceOperation,
+    ) -> Result<BalanceReport, ProviderError> {
+        let base = if operation.from_origin {
+            let mut origin = self.base_url.clone();
+            origin.set_path("/");
+            origin
+        } else {
+            self.base_url.clone()
+        };
+        let response = self
+            .dispatch(
+                &base,
+                &operation.request,
+                &Value::Null,
+                &Value::Null,
+                RequestMode::Buffered,
+            )
+            .await?;
+        let limit = operation
+            .request
+            .max_response_bytes
+            .unwrap_or(MAX_BALANCE_RESPONSE_BYTES)
+            .min(MAX_BALANCE_RESPONSE_BYTES);
+        let bytes = read_limited(response, limit).await?;
+        decode_balance(
+            &operation.response,
+            &bytes,
+            self.base_url.host_str().unwrap_or_default(),
+        )
+    }
+}
+
+fn decode_balance(
+    spec: &BalanceResponseSpec,
+    bytes: &[u8],
+    host: &str,
+) -> Result<BalanceReport, ProviderError> {
+    let root = decode_structured(spec.body_encoding, bytes)?;
+    let entries: Vec<&Value> = match spec.balances_pointer.as_deref() {
+        Some(pointer) => select_array(&root, Some(pointer), "balances")?
+            .iter()
+            .take(MAX_BALANCE_ENTRIES)
+            .collect(),
+        None => vec![&root],
+    };
+    let host_currency = spec.currency_by_host.get(&host.to_ascii_lowercase());
+    let balances = entries
+        .into_iter()
+        .map(|entry| {
+            let currency = match spec.currency_pointer.as_deref() {
+                Some(pointer) => select(entry, pointer)
+                    .and_then(Value::as_str)
+                    .map(|code| code.trim().to_ascii_uppercase())
+                    .filter(|code| crate::manifest::is_currency_code(code)),
+                None => None,
+            }
+            .or_else(|| host_currency.cloned())
+            .or_else(|| spec.currency.clone())
+            .ok_or_else(|| ProviderError::ResponseMapping("balance has no currency".into()))?;
+            let amount = |pointer: &Option<String>, label: &str| {
+                pointer
+                    .as_deref()
+                    .and_then(|pointer| select(entry, pointer))
+                    .and_then(amount_micros)
+                    .ok_or_else(|| {
+                        ProviderError::ResponseMapping(format!("balance {label} is not an amount"))
+                    })
+            };
+            let available_micros = if spec.available_pointer.is_some() {
+                amount(&spec.available_pointer, "available")?
+            } else {
+                amount(&spec.total_pointer, "total")?
+                    .checked_sub(amount(&spec.used_pointer, "used")?)
+                    .ok_or_else(|| ProviderError::ResponseMapping("balance overflow".into()))?
+            };
+            let granted_micros = spec
+                .granted_pointer
+                .as_deref()
+                .and_then(|pointer| select(entry, pointer))
+                .and_then(amount_micros);
+            Ok(AccountBalance {
+                currency,
+                available_micros,
+                granted_micros,
+            })
+        })
+        .collect::<Result<Vec<_>, ProviderError>>()?;
+    let can_use = match spec.can_use_pointer.as_deref() {
+        Some(pointer) => select(&root, pointer).and_then(Value::as_bool),
+        None if balances.is_empty() => None,
+        None => Some(balances.iter().any(|balance| balance.available_micros > 0)),
+    };
+    Ok(BalanceReport {
+        balances,
+        can_use,
+        top_up_url: spec.top_up_url.clone(),
+    })
+}
+
+// Providers send amounts as JSON numbers or decimal strings.
+fn amount_micros(value: &Value) -> Option<i64> {
+    let amount = match value {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    let scaled = (amount * 1_000_000.0).round();
+    (scaled.is_finite() && scaled.abs() < i64::MAX as f64).then_some(scaled as i64)
 }
 
 #[async_trait]

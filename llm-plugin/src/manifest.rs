@@ -113,6 +113,58 @@ pub struct ProviderOperations {
     pub image_edit: Option<ImageOperation>,
     #[serde(default)]
     pub list_models: Option<ModelListOperation>,
+    // Omitted when absent so stored configs stay readable by runtimes without this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<BalanceOperation>,
+}
+
+/// Reads the provider account's remaining balance or credit with the engine's own credential.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BalanceOperation {
+    #[serde(flatten)]
+    pub request: RequestSpec,
+    /// Resolves `path` from the base URL's origin instead of its path. The scheme, host and port
+    /// never change, so the credential goes only where every other operation already sends it.
+    #[serde(default)]
+    pub from_origin: bool,
+    pub response: BalanceResponseSpec,
+    /// Tried once when the provider refuses this request with 401 or 403, for credentials that
+    /// can read their own limit but not the account's balance.
+    #[serde(default)]
+    pub on_refused: Option<Box<BalanceOperation>>,
+}
+
+/// Maps a balance response. Entry pointers are relative to each item of `balancesPointer`, or to
+/// the whole response when it is absent; `canUsePointer` is relative to the response.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BalanceResponseSpec {
+    #[serde(default)]
+    pub body_encoding: StructuredBodyEncoding,
+    #[serde(default)]
+    pub balances_pointer: Option<String>,
+    #[serde(default)]
+    pub currency_pointer: Option<String>,
+    /// ISO 4217 code chosen by the effective base URL host, for accounts billed per platform.
+    #[serde(default)]
+    pub currency_by_host: BTreeMap<String, String>,
+    /// ISO 4217 code used when neither the response nor the host names one.
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub available_pointer: Option<String>,
+    /// With `usedPointer`, the available amount is total minus used.
+    #[serde(default)]
+    pub total_pointer: Option<String>,
+    #[serde(default)]
+    pub used_pointer: Option<String>,
+    #[serde(default)]
+    pub granted_pointer: Option<String>,
+    #[serde(default)]
+    pub can_use_pointer: Option<String>,
+    #[serde(default)]
+    pub top_up_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -703,6 +755,10 @@ impl ProviderManifestV1 {
             validate_image_operation(image)?;
         }
 
+        if let Some(balance) = &self.operations.balance {
+            validate_balance_operation(balance, &credential_ids, &self.mappings, 0)?;
+        }
+
         if let Some(models) = &self.operations.list_models {
             validate_pointer(&models.response.models_pointer)?;
             if models.response.id_pointer.is_none() && models.response.model_mapping.is_none() {
@@ -1143,6 +1199,98 @@ fn validate_usage_mapping(mapping: Option<&UsageMapping>) -> Result<(), Provider
         validate_pointer(pointer)?;
     }
     Ok(())
+}
+
+const MAX_BALANCE_FALLBACKS: usize = 1;
+
+fn validate_balance_operation(
+    operation: &BalanceOperation,
+    credential_ids: &BTreeSet<&str>,
+    mappings: &BTreeMap<String, MappingExpression>,
+    depth: usize,
+) -> Result<(), ProviderError> {
+    validate_request(&operation.request, credential_ids, mappings)?;
+    if operation.request.method != HttpMethod::Get || operation.request.body.is_some() {
+        return Err(ProviderError::InvalidManifest(
+            "balance must be a GET request without a body".to_string(),
+        ));
+    }
+    let response = &operation.response;
+    for pointer in [
+        &response.balances_pointer,
+        &response.currency_pointer,
+        &response.available_pointer,
+        &response.total_pointer,
+        &response.used_pointer,
+        &response.granted_pointer,
+        &response.can_use_pointer,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_pointer(pointer)?;
+    }
+    match (
+        &response.available_pointer,
+        &response.total_pointer,
+        &response.used_pointer,
+    ) {
+        (Some(_), None, None) | (None, Some(_), Some(_)) => {}
+        _ => {
+            return Err(ProviderError::InvalidManifest(
+                "balance response requires availablePointer, or totalPointer with usedPointer"
+                    .to_string(),
+            ));
+        }
+    }
+    if response.currency_pointer.is_none() && response.currency.is_none() {
+        return Err(ProviderError::InvalidManifest(
+            "balance response requires currencyPointer or currency".to_string(),
+        ));
+    }
+    for code in response
+        .currency
+        .iter()
+        .chain(response.currency_by_host.values())
+    {
+        if !is_currency_code(code) {
+            return Err(ProviderError::InvalidManifest(format!(
+                "balance currency must be an uppercase ISO 4217 code: {code}"
+            )));
+        }
+    }
+    if response
+        .currency_by_host
+        .keys()
+        .any(|host| host.is_empty() || host.bytes().any(|byte| byte.is_ascii_uppercase()))
+    {
+        return Err(ProviderError::InvalidManifest(
+            "balance currencyByHost keys must be lowercase host names".to_string(),
+        ));
+    }
+    if let Some(url) = &response.top_up_url {
+        let parsed = Url::parse(url).map_err(|error| {
+            ProviderError::InvalidManifest(format!("invalid balance topUpUrl: {error}"))
+        })?;
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            return Err(ProviderError::InvalidManifest(
+                "balance topUpUrl must be an absolute HTTPS URL".to_string(),
+            ));
+        }
+    }
+    if let Some(fallback) = &operation.on_refused {
+        if depth >= MAX_BALANCE_FALLBACKS {
+            return Err(ProviderError::InvalidManifest(format!(
+                "balance allows at most {MAX_BALANCE_FALLBACKS} onRefused fallback"
+            )));
+        }
+        validate_balance_operation(fallback, credential_ids, mappings, depth + 1)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn is_currency_code(code: &str) -> bool {
+    code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_uppercase())
 }
 
 fn validate_pointer(pointer: &str) -> Result<(), ProviderError> {

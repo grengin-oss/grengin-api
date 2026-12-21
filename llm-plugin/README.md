@@ -147,10 +147,48 @@ instead use a static `models` array. The main operations are:
 | `imageGeneration` | Prompt-to-image request and response extraction |
 | `imageEdit` | Image editing with multipart or another declared body encoding |
 | `listModels` | Remote provider model discovery |
+| `balance` | Optional: the account's remaining balance or credit |
 
 Operation paths are relative to `baseUrl`. Dynamic values such as
 `${request.model}` are percent-encoded, and normalized paths are checked so
 they cannot escape the configured base path.
+
+### Account balance
+
+`balance` has no capability flag; plugins without it are unaffected. It must be
+a `GET` with `bodyEncoding: none`. `fromOrigin: true` resolves `path` from the base URL's
+origin (same scheme, host and port) for providers whose account API sits
+outside the versioned path. `onRefused` is tried once when the provider answers
+401 or 403.
+
+```json
+"balance": {
+  "method": "GET",
+  "bodyEncoding": "none",
+  "path": "/user/balance",
+  "fromOrigin": true,
+  "headers": { "Authorization": { "secret": "api_key", "prefix": "Bearer " } },
+  "response": {
+    "balancesPointer": "/balance_infos",
+    "currencyPointer": "/currency",
+    "availablePointer": "/total_balance",
+    "grantedPointer": "/granted_balance",
+    "canUsePointer": "/is_available",
+    "topUpUrl": "https://platform.deepseek.com/top_up"
+  }
+}
+```
+
+Entry pointers are relative to each `balancesPointer` item, or to the whole
+response without one. Use `availablePointer`, or `totalPointer` with
+`usedPointer` (available = total − used). The currency comes from
+`currencyPointer`, then `currencyByHost` (keyed by the effective base URL
+host), then `currency`; codes are uppercase ISO 4217. Amounts may be JSON
+numbers or decimal strings and are reported in millionths of the unit. Without
+`canUsePointer`, an account can be used when any balance is above zero.
+
+Runtimes released before this operation reject manifests that contain it, so
+publish `balance` only to catalog packages served to runtimes that accept it.
 
 ## Build Provider Payloads
 

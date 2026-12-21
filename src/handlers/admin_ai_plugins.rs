@@ -269,7 +269,7 @@ pub async fn get_grengin_catalog(
     get,
     path = "/admin/ai-engines/{engine_key}/balance",
     tag = "admin",
-    description = "Available balance or credit of the AI engine's provider account, as the provider reports it. Supported for Grengin, DeepSeek, Kimi and OpenRouter on their official API hosts; other engines return status unsupported without any outbound call. Provider failures return status unavailable, not an error. Results are reused for up to 30 seconds and refreshed when the engine changes.",
+    description = "Available balance or credit of the AI engine's provider account, as the provider reports it. Supported for Grengin and for engines whose provider plugin declares the optional balance operation; other engines return status unsupported without any outbound call to the provider. Provider failures return status unavailable, not an error. Results are reused for up to 30 seconds and refreshed when the engine changes.",
     params(("engine_key" = String, Path, description = "AI engine key")),
     responses(
         (status = 200, body = AIEngineBalance),

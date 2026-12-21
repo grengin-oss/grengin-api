@@ -8,98 +8,21 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use reqwest::{StatusCode, Url};
-use serde::Deserialize;
-use serde_json::Value;
+use llm_plugin::{BalanceReport, ProviderError, ProviderManifestV1};
 use uuid::Uuid;
 
 use crate::{
-    auth::encryption::decrypt_key,
     dto::admin_ai::{AIEngineBalance, BalanceStatus, ProviderBalance},
     models::ai_engines,
     services::{
-        catalog_download::read_body_capped, grengin_engine::GrenginEngine,
-        grengin_grant::GrenginGrant, safe_egress::checked_short_call_builder,
+        grengin_engine::GrenginEngine,
+        grengin_grant::GrenginGrant,
+        provider_runtime::{build_provider, parse_manifest, plugin_config_for},
     },
     state::SharedState,
 };
 
 const BALANCE_TTL: Duration = Duration::from_secs(30);
-const MAX_BALANCE_BYTES: usize = 64 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KimiPlatform {
-    International,
-    China,
-}
-
-impl KimiPlatform {
-    fn host(self) -> &'static str {
-        match self {
-            Self::International => "api.moonshot.ai",
-            Self::China => "api.moonshot.cn",
-        }
-    }
-
-    // Keys from the two platforms are separate accounts billed in different currencies.
-    fn currency(self) -> &'static str {
-        match self {
-            Self::International => "USD",
-            Self::China => "CNY",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BalanceSource {
-    Grengin,
-    DeepSeek,
-    Kimi(KimiPlatform),
-    OpenRouter,
-}
-
-impl BalanceSource {
-    // Only the provider's own API host is asked: a proxy or gateway in base_url_override would
-    // not serve the account balance, and the key must not be sent anywhere chat would not send it.
-    fn for_engine(engine: &ai_engines::Model) -> Option<Self> {
-        if GrenginEngine::is_catalog(engine) {
-            return Some(Self::Grengin);
-        }
-        if engine.plugin_config.is_some() {
-            return None;
-        }
-        let host = match engine.base_url_override.as_deref() {
-            Some(base_url) => Some(https_host(base_url)?),
-            None => None,
-        };
-        let on = |official: &str| host.as_deref().is_none_or(|host| host == official);
-        match engine.engine_key.as_str() {
-            "deepseek" if on("api.deepseek.com") => Some(Self::DeepSeek),
-            "kimi" => match host.as_deref() {
-                None | Some("api.moonshot.ai") => Some(Self::Kimi(KimiPlatform::International)),
-                Some("api.moonshot.cn") => Some(Self::Kimi(KimiPlatform::China)),
-                Some(_) => None,
-            },
-            "openrouter" if on("openrouter.ai") => Some(Self::OpenRouter),
-            _ => None,
-        }
-    }
-
-    fn top_up_url(self) -> Option<&'static str> {
-        match self {
-            Self::DeepSeek => Some("https://platform.deepseek.com/top_up"),
-            Self::OpenRouter => Some("https://openrouter.ai/settings/credits"),
-            Self::Grengin | Self::Kimi(_) => None,
-        }
-    }
-}
-
-fn https_host(base_url: &str) -> Option<String> {
-    let url = Url::parse(base_url).ok()?;
-    (url.scheme() == "https" && url.port().is_none())
-        .then(|| url.host_str().map(str::to_ascii_lowercase))
-        .flatten()
-}
 
 struct CachedBalance {
     engine_updated_at: DateTime<Utc>,
@@ -135,58 +58,31 @@ fn remember(engine: &ai_engines::Model, balance: &AIEngineBalance) {
     );
 }
 
-#[derive(Debug, PartialEq)]
-struct Reading {
-    balances: Vec<ProviderBalance>,
-    can_use: Option<bool>,
-    top_up_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FetchFailure {
-    Rejected,
-    Transport,
-    Response,
-}
-
-impl FetchFailure {
-    fn class(self) -> &'static str {
-        match self {
-            Self::Rejected => "rejected",
-            Self::Transport => "transport",
-            Self::Response => "response",
+pub async fn engine_balance(state: &SharedState, engine: &ai_engines::Model) -> AIEngineBalance {
+    if !GrenginEngine::is_catalog(engine) {
+        let manifest = match plugin_config_for(&state.req_client, engine).await {
+            Ok(config) => parse_manifest(&config).ok(),
+            Err(_) => return outcome(engine, BalanceStatus::Unavailable, None),
+        };
+        if let Some(status) = precheck(manifest.as_ref(), engine) {
+            return outcome(engine, status, None);
         }
     }
-}
-
-pub async fn engine_balance(state: &SharedState, engine: &ai_engines::Model) -> AIEngineBalance {
-    let Some(source) = BalanceSource::for_engine(engine) else {
-        return outcome(engine, BalanceStatus::Unsupported, None);
-    };
     if let Some(balance) = cached(engine, Instant::now()) {
         return balance;
     }
-    let reading = match source {
-        BalanceSource::Grengin => grengin_balance().await,
-        _ => {
-            let Some(api_key) = engine
-                .api_key
-                .as_ref()
-                .and_then(|value| decrypt_key(&state.settings.auth.app_key, value).ok())
-                .filter(|key| !key.is_empty())
-            else {
-                return outcome(engine, BalanceStatus::MissingApiKey, None);
-            };
-            provider_balance(source, &api_key).await
-        }
+    let report = if GrenginEngine::is_catalog(engine) {
+        grengin_balance().await
+    } else {
+        plugin_balance(state, engine).await
     };
-    let balance = match reading {
-        Ok(reading) => outcome(engine, BalanceStatus::Available, Some(reading)),
-        Err(failure) => {
+    let balance = match report {
+        Ok(report) => outcome(engine, BalanceStatus::Available, Some(report)),
+        Err(error) => {
             eprintln!(
                 "balance for AI engine {} unavailable: {}",
                 engine.engine_key,
-                failure.class()
+                failure_class(&error)
             );
             outcome(engine, BalanceStatus::Unavailable, None)
         }
@@ -195,38 +91,42 @@ pub async fn engine_balance(state: &SharedState, engine: &ai_engines::Model) -> 
     balance
 }
 
-fn outcome(
+// Decides without any outbound call whether the engine's plugin can be asked at all.
+fn precheck(
+    manifest: Option<&ProviderManifestV1>,
     engine: &ai_engines::Model,
-    status: BalanceStatus,
-    reading: Option<Reading>,
-) -> AIEngineBalance {
-    let reading = reading.unwrap_or(Reading {
-        balances: Vec::new(),
-        can_use: None,
-        top_up_url: None,
-    });
-    AIEngineBalance {
-        engine_key: engine.engine_key.clone(),
-        status,
-        balances: reading.balances,
-        can_use: reading.can_use,
-        top_up_url: reading.top_up_url,
-        checked_at: Utc::now(),
-    }
+) -> Option<BalanceStatus> {
+    let Some(manifest) = manifest.filter(|manifest| manifest.operations.balance.is_some()) else {
+        return Some(BalanceStatus::Unsupported);
+    };
+    let needs_key = manifest
+        .credentials
+        .iter()
+        .any(|credential| credential.required);
+    (needs_key && engine.api_key.is_none()).then_some(BalanceStatus::MissingApiKey)
 }
 
-async fn grengin_balance() -> Result<Reading, FetchFailure> {
-    let workspace = GrenginGrant::configured()
-        .map_err(|_| FetchFailure::Rejected)?
-        .workspace()
+async fn plugin_balance(
+    state: &SharedState,
+    engine: &ai_engines::Model,
+) -> Result<BalanceReport, ProviderError> {
+    let provider = build_provider(state, engine)
         .await
-        .map_err(|_| FetchFailure::Transport)?;
+        .map_err(|_| ProviderError::Configuration("provider could not be loaded".into()))?;
+    let balance = provider
+        .balance()
+        .ok_or(ProviderError::UnsupportedCapability("balance"))?;
+    balance.balance().await
+}
+
+async fn grengin_balance() -> Result<BalanceReport, ProviderError> {
+    let workspace = GrenginGrant::configured()?.workspace().await?;
     let available = workspace
         .available_microdollars
         .or(workspace.balance_microdollars)
-        .ok_or(FetchFailure::Response)?;
-    Ok(Reading {
-        balances: vec![ProviderBalance {
+        .ok_or_else(|| ProviderError::ResponseMapping("Grengin reported no balance".into()))?;
+    Ok(BalanceReport {
+        balances: vec![llm_plugin::AccountBalance {
             currency: "USD".to_string(),
             available_micros: available,
             granted_micros: None,
@@ -236,146 +136,47 @@ async fn grengin_balance() -> Result<Reading, FetchFailure> {
     })
 }
 
-async fn provider_balance(source: BalanceSource, api_key: &str) -> Result<Reading, FetchFailure> {
-    let client = checked_short_call_builder()
-        .build()
-        .map_err(|_| FetchFailure::Transport)?;
-    let reading = match source {
-        BalanceSource::DeepSeek => {
-            deepseek_reading(&get(&client, "https://api.deepseek.com/user/balance", api_key).await?)
-        }
-        BalanceSource::Kimi(platform) => {
-            let url = format!("https://{}/v1/users/me/balance", platform.host());
-            kimi_reading(&get(&client, &url, api_key).await?, platform)
-        }
-        BalanceSource::OpenRouter => {
-            match get(&client, "https://openrouter.ai/api/v1/credits", api_key).await {
-                Ok(body) => openrouter_credits_reading(&body),
-                // Organization accounts answer /credits only to management keys; the key's own
-                // remaining limit is the next best answer.
-                Err(FetchFailure::Rejected) => openrouter_key_reading(
-                    &get(&client, "https://openrouter.ai/api/v1/key", api_key).await?,
-                ),
-                Err(failure) => return Err(failure),
-            }
-        }
-        BalanceSource::Grengin => return Err(FetchFailure::Response),
+fn failure_class(error: &ProviderError) -> &'static str {
+    match error.underlying() {
+        ProviderError::HttpStatus {
+            status: 401 | 403, ..
+        } => "rejected",
+        ProviderError::HttpStatus { .. }
+        | ProviderError::Transport(_)
+        | ProviderError::QuotaExhausted
+        | ProviderError::PaymentRequired => "transport",
+        ProviderError::ResponseMapping(_)
+        | ProviderError::ResponseTooLarge
+        | ProviderError::PayloadMapping(_) => "response",
+        _ => "configuration",
     }
-    .ok_or(FetchFailure::Response)?;
-    Ok(Reading {
-        top_up_url: source.top_up_url().map(str::to_string),
-        ..reading
-    })
 }
 
-async fn get(client: &reqwest::Client, url: &str, api_key: &str) -> Result<Value, FetchFailure> {
-    let response = client
-        .get(url)
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .map_err(|_| FetchFailure::Transport)?;
-    match response.status() {
-        status if status.is_success() => {}
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(FetchFailure::Rejected),
-        _ => return Err(FetchFailure::Transport),
-    }
-    let bytes = read_body_capped(response, MAX_BALANCE_BYTES)
-        .await
-        .map_err(|_| FetchFailure::Transport)?;
-    serde_json::from_slice(&bytes).map_err(|_| FetchFailure::Response)
-}
-
-// Providers send amounts as JSON numbers or decimal strings.
-fn micros(value: &Value) -> Option<i64> {
-    let amount = match value {
-        Value::Number(number) => number.as_f64()?,
-        Value::String(text) => text.trim().parse::<f64>().ok()?,
-        _ => return None,
-    };
-    let scaled = (amount * 1_000_000.0).round();
-    (scaled.is_finite() && scaled.abs() < i64::MAX as f64).then_some(scaled as i64)
-}
-
-fn currency(value: &Value) -> Option<String> {
-    let code = value.as_str()?.trim();
-    (code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))
-        .then(|| code.to_ascii_uppercase())
-}
-
-fn deepseek_reading(body: &Value) -> Option<Reading> {
-    #[derive(Deserialize)]
-    struct Document {
-        is_available: Option<bool>,
-        balance_infos: Vec<Value>,
-    }
-    let document = Document::deserialize(body).ok()?;
-    let balances = document
-        .balance_infos
-        .iter()
-        .map(|info| {
-            Some(ProviderBalance {
-                currency: currency(info.get("currency")?)?,
-                available_micros: micros(info.get("total_balance")?)?,
-                granted_micros: info.get("granted_balance").and_then(micros),
+fn outcome(
+    engine: &ai_engines::Model,
+    status: BalanceStatus,
+    report: Option<BalanceReport>,
+) -> AIEngineBalance {
+    let report = report.unwrap_or(BalanceReport {
+        balances: Vec::new(),
+        can_use: None,
+        top_up_url: None,
+    });
+    AIEngineBalance {
+        engine_key: engine.engine_key.clone(),
+        status,
+        balances: report
+            .balances
+            .into_iter()
+            .map(|balance| ProviderBalance {
+                currency: balance.currency,
+                available_micros: balance.available_micros,
+                granted_micros: balance.granted_micros,
             })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Reading {
-        balances,
-        can_use: document.is_available,
-        top_up_url: None,
-    })
-}
-
-fn kimi_reading(body: &Value, platform: KimiPlatform) -> Option<Reading> {
-    if body
-        .get("code")
-        .and_then(Value::as_i64)
-        .is_some_and(|code| code != 0)
-    {
-        return None;
-    }
-    let data = body.get("data")?;
-    let available = micros(data.get("available_balance")?)?;
-    Some(Reading {
-        balances: vec![ProviderBalance {
-            currency: platform.currency().to_string(),
-            available_micros: available,
-            granted_micros: data.get("voucher_balance").and_then(micros),
-        }],
-        can_use: Some(available > 0),
-        top_up_url: None,
-    })
-}
-
-fn openrouter_credits_reading(body: &Value) -> Option<Reading> {
-    let data = body.get("data")?;
-    let available =
-        micros(data.get("total_credits")?)?.checked_sub(micros(data.get("total_usage")?)?)?;
-    let granted = match (data.get("grant_credits"), data.get("grant_usage")) {
-        (Some(credits), Some(usage)) => micros(credits)?.checked_sub(micros(usage)?),
-        _ => None,
-    };
-    Some(usd_reading(available, granted))
-}
-
-// A null limit_remaining means the key has no limit of its own, which says nothing about
-// the account's credits.
-fn openrouter_key_reading(body: &Value) -> Option<Reading> {
-    let remaining = micros(body.get("data")?.get("limit_remaining")?)?;
-    Some(usd_reading(remaining, None))
-}
-
-fn usd_reading(available: i64, granted: Option<i64>) -> Reading {
-    Reading {
-        balances: vec![ProviderBalance {
-            currency: "USD".to_string(),
-            available_micros: available,
-            granted_micros: granted,
-        }],
-        can_use: Some(available > 0),
-        top_up_url: None,
+            .collect(),
+        can_use: report.can_use,
+        top_up_url: report.top_up_url,
+        checked_at: Utc::now(),
     }
 }
 
@@ -385,7 +186,7 @@ mod tests {
 
     use super::*;
 
-    fn engine(key: &str, base_url_override: Option<&str>) -> ai_engines::Model {
+    fn engine(key: &str) -> ai_engines::Model {
         let now = Utc::now();
         ai_engines::Model {
             id: Uuid::new_v4(),
@@ -398,142 +199,58 @@ mod tests {
             default_model: String::new(),
             default_image_gen_model: None,
             plugin_config: None,
-            base_url_override: base_url_override.map(str::to_string),
+            base_url_override: None,
             api_key_validated_at: None,
             created_at: now,
             updated_at: now,
         }
     }
 
-    #[test]
-    fn only_official_hosts_of_supported_catalog_engines_are_asked() {
-        let source = |key, url| BalanceSource::for_engine(&engine(key, url));
-        assert_eq!(source("deepseek", None), Some(BalanceSource::DeepSeek));
-        assert_eq!(
-            source("deepseek", Some("https://api.deepseek.com/v1/")),
-            Some(BalanceSource::DeepSeek)
-        );
-        assert_eq!(
-            source("deepseek", Some("https://proxy.example.com/v1/")),
-            None
-        );
-        assert_eq!(
-            source("deepseek", Some("http://api.deepseek.com/v1/")),
-            None
-        );
-        assert_eq!(
-            source("deepseek", Some("https://api.deepseek.com:8443/")),
-            None
-        );
-        assert_eq!(
-            source("kimi", None),
-            Some(BalanceSource::Kimi(KimiPlatform::International))
-        );
-        assert_eq!(
-            source("kimi", Some("https://api.moonshot.cn/v1/")),
-            Some(BalanceSource::Kimi(KimiPlatform::China))
-        );
-        assert_eq!(source("openrouter", None), Some(BalanceSource::OpenRouter));
-        assert_eq!(source("openai", None), None);
-        assert_eq!(source("glm", None), None);
-        assert_eq!(source("grengin", None), Some(BalanceSource::Grengin));
-
-        let mut custom = engine("deepseek", None);
-        custom.plugin_config = Some(json!({}));
-        assert_eq!(BalanceSource::for_engine(&custom), None);
-        let mut keyed_grengin = engine("grengin", None);
-        keyed_grengin.api_key = Some("encrypted".to_string());
-        assert_eq!(BalanceSource::for_engine(&keyed_grengin), None);
+    fn manifest(balance: Option<serde_json::Value>) -> ProviderManifestV1 {
+        let mut operations = json!({});
+        if let Some(balance) = balance {
+            operations["balance"] = balance;
+        }
+        let value = json!({
+            "manifestVersion": "1.0",
+            "id": "deepseek",
+            "version": "1.0",
+            "name": "DeepSeek",
+            "baseUrl": "https://api.deepseek.com/v1/",
+            "credentials": [{"id": "api_key", "type": "secret", "required": true}],
+            "capabilities": {},
+            "operations": operations
+        });
+        ProviderManifestV1::from_json(&serde_json::to_vec(&value).unwrap()).unwrap()
     }
 
     #[test]
-    fn amounts_become_micros_from_numbers_and_strings() {
-        assert_eq!(micros(&json!("110.00")), Some(110_000_000));
-        assert_eq!(micros(&json!(74.5)), Some(74_500_000));
-        assert_eq!(micros(&json!(" 0.000001 ")), Some(1));
-        assert_eq!(micros(&json!(-1.25)), Some(-1_250_000));
-        assert_eq!(micros(&json!("ten")), None);
-        assert_eq!(micros(&json!(null)), None);
-        assert_eq!(micros(&json!(1e300)), None);
-    }
-
-    #[test]
-    fn deepseek_reports_every_currency() {
-        let reading = deepseek_reading(&json!({
-            "is_available": true,
-            "balance_infos": [
-                {"currency": "CNY", "total_balance": "110.00", "granted_balance": "10.00", "topped_up_balance": "100.00"},
-                {"currency": "USD", "total_balance": 3.5, "granted_balance": "0.00", "topped_up_balance": "3.50"}
-            ]
-        }))
-        .unwrap();
-        assert_eq!(reading.can_use, Some(true));
+    fn only_plugins_that_declare_balance_are_asked() {
+        let mut row = engine("deepseek");
         assert_eq!(
-            reading.balances,
-            vec![
-                ProviderBalance {
-                    currency: "CNY".into(),
-                    available_micros: 110_000_000,
-                    granted_micros: Some(10_000_000)
-                },
-                ProviderBalance {
-                    currency: "USD".into(),
-                    available_micros: 3_500_000,
-                    granted_micros: Some(0)
-                },
-            ]
+            precheck(Some(&manifest(None)), &row),
+            Some(BalanceStatus::Unsupported)
         );
-        assert!(deepseek_reading(&json!({"balance_infos": [{"currency": "CNY"}]})).is_none());
-    }
-
-    #[test]
-    fn kimi_currency_follows_the_platform() {
-        let body = json!({"code": 0, "data": {"available_balance": 49.58, "voucher_balance": 46.58, "cash_balance": 3.0}, "status": true});
-        let reading = kimi_reading(&body, KimiPlatform::China).unwrap();
-        assert_eq!(reading.balances[0].currency, "CNY");
-        assert_eq!(reading.balances[0].available_micros, 49_580_000);
-        assert_eq!(reading.balances[0].granted_micros, Some(46_580_000));
-        assert_eq!(reading.can_use, Some(true));
-        let international = kimi_reading(&body, KimiPlatform::International).unwrap();
-        assert_eq!(international.balances[0].currency, "USD");
-        assert!(
-            kimi_reading(
-                &json!({"code": 5, "data": {"available_balance": 1}}),
-                KimiPlatform::China
-            )
-            .is_none()
-        );
-        let empty = json!({"code": 0, "data": {"available_balance": 0}});
+        assert_eq!(precheck(None, &row), Some(BalanceStatus::Unsupported));
+        let declared = manifest(Some(json!({
+            "method": "GET",
+            "bodyEncoding": "none",
+            "path": "/user/balance",
+            "fromOrigin": true,
+            "headers": {"Authorization": {"secret": "api_key", "prefix": "Bearer "}},
+            "response": {"currency": "CNY", "availablePointer": "/total"}
+        })));
         assert_eq!(
-            kimi_reading(&empty, KimiPlatform::China).unwrap().can_use,
-            Some(false)
+            precheck(Some(&declared), &row),
+            Some(BalanceStatus::MissingApiKey)
         );
-    }
-
-    #[test]
-    fn openrouter_balance_is_credits_minus_usage() {
-        let reading = openrouter_credits_reading(
-            &json!({"data": {"total_credits": 100.5, "total_usage": 25.75}}),
-        )
-        .unwrap();
-        assert_eq!(reading.balances[0].available_micros, 74_750_000);
-        assert_eq!(reading.balances[0].granted_micros, None);
-        let granted = openrouter_credits_reading(&json!({"data": {"total_credits": 10, "total_usage": 2, "grant_credits": 5, "grant_usage": 1.5}})).unwrap();
-        assert_eq!(granted.balances[0].granted_micros, Some(3_500_000));
-        let key = openrouter_key_reading(
-            &json!({"data": {"limit": 100, "limit_remaining": 74.5, "usage": 25.5}}),
-        )
-        .unwrap();
-        assert_eq!(key.balances[0].available_micros, 74_500_000);
-        assert!(
-            openrouter_key_reading(&json!({"data": {"limit": null, "limit_remaining": null}}))
-                .is_none()
-        );
+        row.api_key = Some("encrypted".to_string());
+        assert_eq!(precheck(Some(&declared), &row), None);
     }
 
     #[test]
     fn a_changed_engine_misses_the_cache() {
-        let mut row = engine("deepseek", None);
+        let mut row = engine("deepseek");
         let balance = outcome(&row, BalanceStatus::Unavailable, None);
         remember(&row, &balance);
         assert!(cached(&row, Instant::now()).is_some());
