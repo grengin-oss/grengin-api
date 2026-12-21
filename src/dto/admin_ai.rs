@@ -386,3 +386,35 @@ mod tests {
         assert!(value.get("errorClass").is_none());
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BalanceStatus {
+    Available,
+    Unsupported,
+    MissingApiKey,
+    Unavailable,
+}
+
+/// One currency's balance. Amounts are millionths of the currency unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ProviderBalance {
+    pub currency: String,
+    pub available_micros: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub granted_micros: Option<i64>,
+}
+
+/// The provider account's balance as reported by the provider. `balances` is empty unless
+/// `status` is `available`; unknown values are null, never zero.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AIEngineBalance {
+    pub engine_key: String,
+    pub status: BalanceStatus,
+    pub balances: Vec<ProviderBalance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_use: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_up_url: Option<String>,
+    pub checked_at: DateTime<Utc>,
+}

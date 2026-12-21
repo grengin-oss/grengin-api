@@ -16,8 +16,9 @@ use crate::{
         error::{AuthError, Error},
     },
     dto::admin_ai::{
-        AIEngineConnectionTest, AIEngineCreate, AIEngineDetail, AIEnginePluginValidationRequest,
-        AIEnginePluginValidationResponse, GrenginCatalog, GrenginStatus, PluginModel,
+        AIEngineBalance, AIEngineConnectionTest, AIEngineCreate, AIEngineDetail,
+        AIEnginePluginValidationRequest, AIEnginePluginValidationResponse, GrenginCatalog,
+        GrenginStatus, PluginModel,
     },
     models::ai_engines,
     services::{
@@ -29,6 +30,7 @@ use crate::{
             catalog as grengin_catalog, delete_engine as delete_grengin_engine,
             status as grengin_status,
         },
+        provider_balance::engine_balance,
         provider_runtime::{compile_provider, parse_manifest, unregister_provider},
     },
     state::SharedState,
@@ -260,5 +262,37 @@ pub async fn get_grengin_catalog(
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(grengin_catalog(&state).await?),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/ai-engines/{engine_key}/balance",
+    tag = "admin",
+    description = "Available balance or credit of the AI engine's provider account, as the provider reports it. Supported for Grengin, DeepSeek, Kimi and OpenRouter on their official API hosts; other engines return status unsupported without any outbound call. Provider failures return status unavailable, not an error. Results are reused for up to 30 seconds and refreshed when the engine changes.",
+    params(("engine_key" = String, Path, description = "AI engine key")),
+    responses(
+        (status = 200, body = AIEngineBalance),
+        (status = 401, body = Error),
+        (status = 403, body = Error),
+        (status = 404, body = Error)
+    )
+)]
+pub async fn get_ai_engine_balance(
+    claims: Claims,
+    State(state): State<SharedState>,
+    Path(engine_key): Path<String>,
+) -> Result<
+    (
+        [(header::HeaderName, &'static str); 1],
+        Json<AIEngineBalance>,
+    ),
+    AuthError,
+> {
+    ensure_view(&claims, &state).await?;
+    let engine = find_engine(&state, &engine_key).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(engine_balance(&state, &engine).await),
     ))
 }
