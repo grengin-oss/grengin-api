@@ -17,6 +17,14 @@ pub mod services {
     pub use super::safe_egress;
 }
 
+pub mod error {
+    // Only the variant safe_egress returns is a fixture.
+    #[derive(Debug)]
+    pub enum AppError {
+        ServiceTemporarilyUnavailable,
+    }
+}
+
 pub mod models {
     pub mod mcp_servers {
         // Only the DB transport enum is a fixture; OAuth, sessions, HTTP and config use real code.
