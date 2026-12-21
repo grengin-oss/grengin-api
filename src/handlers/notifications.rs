@@ -25,8 +25,8 @@ use crate::{
     error::AppError,
     models::notifications,
     services::{
-        chat_share_notifications::{Delivery, delivery, visible_condition},
-        notifications::to_notification_dto,
+        chat_share_notifications::visible_condition,
+        notifications::{to_notification_dto, user_notification_stream},
     },
     state::SharedState,
 };
@@ -144,28 +144,5 @@ pub async fn stream_my_notifications(
     claims: Claims,
     State(state): State<SharedState>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, AppError> {
-    let mut rx = state.notification_hub.subscribe();
-    let user_id = claims.user_id;
-
-    let sse_stream = async_stream::try_stream! {
-        loop {
-            match rx.recv().await {
-                Ok(event) => match delivery(&state, &event, user_id).await {
-                    Delivery::Send => {
-                        let data = serde_json::to_string(&event.notification)
-                            .unwrap_or_else(|_| "{}".to_string());
-                        yield Event::default().event("notification").data(data);
-                    }
-                    Delivery::Skip => continue,
-                    Delivery::Close => break,
-                },
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-
-    Ok(Sse::new(sse_stream).keep_alive(KeepAlive::new()))
+    Ok(Sse::new(user_notification_stream(state, claims.user_id)).keep_alive(KeepAlive::new()))
 }
