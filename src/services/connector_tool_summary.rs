@@ -10,8 +10,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     dto::chat_stream::{
-        ChatStreamToolCall, ChatToolKind, ConnectorCallSummary, ConnectorResultSummary, ToolApp,
-        ToolCallState, ToolDetails,
+        ChatStreamToolCall, ChatStreamToolResult, ChatToolKind, ConnectorCallSummary,
+        ConnectorResultSummary, ToolApp, ToolCallState, ToolDetails,
     },
     services::{mcp_client::McpClientError, mcp_tools::McpToolDescriptor},
 };
@@ -39,6 +39,9 @@ const ERRORS: [(&str, &str); 10] = [
 const UNKNOWN_CONNECTOR: &str = "Connector";
 // Stored only, never sent: marks a call the provider's own search made, as told by stream origin.
 const NATIVE_SEARCH_MARK: &str = "native_web_search";
+// Stored only, never sent: marks a call or result of Grengin's own code sandbox, which history keeps
+// in full. Only the server writes stored tool entries, so the mark can't be forged by a connector.
+const CODE_RUN_MARK: &str = "grengin_code_run";
 // Server-side search tools as the providers and the stream name them.
 const NATIVE_WEB_SEARCH: [&str; 6] = [
     "web_search",
@@ -116,10 +119,23 @@ const ENVELOPE_KEYS: [&str; 6] = [
 
 pub fn stored_tool_call(call: &ChatStreamToolCall) -> Value {
     let mut value = serde_json::to_value(call).unwrap_or_else(|_| Value::Object(Map::new()));
-    if matches!(call.kind, Some(ChatToolKind::WebSearch))
+    let mark = match call.kind {
+        Some(ChatToolKind::WebSearch) => Some(NATIVE_SEARCH_MARK),
+        Some(ChatToolKind::Code) => Some(CODE_RUN_MARK),
+        _ => None,
+    };
+    if let (Some(mark), Some(object)) = (mark, value.as_object_mut()) {
+        object.insert(mark.into(), Value::Bool(true));
+    }
+    value
+}
+
+pub fn stored_tool_result(result: &ChatStreamToolResult) -> Value {
+    let mut value = serde_json::to_value(result).unwrap_or_else(|_| Value::Object(Map::new()));
+    if matches!(result.kind, Some(ChatToolKind::Code))
         && let Some(object) = value.as_object_mut()
     {
-        object.insert(NATIVE_SEARCH_MARK.into(), Value::Bool(true));
+        object.insert(CODE_RUN_MARK.into(), Value::Bool(true));
     }
     value
 }
@@ -195,6 +211,17 @@ pub fn connector_call_summary(
     arguments: Option<&Value>,
 ) -> ConnectorCallSummary {
     match descriptor {
+        Some(tool) if tool.builtin.is_some() => ConnectorCallSummary {
+            connector: tool.server_name.clone(),
+            action: tool
+                .title
+                .clone()
+                .unwrap_or_else(|| humanize(&tool.original_name)),
+            target: arguments
+                .and_then(|args| args.get("purpose"))
+                .and_then(Value::as_str)
+                .map(|purpose| clip(purpose, MAX_TARGET_CHARS)),
+        },
         Some(tool) => call_summary(&tool.server_name, &tool.original_name, arguments),
         None => call_summary(UNKNOWN_CONNECTOR, &tool_label(called_name), arguments),
     }
@@ -273,7 +300,7 @@ fn redact_result(
     result: &mut Map<String, Value>,
     connectors: &mut HashMap<String, (String, String)>,
 ) {
-    if is_web_search(result) {
+    if result.remove(CODE_RUN_MARK) == Some(Value::Bool(true)) || is_web_search(result) {
         return;
     }
     let mcp = result
@@ -307,6 +334,9 @@ fn redact_call(
     connectors: &HashMap<String, (String, String)>,
     searched: &HashSet<String>,
 ) {
+    if call.remove(CODE_RUN_MARK) == Some(Value::Bool(true)) {
+        return;
+    }
     let marked = call.remove(NATIVE_SEARCH_MARK) == Some(Value::Bool(true));
     let id = text_field(call, "tool_id");
     // A result recorded for a connector identifies its call, whatever name the call carries.
@@ -377,6 +407,11 @@ fn tool_label(name: &str) -> String {
         }
     }
     name.to_string()
+}
+
+/// A summary whose text the server wrote itself, so it needs no sanitizing.
+pub fn fixed_summary(text: String) -> ConnectorResultSummary {
+    summary(text)
 }
 
 fn summary(text: String) -> ConnectorResultSummary {
@@ -618,6 +653,7 @@ mod tests {
             idempotent_hint: None,
             open_world_hint: None,
             permission: crate::models::mcp_access_policies::McpPermission::ReadOnly,
+            builtin: None,
         }
     }
 
@@ -1122,5 +1158,51 @@ mod tests {
         assert_eq!(summary.text, "Done");
         let thread = json!({"messages": [message, {"subject": " ", "name": "Draft"}]});
         assert_eq!(result_summary(&thread, false).items, ["Draft"]);
+    }
+
+    #[test]
+    fn code_runs_keep_their_details_in_history_and_connectors_stay_redacted() {
+        let call = ChatStreamToolCall {
+            tool_name: "run_js".into(),
+            tool_id: Some("c1".into()),
+            kind: Some(ChatToolKind::Code),
+            input: Some(crate::dto::chat_stream::ChatStreamToolInput::Json {
+                value: json!({"code": "export default 1", "purpose": "Add"}),
+            }),
+            ..Default::default()
+        };
+        let result = ChatStreamToolResult {
+            tool_name: Some("run_js".into()),
+            tool_id: Some("c1".into()),
+            kind: Some(ChatToolKind::Code),
+            status: Some("success".into()),
+            output: Some(json!({"result": 1})),
+            ..Default::default()
+        };
+        let connector_call = json!({"tool_name": "jira__search", "tool_id": "c2", "kind": "other",
+            "input": {"jql": "secret"}});
+        let connector_result = json!({"tool_name": "jira__search", "tool_id": "c2", "status": "success",
+            "output": {"issues": [{"key": "ENG-1", "summary": "secret"}]}});
+        let (calls, results) = redact_history(
+            vec![stored_tool_call(&call), connector_call],
+            vec![stored_tool_result(&result), connector_result],
+        );
+        assert_eq!(calls[0]["input"]["value"]["code"], "export default 1");
+        assert_eq!(calls[0]["kind"], "code");
+        assert!(calls[0].get(CODE_RUN_MARK).is_none());
+        assert_eq!(results[0]["output"]["result"], 1);
+        assert!(results[0].get(CODE_RUN_MARK).is_none());
+        assert!(calls[1].get("input").is_none());
+        assert!(results[1].get("output").is_none());
+        assert_eq!(results[1]["kind"], "other");
+    }
+
+    #[test]
+    fn a_code_kind_without_the_stored_mark_is_still_redacted() {
+        let forged = json!({"tool_name": "run_js", "tool_id": "c3", "kind": "code", "status": "success",
+            "output": {"secret": "x"}});
+        let (_, results) = redact_history(Vec::new(), vec![forged]);
+        assert!(results[0].get("output").is_none());
+        assert_eq!(results[0]["kind"], "other");
     }
 }

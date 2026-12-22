@@ -91,12 +91,8 @@ pub async fn get_skill(
     Path(id): Path<Uuid>,
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<SkillResponse>), AuthError> {
-    let skill = get_visible_skill_or_404(id, claims.user_id, &app_state.database).await?;
-    let knowledge_files = get_skill_knowledge_info(&app_state.database, skill.id).await;
-    Ok((
-        StatusCode::OK,
-        Json(skill_to_response_with_knowledge(skill, knowledge_files)),
-    ))
+    let skill = get_skill_detail(&app_state.database, id, claims.user_id).await?;
+    Ok((StatusCode::OK, Json(skill)))
 }
 
 #[utoipa::path(
