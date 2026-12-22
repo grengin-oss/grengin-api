@@ -33,12 +33,14 @@ COPY Cargo.* ./
 COPY llm-plugin/Cargo.toml llm-plugin/Cargo.toml
 COPY connector-plugin/Cargo.toml connector-plugin/Cargo.toml
 COPY migration/Cargo.toml migration/Cargo.toml
+COPY js-sandbox/Cargo.toml js-sandbox/Cargo.toml
 # create empty src trees so cargo can resolve features without invalidating cache
-RUN mkdir -p src llm-plugin/src connector-plugin/src migration/src \
+RUN mkdir -p src llm-plugin/src connector-plugin/src migration/src js-sandbox/src \
  && echo "fn main(){}" > src/main.rs \
  && echo "" > llm-plugin/src/lib.rs \
  && echo "" > connector-plugin/src/lib.rs \
- && echo "" > migration/src/lib.rs
+ && echo "" > migration/src/lib.rs \
+ && echo "" > js-sandbox/src/lib.rs
 RUN cargo fetch --locked
 RUN RUST_TARGET="$(cat /tmp/grengin-rust-target)" \
  && cargo build --release --locked --target "$RUST_TARGET" -p grengin-api -j "$CARGO_BUILD_JOBS"
@@ -51,7 +53,8 @@ COPY src ./src
 COPY llm-plugin ./llm-plugin
 COPY connector-plugin ./connector-plugin
 COPY migration ./migration
-RUN touch src/main.rs llm-plugin/src/lib.rs connector-plugin/src/lib.rs migration/src/lib.rs
+COPY js-sandbox ./js-sandbox
+RUN touch src/main.rs llm-plugin/src/lib.rs connector-plugin/src/lib.rs migration/src/lib.rs js-sandbox/src/lib.rs
 
 # build (dynamically linked against glibc; everything else, including OpenSSL, is static)
 RUN RUST_TARGET="$(cat /tmp/grengin-rust-target)" \

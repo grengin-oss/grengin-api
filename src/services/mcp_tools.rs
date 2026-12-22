@@ -77,6 +77,8 @@ pub struct McpToolDescriptor {
     pub idempotent_hint: Option<bool>,
     pub open_world_hint: Option<bool>,
     pub permission: mcp_access_policies::McpPermission,
+    // Set for Grengin's own tools, which run in-process instead of on an MCP server.
+    pub builtin: Option<crate::services::builtin_tools::BuiltinTool>,
 }
 
 /// Expose a request-local tool name without disclosing the workspace's server IDs.
@@ -642,6 +644,7 @@ pub async fn load_mcp_tools(
             idempotent_hint: tool.idempotent_hint,
             open_world_hint: tool.open_world_hint,
             permission: tool_access.permission,
+            builtin: None,
         };
 
         lookup.insert(openai_name, descriptor);

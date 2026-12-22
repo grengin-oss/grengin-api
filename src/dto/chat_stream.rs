@@ -185,6 +185,95 @@ pub struct ChatStreamToolResult {
     pub duration_ms: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_run: Option<CodeRunDetails>,
+}
+
+// Everything a code step shows for inspection: unlike connector output, this is our own sandbox's
+// run of model-written code, so it is kept in full (within the sandbox caps).
+#[derive(Serialize, ToSchema)]
+pub struct CodeRunDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    pub outcome: CodeRunOutcome,
+    pub packages: Vec<CodePackage>,
+    pub logs: Vec<CodeLogLine>,
+    pub logs_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<CodeRunError>,
+    pub files: Vec<GeneratedFile>,
+    pub stats: CodeRunStats,
+    pub limits: CodeRunLimits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeRunOutcome {
+    Ok,
+    ScriptError,
+    TimedOut,
+    OutOfMemory,
+    LimitExceeded,
+    PackageRefused,
+    Crashed,
+    Unavailable,
+    InvalidInput,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CodePackage {
+    pub url: String,
+    pub sha256: String,
+    pub bytes: usize,
+    pub cached: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CodeLogLine {
+    pub level: String,
+    pub text: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CodeRunError {
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+pub struct GeneratedFile {
+    pub file_id: Uuid,
+    pub name: String,
+    pub content_type: String,
+    pub size: usize,
+    /// The run rewrote a file an earlier run in the same reply had written; the id is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub updated: bool,
+}
+
+#[derive(Default, Serialize, ToSchema)]
+pub struct CodeRunStats {
+    pub wall_ms: u64,
+    pub run_ms: u64,
+    pub memory_used_bytes: u64,
+    pub modules: usize,
+    pub module_bytes: usize,
+    pub timers_fired: usize,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CodeRunLimits {
+    pub wall_ms: u64,
+    pub cpu_ms: u64,
+    pub memory_bytes: usize,
+    pub max_files: usize,
+    pub max_file_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
@@ -271,6 +360,7 @@ pub struct ChatStreamPayload {
 #[serde(rename_all = "snake_case")]
 pub enum ChatToolKind {
     WebSearch,
+    Code,
     Other,
 }
 

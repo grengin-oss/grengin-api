@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::services::skill_access::visible_skills_condition;
+use crate::services::skill_access::{get_visible_skill_or_404, visible_skills_condition};
 use crate::utils::zip::ZipArchive;
 use base64::prelude::*;
 use chrono::Utc;
@@ -109,7 +109,31 @@ pub async fn list_skills_query(
             AuthError::DbTimeout
         })?;
 
+    let experimental = crate::services::builtin_tools::experimental_skills();
+    if experimental.is_empty() || is_active == Some(false) {
+        return Ok((rows, total));
+    }
+    let total = total + experimental.len() as u64;
+    if offset > 0 {
+        return Ok((rows, total));
+    }
+    let mut rows = rows;
+    rows.extend(experimental);
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((rows, total))
+}
+
+pub async fn get_skill_detail(
+    db: &DatabaseConnection,
+    id: Uuid,
+    user_id: Uuid,
+) -> Result<SkillResponse, AuthError> {
+    if let Some(skill) = crate::services::builtin_tools::experimental_skill(id) {
+        return Ok(skill_to_response(skill));
+    }
+    let skill = get_visible_skill_or_404(id, user_id, db).await?;
+    let knowledge_files = get_skill_knowledge_info(db, skill.id).await;
+    Ok(skill_to_response_with_knowledge(skill, knowledge_files))
 }
 
 /// Load skills for a stream: builtin skills are always included (auto), plus
@@ -119,6 +143,7 @@ pub async fn load_skills_for_stream(
     conversation_id: Uuid,
     user_id: Uuid,
     transient_skill_ids: &[Uuid],
+    supports_tools: bool,
 ) -> Vec<skills::Model> {
     let builtin_ids: Vec<Uuid> = skills::Entity::find()
         .select_only()
@@ -151,13 +176,18 @@ pub async fn load_skills_for_stream(
         }
     }
 
-    skills::Entity::find()
+    let mut active = skills::Entity::find()
         .filter(skills::Column::Id.is_in(all_ids))
         .filter(skills::Column::IsActive.eq(true))
         .filter(visible_skills_condition(Some(user_id)))
         .all(db)
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Their instructions tell the model to call a tool, so they are useless without tool support.
+    if supports_tools {
+        active.extend(crate::services::builtin_tools::experimental_skills());
+    }
+    active
 }
 
 /// Fetch all knowledge rows for a set of skill ids and return their inline

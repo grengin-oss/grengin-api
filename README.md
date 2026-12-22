@@ -165,6 +165,7 @@ settings are:
 | `REDIRECT_URL` | Public frontend origin and OAuth callback base |
 | `BOOTSTRAP_SUPER_ADMIN_EMAIL` | Optional trusted owner email; when the database has no users, creates this verified Super Admin at startup |
 | `FILE_STORAGE_ROOT` | File root; defaults to `/data/files`, or ephemeral `/tmp/grengin/files` on AWS Lambda |
+| `EXPERIMENTAL_JS_SANDBOX` | Set to `1` to give every chat the code interpreter and Flint charts; off by default. Linux only, and best with 1 GiB of memory or more |
 | `GRENGIN_AUTO_MIGRATE` | Run pending SeaORM migrations at startup; defaults to `true` |
 
 Provider credentials, SSO settings, RAG controls, and optional maintenance

@@ -9,3 +9,13 @@ Apache License 2.0:
 
 swagger-ui
 Copyright 2020-2021 SmartBear Software Inc.
+
+This product includes QuickJS-NG, through the rquickjs crate, under the MIT License:
+
+Copyright 2017-2024 Fabrice Bellard
+Copyright 2017-2024 Charlie Gordon
+Copyright 2023-2026 Ben Noordhuis
+Copyright 2023-2026 Saul Ibarra Corretge
+
+This product embeds the flint-chart-author skill from microsoft/flint-chart under the
+MIT License; see src/experimental_skills/vendor/flint-chart-author/LICENSE.

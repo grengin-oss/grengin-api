@@ -9,13 +9,16 @@ pub struct ArtifactAccum {
     pub content: String,
 }
 
+/// A flint-chart `ChartAssemblyInput`; the webapp compiles it to Vega-Lite and renders it.
+pub const FLINT_CHART_CONTENT_TYPE: &str = "application/vnd.grengin.flint-chart+json";
+
 pub fn content_type_to_ext(content_type: &str) -> &'static str {
     match content_type {
         "text/html" => "html",
         "text/markdown" => "md",
         "application/javascript" | "text/javascript" => "js",
         "text/css" => "css",
-        "application/json" => "json",
+        "application/json" | FLINT_CHART_CONTENT_TYPE => "json",
         "image/svg+xml" => "svg",
         _ => "txt",
     }

@@ -21,6 +21,7 @@ pub mod authorization;
 mod background_spend_tests;
 pub mod branding_helpers;
 pub mod budget_allocation;
+pub mod builtin_tools;
 pub mod catalog_download;
 #[cfg(test)]
 mod catalog_spend_tests;
@@ -89,6 +90,7 @@ pub mod model_pricing;
 pub mod models_cache;
 pub mod native_connector_broker;
 pub mod notifications;
+pub mod npm_cdn;
 pub mod oidc_proxy;
 pub mod oidc_service;
 pub mod own_usage;
@@ -115,6 +117,7 @@ pub mod role_definitions;
 #[cfg(test)]
 mod role_policy_tests;
 pub mod safe_egress;
+pub mod sandbox_runner;
 pub mod search;
 pub mod share_access;
 pub mod skill_access;
