@@ -350,8 +350,8 @@ pub async fn ensure_role_assignment_allowed_at<C: ConnectionTrait>(
     Ok(())
 }
 
-pub async fn ensure_role_grant_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_role_grant_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     role: &roles::Model,
     scope_department_id: Option<Uuid>,
@@ -429,8 +429,8 @@ pub async fn ensure_user_management_allowed<C: ConnectionTrait>(
 // A connector access rule can name a role, so whoever decides who holds that role across the
 // organization decides who reaches the connector. A role held for one department only never
 // matches such a rule. Older rules name the role by its name only.
-async fn connector_rules_use_role(
-    db: &DatabaseConnection,
+async fn connector_rules_use_role<C: ConnectionTrait>(
+    db: &C,
     role: &roles::Model,
 ) -> Result<bool, AuthError> {
     mcp_access_policies::Entity::find()
@@ -453,8 +453,8 @@ async fn connector_rules_use_role(
         })
 }
 
-pub async fn ensure_role_holder_change_allowed(
-    db: &DatabaseConnection,
+pub async fn ensure_role_holder_change_allowed<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     role: &roles::Model,
     scope_department_id: Option<Uuid>,
