@@ -390,6 +390,17 @@ async fn capture_snapshot<C: ConnectionTrait>(
     if artifacts.len() > MAX_FILES {
         return Err(AuthError::InvalidRequest { field: "artifacts" });
     }
+    // Generated files only take the room the rest leaves, so they never make a chat unshareable.
+    let mut room_for_generated = {
+        let others: HashSet<Uuid> = rows
+            .iter()
+            .filter_map(|message| message.metadata.as_ref()?.get("files")?.as_array())
+            .flatten()
+            .filter_map(|file| file.get("id")?.as_str()?.parse().ok())
+            .chain(artifacts.iter().map(|artifact| artifact.file_id))
+            .collect();
+        MAX_FILES.saturating_sub(others.len())
+    };
     let mut inline = HashMap::new();
     let mut captured = Vec::new();
     let mut file_ids = HashSet::new();
@@ -435,9 +446,10 @@ async fn capture_snapshot<C: ConnectionTrait>(
         }
         // Code steps aren't shared, so the files they made are listed with the message.
         for file in generated_files(&message.tools_results) {
-            if file_ids.len() >= MAX_FILES {
+            if room_for_generated == 0 {
                 break;
             }
+            room_for_generated -= 1;
             let input = File {
                 id: file.file_id,
                 name: file.name,

@@ -317,3 +317,57 @@ fn half_an_emoji_becomes_the_replacement_character() {
     assert_eq!(file_bytes(&report, "a.txt"), "\u{fffd}".as_bytes());
     assert_eq!(report.result, Some(serde_json::json!(3)));
 }
+
+#[test]
+fn work_that_was_not_awaited_still_finishes() {
+    let report = run_code(
+        r#"
+        async function main() {
+            await new Promise((done) => setTimeout(done, 50));
+            grengin.writeFile("late.txt", "done");
+        }
+        setInterval(() => {}, 10);
+        main();
+        "#,
+    );
+    assert_eq!(report.outcome, ChildOutcome::Ok, "{:?}", report.error);
+    assert_eq!(file_bytes(&report, "late.txt"), b"done");
+}
+
+#[test]
+fn an_error_nobody_caught_fails_the_run_but_a_caught_one_does_not() {
+    let report = run_code("async function main() { await null; throw new Error('lost'); } main();");
+    assert_eq!(report.outcome, ChildOutcome::ScriptError);
+    let error = report.error.unwrap();
+    assert_eq!(error.message, "lost");
+    assert!(error.stack.unwrap().contains("grengin:main"));
+
+    let report = run_code(
+        r#"
+        const failing = Promise.reject(new Error("handled later"));
+        await null;
+        await failing.catch(() => {});
+        Promise.reject({ get x() { Promise.reject(1).catch(() => {}); return 1; } }).catch(() => {});
+        await import("npm:missing@1.0.0").catch(() => {});
+        "#,
+    );
+    assert_eq!(report.outcome, ChildOutcome::Ok, "{:?}", report.error);
+}
+
+#[test]
+fn errors_and_empty_log_lines_stay_small() {
+    let report = run_code(
+        "for (let i = 0; i < 1e5; i++) console.log(''); throw new Error('é'.repeat(1e6));",
+    );
+    let limits = RunLimits::default();
+    assert!(report.is_within(&limits));
+    assert!(report.logs_truncated);
+    assert!(report.logs.len() < 3000, "{}", report.logs.len());
+    assert!(report.error.unwrap().message.len() <= 8 * 1024);
+
+    let mut subverted = run_code("grengin.writeFile('a.txt', 'x')");
+    assert!(subverted.is_within(&limits));
+    let file = subverted.files[0].clone();
+    subverted.files = vec![file; 11];
+    assert!(!subverted.is_within(&limits));
+}

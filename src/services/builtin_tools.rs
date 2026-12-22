@@ -8,13 +8,17 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    dto::chat_stream::{
-        ChatStreamToolCall, ChatStreamToolInput, ChatToolKind, CodeLogLine, CodePackage,
-        CodeRunDetails, CodeRunError, CodeRunLimits, CodeRunOutcome, CodeRunStats,
-        ConnectorResultSummary, GeneratedFile, ToolCallState,
+    dto::{
+        chat_stream::{
+            ChatStreamToolCall, ChatStreamToolInput, ChatToolKind, CodeLogLine, CodePackage,
+            CodeRunDetails, CodeRunError, CodeRunLimits, CodeRunOutcome, CodeRunStats,
+            ConnectorResultSummary, GeneratedFile, ToolCallState,
+        },
+        skills::SkillToolsConfig,
     },
     models::{files, mcp_access_policies::McpPermission, skills},
     services::{
+        chat_helpers::effective_native_web_search,
         file_storage::{FileWrite, StorageCategory, replace_file_bytes, store_file_bytes},
         llm_usage_gate::estimate_text_tokens,
         mcp_tools::McpToolDescriptor,
@@ -196,12 +200,38 @@ pub fn experimental_skills() -> Vec<skills::Model> {
         .collect()
 }
 
+fn is_experimental(skill: &skills::Model) -> bool {
+    EXPERIMENTAL_SKILLS.iter().any(|(id, ..)| *id == skill.id)
+}
+
+// Gemini refuses a request with both its web search and function tools, unless it carries a flag
+// the provider plugin doesn't send. The user asked for the search, so the built-in tools give way.
+const NO_TOOLS_WITH_WEB_SEARCH: &str = "gemini";
+
+pub fn drop_skills_that_break_web_search(
+    active_skills: &mut Vec<skills::Model>,
+    provider_id: &str,
+    web_search: bool,
+    model_supports_web_search: bool,
+) {
+    let requested = web_search
+        || active_skills
+            .iter()
+            .filter_map(|skill| skill.tools_config.as_ref())
+            .any(|config| SkillToolsConfig::from_json(config).web_search);
+    if provider_id == NO_TOOLS_WITH_WEB_SEARCH
+        && effective_native_web_search(requested, model_supports_web_search)
+    {
+        active_skills.retain(|skill| !is_experimental(skill));
+    }
+}
+
 /// Prompt tokens the built-in skills take. They come on top of the context budget: that budget is
 /// smaller than the chart guide, so counting them would leave no room for project files.
 pub fn builtin_prompt_tokens(active_skills: &[skills::Model]) -> usize {
     active_skills
         .iter()
-        .filter(|skill| EXPERIMENTAL_SKILLS.iter().any(|(id, ..)| *id == skill.id))
+        .filter(|skill| is_experimental(skill))
         .filter_map(|skill| skill.instructions.as_deref())
         .map(|text| usize::try_from(estimate_text_tokens(text)).unwrap_or_default())
         .sum()
@@ -631,9 +661,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_the_built_in_skills_count_as_extra_prompt() {
-        let skill = |id: u128, text: &str| skills::Model {
+    fn skill(id: u128, text: &str) -> skills::Model {
+        skills::Model {
             id: Uuid::from_u128(id),
             identifier: "x".into(),
             name: "x".into(),
@@ -647,7 +676,24 @@ mod tests {
             user_id: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn gemini_web_search_goes_without_the_built_in_tools() {
+        let kept = |provider: &str, web_search: bool, supported: bool| {
+            let mut active = vec![skill(1, "a"), skill(3, "b")];
+            drop_skills_that_break_web_search(&mut active, provider, web_search, supported);
+            active.len()
         };
+        assert_eq!(kept("gemini", true, true), 1);
+        assert_eq!(kept("gemini", false, true), 2);
+        assert_eq!(kept("gemini", true, false), 2);
+        assert_eq!(kept("openai", true, true), 2);
+    }
+
+    #[test]
+    fn only_the_built_in_skills_count_as_extra_prompt() {
         assert_eq!(builtin_prompt_tokens(&[skill(1, "12345678")]), 0);
         assert_eq!(
             builtin_prompt_tokens(&[skill(1, "12345678"), skill(3, "12345678")]),

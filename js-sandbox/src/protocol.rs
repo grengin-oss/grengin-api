@@ -77,6 +77,26 @@ pub struct RunReport {
     pub stats: RunStats,
 }
 
+/// What a log line costs besides its text, so empty lines can't pile up for free.
+pub const LOG_LINE_BYTES: usize = 32;
+pub const MAX_ERROR_BYTES: usize = 8 * 1024;
+
+impl RunReport {
+    pub fn is_within(&self, limits: &RunLimits) -> bool {
+        let sum = |sizes: &mut dyn Iterator<Item = usize>| sizes.fold(0, usize::saturating_add);
+        let short = |text: &str| text.len() <= MAX_ERROR_BYTES;
+        self.files.len() <= limits.max_files
+            && sum(&mut self.files.iter().map(|f| f.data_base64.len() / 4 * 3))
+                <= limits.max_file_bytes + 3 * limits.max_files
+            && sum(&mut self.logs.iter().map(|l| l.text.len() + LOG_LINE_BYTES))
+                <= limits.max_log_bytes + LOG_LINE_BYTES
+            && self
+                .error
+                .as_ref()
+                .is_none_or(|e| short(&e.message) && e.stack.as_deref().is_none_or(short))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptError {
     pub message: String,

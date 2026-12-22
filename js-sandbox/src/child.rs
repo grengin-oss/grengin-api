@@ -4,6 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, Write},
     rc::Rc,
     time::{Duration, Instant},
@@ -11,7 +12,7 @@ use std::{
 
 use base64::Engine;
 use rquickjs::{
-    Context, Ctx, Error, Exception, Function, Module, Object, Runtime, TypedArray, Value,
+    Context, Ctx, Error, Exception, Function, Module, Object, Promise, Runtime, TypedArray, Value,
     loader::{ImportAttributes, Loader, Resolver},
     module::Declared,
 };
@@ -19,8 +20,8 @@ use rquickjs::{
 use crate::{
     lockdown::{LOCKDOWN_FAILED, lock_down},
     protocol::{
-        ChildMessage, ChildOutcome, LogLevel, LogLine, OutputFile, ParentMessage, RunLimits,
-        RunReport, RunStats, ScriptError,
+        ChildMessage, ChildOutcome, LOG_LINE_BYTES, LogLevel, LogLine, MAX_ERROR_BYTES, OutputFile,
+        ParentMessage, RunLimits, RunReport, RunStats, ScriptError,
     },
     resolve::{MAIN_MODULE, check_url, resolve_specifier},
 };
@@ -29,6 +30,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 const MAX_FILE_NAME: usize = 120;
 // serde_json stops at 128 levels, and the result is nested again in the report and the message.
 const MAX_RESULT_DEPTH: usize = 100;
+const MAX_REJECTIONS: usize = 100;
 
 /// Where the loader gets module source. The child asks its parent over stdio; tests use a map.
 pub trait ModuleHost {
@@ -219,6 +221,22 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
             downloading,
         },
     );
+    let rejections: Rc<RefCell<Vec<(u64, ScriptError)>>> = Rc::default();
+    let unhandled = rejections.clone();
+    runtime.set_host_promise_rejection_tracker(Some(Box::new(
+        move |ctx, promise, reason, is_handled| {
+            let id = identity(&promise);
+            // Read before borrowing: it can run the code's own getters, which can reject again.
+            let error = (!is_handled).then(|| thrown(&ctx, reason));
+            let mut unhandled = unhandled.borrow_mut();
+            unhandled.retain(|(known, _)| *known != id);
+            if let Some(error) = error
+                && unhandled.len() < MAX_REJECTIONS
+            {
+                unhandled.push((id, error));
+            }
+        },
+    )));
     let context = match Context::full(&runtime) {
         Ok(context) => context,
         Err(e) => return failed(ChildOutcome::ScriptError, e.to_string(), started),
@@ -229,9 +247,16 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
         let (module, promise) = Module::declare(ctx.clone(), MAIN_MODULE, code)
             .and_then(Module::eval)
             .map_err(|e| caught(&ctx, e))?;
+        let idle: Promise = ctx
+            .eval("new Promise(() => {})")
+            .map_err(|e| caught(&ctx, e))?;
+        let mut finished = false;
         loop {
-            match promise.finish::<Value>() {
-                Ok(_) => break,
+            // Work the module started but didn't await still has to run: `main()` without `await`.
+            // Finishing `idle`, which never settles, runs whatever is queued.
+            let current = if finished { &idle } else { &promise };
+            match current.finish::<Value>() {
+                Ok(_) => finished = true,
                 Err(Error::WouldBlock) => {
                     if timers_fired.get() >= limits.max_timers {
                         shared.borrow_mut().limit_hit.get_or_insert(format!(
@@ -243,8 +268,9 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
                             stack: None,
                         });
                     }
-                    match run_timer.call::<_, bool>(()) {
+                    match run_timer.call::<_, bool>((finished,)) {
                         Ok(true) => timers_fired.set(timers_fired.get() + 1),
+                        Ok(false) if finished => break,
                         Ok(false) => {
                             return Err(ScriptError {
                                 message: "the code awaited a promise that never settles".into(),
@@ -256,6 +282,9 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
                 }
                 Err(e) => return Err(caught(&ctx, e)),
             }
+        }
+        if let Some((_, error)) = rejections.borrow_mut().drain(..).next() {
+            return Err(error);
         }
         Ok(export_default(&ctx, &module, limits.max_result_bytes))
     });
@@ -288,9 +317,13 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
             (outcome, Some(error), None)
         }
     };
+    let short = |text: String| truncate(&text, MAX_ERROR_BYTES).to_owned();
     RunReport {
         outcome,
-        error,
+        error: error.map(|error| ScriptError {
+            message: short(error.message),
+            stack: error.stack.map(short),
+        }),
         result,
         logs: std::mem::take(&mut shared.logs),
         logs_truncated: shared.logs_truncated,
@@ -383,9 +416,9 @@ fn push_log(shared: &mut Shared, level: LogLevel, text: String, max_bytes: usize
     if shared.logs_truncated {
         return;
     }
-    let room = max_bytes.saturating_sub(shared.log_bytes);
-    if text.len() > room {
-        let mut cut = room;
+    let room = max_bytes.checked_sub(shared.log_bytes + LOG_LINE_BYTES);
+    if room.is_none_or(|room| text.len() > room) {
+        let mut cut = room.unwrap_or_default();
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
@@ -399,7 +432,7 @@ fn push_log(shared: &mut Shared, level: LogLevel, text: String, max_bytes: usize
         shared.logs_truncated = true;
         return;
     }
-    shared.log_bytes += text.len();
+    shared.log_bytes += text.len() + LOG_LINE_BYTES;
     shared.logs.push(LogLine { level, text });
 }
 
@@ -565,7 +598,16 @@ fn caught(ctx: &Ctx<'_>, error: Error) -> ScriptError {
             stack: None,
         };
     }
-    let value = ctx.catch();
+    thrown(ctx, ctx.catch())
+}
+
+fn identity(value: &Value<'_>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn thrown<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> ScriptError {
     if let Some(exception) = value.as_exception() {
         return ScriptError {
             message: exception.message().unwrap_or_else(|| "error".into()),
@@ -670,8 +712,18 @@ mod tests {
     #[test]
     fn logs_stop_at_the_cap_on_a_char_boundary() {
         let mut shared = Shared::default();
-        push_log(&mut shared, LogLevel::Log, "héllo".into(), 4);
-        push_log(&mut shared, LogLevel::Log, "more".into(), 4);
+        push_log(
+            &mut shared,
+            LogLevel::Log,
+            "héllo".into(),
+            LOG_LINE_BYTES + 4,
+        );
+        push_log(
+            &mut shared,
+            LogLevel::Log,
+            "more".into(),
+            LOG_LINE_BYTES + 4,
+        );
         assert!(shared.logs_truncated);
         assert_eq!(shared.logs.len(), 1);
         assert_eq!(shared.logs[0].text, "hél");

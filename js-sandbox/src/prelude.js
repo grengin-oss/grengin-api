@@ -152,9 +152,11 @@
   g.clearTimeout = g.clearInterval = g.clearImmediate = (id) => {
     timers.delete(id);
   };
-  const runTimer = () => {
+  // Once the module has finished, an interval nobody cleared must not keep the run alive.
+  const runTimer = (finished) => {
     let dueId = 0;
     let due = null;
+    if (finished && ![...timers.values()].some((timer) => !timer.every)) return false;
     for (const [id, timer] of timers) {
       if (!due || timer.at < due.at) {
         dueId = id;

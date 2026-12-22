@@ -109,10 +109,10 @@ pub async fn list_skills_query(
             AuthError::DbTimeout
         })?;
 
-    if is_active == Some(false) {
+    let experimental = crate::services::builtin_tools::experimental_skills();
+    if experimental.is_empty() || is_active == Some(false) {
         return Ok((rows, total));
     }
-    let experimental = crate::services::builtin_tools::experimental_skills();
     let total = total + experimental.len() as u64;
     if offset > 0 {
         return Ok((rows, total));

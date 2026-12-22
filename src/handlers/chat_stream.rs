@@ -37,7 +37,7 @@ use crate::{
         },
         builtin_tools::{
             BuiltinRun, ReplyFiles, add_builtin_tools, builtin_prompt_tokens, code_run_summary,
-            execute as execute_builtin, mark_code_call,
+            drop_skills_that_break_web_search, execute as execute_builtin, mark_code_call,
         },
         chat_attachments::{
             history_attachment_budget, hydrate_prompt_files, validate_incoming_attachments,
@@ -1056,7 +1056,7 @@ pub async fn handle_chat_stream(
             );
         }
     }
-    let active_skills = if is_image_gen {
+    let mut active_skills = if is_image_gen {
         vec![]
     } else {
         load_skills_for_stream(
@@ -1068,6 +1068,12 @@ pub async fn handle_chat_stream(
         )
         .await
     };
+    drop_skills_that_break_web_search(
+        &mut active_skills,
+        provider_config.descriptor().id.as_str(),
+        web_search,
+        model_supports_web_search,
+    );
     let mut skill_web_search = false;
     let mut skill_mcp_server_ids: Vec<Uuid> = Vec::new();
     if !active_skills.is_empty() {

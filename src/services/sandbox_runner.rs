@@ -26,6 +26,8 @@ const ADDRESS_SPACE_BYTES: u64 = 1024 * 1024 * 1024;
 const CPU_SECONDS: u64 = 35;
 const OPEN_FILES: u64 = 16;
 const MAX_MODULES: usize = 200;
+// Failed downloads are counted too, or a loop of caught imports could send requests for a minute.
+const MAX_FAILED_MODULES: usize = 10;
 const MAX_MODULE_BYTES: usize = 40 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONCURRENT_RUNS: u64 = 4;
@@ -207,27 +209,43 @@ async fn drive(
         text
     });
     let mut stdout = BufReader::new(stdout);
+    let request_limits = RunLimits::default();
     let request = ParentMessage::Run(RunRequest {
         code: code.to_owned(),
-        limits: RunLimits::default(),
+        limits: request_limits,
     });
     let mut module_bytes = 0usize;
+    let mut failed_modules = 0usize;
     if send(&mut stdin, &request).await.is_ok() {
         while let Some(line) = read_line_capped(&mut stdout, MAX_MESSAGE_BYTES).await {
             match serde_json::from_slice::<ChildMessage>(&line) {
                 Ok(ChildMessage::Load { url, importer }) => {
-                    let reply =
-                        match load(&url, &importer, cache_dir, modules, &mut module_bytes).await {
-                            Ok(source) => ParentMessage::Module { url, source },
-                            Err(message) => ParentMessage::LoadError { url, message },
-                        };
+                    let loaded = if failed_modules < MAX_FAILED_MODULES {
+                        load(&url, &importer, cache_dir, modules, &mut module_bytes).await
+                    } else {
+                        Err(format!(
+                            "{MAX_FAILED_MODULES} packages already failed to load"
+                        ))
+                    };
+                    let reply = match loaded {
+                        Ok(source) => ParentMessage::Module { url, source },
+                        Err(message) => {
+                            failed_modules += 1;
+                            ParentMessage::LoadError { url, message }
+                        }
+                    };
                     if send(&mut stdin, &reply).await.is_err() {
                         break;
                     }
                 }
                 Ok(ChildMessage::Done(report)) => {
                     let _ = child.wait().await;
-                    return Ok(report);
+                    // The engine applied these limits; checking again keeps them if it is subverted.
+                    return if report.is_within(&request_limits) {
+                        Ok(report)
+                    } else {
+                        Err(Failure::Crashed("the sandbox broke its own limits".into()))
+                    };
                 }
                 Err(_) => break,
             }
@@ -330,9 +348,10 @@ fn apply_limits() -> std::io::Result<()> {
         (libc::RLIMIT_NOFILE, OPEN_FILES),
         (libc::RLIMIT_CORE, 0),
     ] {
+        // At the hard CPU limit the kernel sends SIGKILL; the soft one's SIGXCPU says why it ended.
         let limit = libc::rlimit {
             rlim_cur: value,
-            rlim_max: value,
+            rlim_max: value + libc::rlim_t::from(resource == libc::RLIMIT_CPU),
         };
         // SAFETY: setrlimit only reads the struct passed by reference.
         if unsafe { libc::setrlimit(resource, &limit) } != 0 {

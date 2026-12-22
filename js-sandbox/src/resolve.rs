@@ -9,6 +9,7 @@ pub const MAIN_MODULE: &str = "grengin:main";
 const JSDELIVR: &str = "cdn.jsdelivr.net";
 const UNPKG: &str = "unpkg.com";
 const ESM_SH: &str = "esm.sh";
+const MAX_URL_BYTES: usize = 2048;
 
 pub const IMPORT_HELP: &str = "Import packages as npm:<name>@<exact version> \
 (for example `import { Document } from \"npm:docx@9.16.2\"`), or as a full https URL with an \
@@ -50,6 +51,11 @@ pub fn resolve_specifier(base: &str, name: &str) -> Result<String, String> {
 /// version on an allowed CDN. A CDN module's imports must stay on that CDN; their versions are
 /// whatever the pinned module asked for.
 pub fn check_url(url: &str, importer: &str) -> Result<(), String> {
+    if url.len() > MAX_URL_BYTES {
+        return Err(format!(
+            "a package URL may be at most {MAX_URL_BYTES} bytes"
+        ));
+    }
     let parsed = Url::parse(url).map_err(|_| format!("`{url}` is not a valid URL"))?;
     if parsed.scheme() != "https" {
         return Err(format!("`{url}` must use https. {IMPORT_HELP}"));
