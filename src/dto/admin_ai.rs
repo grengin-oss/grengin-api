@@ -68,7 +68,7 @@ pub struct AIEngineDetail {
     pub pending_operation: Option<GrenginOperationStatus>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// Only on `GET /admin/ai-engines?include_balance=true`.
+    /// On `GET /admin/ai-engines` unless `include_balance=false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance: Option<AIEngineBalance>,
 }

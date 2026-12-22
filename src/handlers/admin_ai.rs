@@ -53,7 +53,7 @@ use sea_orm::{
     path = "/admin/ai-engines",
     tag = "admin",
     params(
-        ("include_balance" = Option<bool>, Query, description = "true: also return each engine's provider balance (`balance`, same shape as GET /admin/ai-engines/{engine_key}/balance). The providers are asked live in parallel, so the list waits up to about 5 seconds; an engine that doesn't answer in time shows `unavailable`.")
+        ("include_balance" = Option<bool>, Query, description = "Default true: each engine carries its provider balance (`balance`, same shape as GET /admin/ai-engines/{engine_key}/balance). Providers are asked live in parallel and cached for 30 seconds; the list waits at most about 5 seconds, and an engine that doesn't answer in time shows `unavailable`. false skips the provider calls.")
     ),
     responses(
        (status = 200, body = Vec<AIEngineDetail>),
@@ -99,7 +99,7 @@ pub async fn get_ai_engines(
         .map(|engine| engine.engine_key.clone())
         .collect();
     provider_manifests::prefetch(&app_state.req_client, &catalog_keys).await;
-    let mut balances = if query.include_balance.unwrap_or_default() {
+    let mut balances = if query.include_balance.unwrap_or(true) {
         engine_balances(&app_state, &ai_engines).await
     } else {
         Default::default()
