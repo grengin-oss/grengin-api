@@ -23,6 +23,7 @@ use crate::{
 };
 
 const BALANCE_TTL: Duration = Duration::from_secs(30);
+const LIST_BALANCE_WAIT: Duration = Duration::from_secs(5);
 
 struct CachedBalance {
     engine_updated_at: DateTime<Utc>,
@@ -89,6 +90,23 @@ pub async fn engine_balance(state: &SharedState, engine: &ai_engines::Model) -> 
     };
     remember(engine, &balance);
     balance
+}
+
+// For the engine list: every engine is asked at once, and one that hasn't answered in time reads
+// as unavailable instead of holding the list up.
+pub async fn engine_balances(
+    state: &SharedState,
+    engines: &[ai_engines::Model],
+) -> HashMap<Uuid, AIEngineBalance> {
+    futures_util::future::join_all(engines.iter().map(|engine| async move {
+        let balance = tokio::time::timeout(LIST_BALANCE_WAIT, engine_balance(state, engine))
+            .await
+            .unwrap_or_else(|_| outcome(engine, BalanceStatus::Unavailable, None));
+        (engine.id, balance)
+    }))
+    .await
+    .into_iter()
+    .collect()
 }
 
 // Decides without any outbound call whether the engine's plugin can be asked at all.

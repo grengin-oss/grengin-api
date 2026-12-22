@@ -68,6 +68,14 @@ pub struct AIEngineDetail {
     pub pending_operation: Option<GrenginOperationStatus>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Only on `GET /admin/ai-engines?include_balance=true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance: Option<AIEngineBalance>,
+}
+
+#[derive(Deserialize)]
+pub struct AIEnginesQuery {
+    pub include_balance: Option<bool>,
 }
 
 #[derive(Clone, Serialize, ToSchema)]
