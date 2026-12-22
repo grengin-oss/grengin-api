@@ -78,8 +78,10 @@ fn discovery_response<T: Serialize>(headers: &HeaderMap, value: &T) -> Result<Re
 #[utoipa::path(
     get,
     path = "/discovery/auth-providers",
+    summary = "List auth provider templates in the catalog",
     tag = "discovery",
     params(DiscoveryQuery),
+    security(()),
     responses(
         (status = 200, body = DiscoveryListResponse, description = "Supported authentication provider templates"),
         (status = 304, description = "Catalog has not changed"),
@@ -103,11 +105,13 @@ pub async fn list_auth_provider_templates(
 #[utoipa::path(
     get,
     path = "/discovery/auth-providers/{provider}",
+    summary = "Get an auth provider template from the catalog",
     tag = "discovery",
     params(
         ("provider" = String, Path, description = "Authentication provider ID"),
         DiscoveryQuery,
     ),
+    security(()),
     responses(
         (status = 200, body = AuthProviderDiscoveryResponse, description = "Versioned authentication provider template"),
         (status = 304, description = "Template has not changed"),
@@ -132,8 +136,10 @@ pub async fn get_auth_provider_template(
 #[utoipa::path(
     get,
     path = "/discovery/ai-providers",
+    summary = "List AI provider plugins in the catalog",
     tag = "discovery",
     params(DiscoveryQuery),
+    security(()),
     responses(
         (status = 200, body = DiscoveryListResponse, description = "Supported AI provider plugins"),
         (status = 304, description = "Catalog has not changed"),
@@ -158,11 +164,13 @@ pub async fn list_ai_provider_plugins(
 #[utoipa::path(
     get,
     path = "/discovery/ai-providers/{provider}",
+    summary = "Get an AI provider plugin from the catalog",
     tag = "discovery",
     params(
         ("provider" = String, Path, description = "AI provider ID"),
         DiscoveryQuery,
     ),
+    security(()),
     responses(
         (status = 200, body = AiProviderDiscoveryResponse, description = "Versioned AI provider plugin"),
         (status = 304, description = "Plugin has not changed"),
@@ -185,7 +193,8 @@ pub async fn get_ai_provider_plugin(
 }
 
 #[utoipa::path(
-    get, path="/discovery/connector-plugins", tag="discovery", params(DiscoveryQuery),
+    get, path="/discovery/connector-plugins", summary = "List connector plugins in the catalog", tag="discovery", params(DiscoveryQuery),
+    security(()),
     responses(
         (status=200,body=DiscoveryListResponse,description="Connector plugins pinned for this backend distribution"),
         (status=304,description="Catalog unchanged"),
@@ -208,8 +217,9 @@ pub async fn list_connector_plugins(
 }
 
 #[utoipa::path(
-    get, path="/discovery/connector-plugins/{provider}", tag="discovery",
+    get, path="/discovery/connector-plugins/{provider}", summary = "Get a connector plugin from the catalog", tag="discovery",
     params(("provider"=String,Path,description="Connector plugin ID"),DiscoveryQuery),
+    security(()),
     responses(
         (status=200,body=ConnectorPluginDiscoveryResponse,description="Hash-verified plugin and derived read-only/read-write tool groups"),
         (status=304,description="Plugin unchanged"),

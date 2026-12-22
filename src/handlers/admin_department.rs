@@ -77,6 +77,7 @@ fn department_admin_plan(
 #[utoipa::path(
     post,
     path = "/admin/departments",
+    summary = "Create a department",
     tag = "admin",
     request_body = DepartmentCreate,
     responses(
@@ -182,6 +183,7 @@ pub async fn create_department(
 #[utoipa::path(
     get,
     path = "/admin/departments",
+    summary = "List departments",
     tag = "admin",
     params(
         ("parent_id" = Option<String>, Query, description = "Filter by parent department id (use \"root\" for top-level)"),
@@ -395,6 +397,7 @@ pub async fn list_departments(
 #[utoipa::path(
     get,
     path = "/admin/departments/tree",
+    summary = "Get the department tree",
     tag = "admin",
     params(
         ("root_id" = Option<Uuid>, Query, description = "Start from this department (default: entire org)"),
@@ -594,6 +597,7 @@ pub async fn get_departments_tree(
 #[utoipa::path(
     get,
     path = "/admin/departments/{department_id}",
+    summary = "Get a department",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "Department id")
@@ -727,6 +731,7 @@ pub async fn get_department_by_id(
 
 #[utoipa::path(
     put, path = "/admin/departments/{department_id}",
+    summary = "Update a department",
     tag = "admin", params( ("department_id" = Uuid, Path, description = "Department id") ),
     request_body = DepartmentUpdate,
     responses(
@@ -834,6 +839,7 @@ pub async fn update_department(
 #[utoipa::path(
     post,
     path = "/admin/departments/{department_id}/move",
+    summary = "Move a department",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "Department id")
@@ -889,6 +895,7 @@ pub async fn move_department(
 #[utoipa::path(
     delete,
     path = "/admin/departments/{department_id}",
+    summary = "Delete a department",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "Department id")
@@ -927,6 +934,7 @@ pub async fn delete_department(
 #[utoipa::path(
     post,
     path = "/admin/departments/{department_id}/members",
+    summary = "Add members to a department",
     tag = "admin",
     request_body = Vec<Uuid>,
     params(
@@ -971,10 +979,11 @@ pub async fn add_users_in_department(
 #[utoipa::path(
     delete,
     path = "/admin/departments/{department_id}/members",
+    summary = "Remove members from a department",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "Department id"),
-        ("department_id" = Uuid, Path, description = "Department id"),
+        ("force" = Option<bool>, Query, description = "true: move the removed members to the parent department. Default false. Callers without org-wide user management always move members to the parent department."),
     ),
     responses(
        (status = 200, body = Department),
@@ -1063,10 +1072,11 @@ pub async fn remove_users_from_department(
 #[utoipa::path(
     get,
     path = "/admin/departments/{department_id}/members",
+    summary = "List a department's members",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "department_id Uuid"),
-        ("include_sub_department" = bool, Query, description = "Default value : false"),
+        ("include_sub_department" = Option<bool>, Query, description = "Default value : false"),
         ("search" = Option<String>, Query, description = "Search by name,email,department"),
         ("status" = Option<UserStatus>, Query, description = "Account status"),
         ("role_id" = Option<Uuid>, Query, description = "Filter by RBAC role id"),

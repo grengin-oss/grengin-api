@@ -24,6 +24,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/me/skills",
+    summary = "List your skills",
     tag = "me",
     params(
         ("limit" = Option<u64>, Query, description = "Items per page (default: 20, max: 100)"),
@@ -67,6 +68,7 @@ pub async fn list_my_skills(
 #[utoipa::path(
     get,
     path = "/me/skills/{id}",
+    summary = "Get one of your skills",
     tag = "me",
     params(("id" = Uuid, Path, description = "Skill id")),
     responses(
@@ -91,6 +93,7 @@ pub async fn get_my_skill(
 #[utoipa::path(
     post,
     path = "/me/skills",
+    summary = "Create a personal skill",
     tag = "me",
     request_body = UserSkillCreateRequest,
     responses(
@@ -120,6 +123,7 @@ pub async fn create_my_skill(
 #[utoipa::path(
     put,
     path = "/me/skills/{id}",
+    summary = "Update one of your skills",
     tag = "me",
     params(("id" = Uuid, Path, description = "Skill id")),
     request_body = UserSkillUpdateRequest,
@@ -152,6 +156,7 @@ pub async fn update_my_skill(
 #[utoipa::path(
     delete,
     path = "/me/skills/{id}",
+    summary = "Delete one of your skills",
     tag = "me",
     params(("id" = Uuid, Path, description = "Skill id")),
     responses(

@@ -49,6 +49,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/permissions",
+    summary = "List available permissions",
     tag = "admin",
     responses(
         (status = 200, body = PermissionsResponse),
@@ -97,6 +98,7 @@ pub async fn get_permissions(
 #[utoipa::path(
     get,
     path = "/admin/roles",
+    summary = "List roles",
     tag = "admin",
     responses(
         (status = 200, body = RolesResponse),
@@ -196,6 +198,7 @@ pub async fn list_roles(
 #[utoipa::path(
     post,
     path = "/admin/roles",
+    summary = "Create a role",
     tag = "admin",
     request_body = RoleRequest,
     responses(
@@ -315,6 +318,7 @@ pub async fn create_role(
 #[utoipa::path(
     get,
     path = "/admin/roles/{role_id}",
+    summary = "Get a role",
     tag = "admin",
     params(
         ("role_id" = Uuid, Path, description = "Role id")
@@ -406,6 +410,7 @@ pub async fn get_role_by_id(
 #[utoipa::path(
     put,
     path = "/admin/roles/{role_id}",
+    summary = "Update a role",
     tag = "admin",
     request_body = RoleUpdateRequest,
     params(
@@ -444,6 +449,7 @@ pub async fn update_role(
 #[utoipa::path(
     delete,
     path = "/admin/roles/{role_id}",
+    summary = "Delete a role",
     tag = "admin",
     params(
         ("role_id" = Uuid, Path, description = "Role id")
@@ -479,6 +485,7 @@ pub async fn delete_role(
 #[utoipa::path(
     get,
     path = "/admin/users/{user_id}/roles",
+    summary = "List a user's role assignments",
     tag = "admin",
     params(
         ("user_id" = Uuid, Path, description = "User id")
@@ -556,6 +563,7 @@ pub async fn list_user_role_assignments(
 #[utoipa::path(
     post,
     path = "/admin/users/{user_id}/roles",
+    summary = "Assign a role to a user",
     tag = "admin",
     request_body = UserRoleAssignmentInput,
     params(
@@ -723,6 +731,7 @@ pub async fn apply_user_role_batch(
 #[utoipa::path(
     delete,
     path = "/admin/users/{user_id}/roles/{assignment_id}",
+    summary = "Remove a role assignment from a user",
     tag = "admin",
     params(
         ("user_id" = Uuid, Path, description = "User id"),

@@ -22,6 +22,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/reconfigure/available",
+    summary = "Check which reconfigure scripts are available",
     tag = "admin",
     responses(
        (status = 200, body = ReconfigureAvailableResponse),
@@ -289,6 +290,7 @@ pub async fn reconfigure_domain(
 #[utoipa::path(
     post,
     path = "/admin/reconfigure/binaries",
+    summary = "Start a binaries update",
     tag = "admin",
     request_body = BinariesUpdateRequest,
     responses(

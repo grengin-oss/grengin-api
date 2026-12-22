@@ -47,6 +47,7 @@ fn require_validation_token(token: Option<&str>) -> Result<&str, AuthError> {
 #[utoipa::path(
     get,
     path = "/admin/sso-providers",
+    summary = "List SSO providers",
     tag = "admin",
     responses(
        (status = 200, body = Vec<SsoProvider>),
@@ -89,6 +90,7 @@ pub async fn create_sso_provider(
 #[utoipa::path(
     get,
     path = "/admin/sso-providers/{provider_id}",
+    summary = "Get an SSO provider",
     tag = "admin",
     responses(
        (status = 200, body = inline(SsoProviderEditable)),
@@ -109,6 +111,7 @@ pub async fn get_sso_provider_by_id(
 #[utoipa::path(
     post,
     path = "/admin/sso-providers/{provider_id}/validate",
+    summary = "Validate an SSO provider's configuration",
     tag = "admin",
     responses(
        (status = 200, body = SsoProviderValidationResponse),
@@ -185,6 +188,7 @@ pub async fn validate_sso_provider_by_id(
 #[utoipa::path(
     delete,
     path = "/admin/sso-providers/{provider_id}",
+    summary = "Delete an SSO provider",
     tag = "admin",
     responses(
        (status = 200, body = SsoProvider),
@@ -303,6 +307,7 @@ pub async fn get_sso_callback_url(
 #[utoipa::path(
     post,
     path = "/admin/sso-providers/{provider_id}/quick-setup/validate",
+    summary = "Validate a via-Grengin SSO setup",
     tag = "admin",
     request_body = GrenginProxySetupValidationRequest,
     responses(

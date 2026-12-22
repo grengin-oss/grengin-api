@@ -46,6 +46,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/projects",
+    summary = "List projects",
     tag = "projects",
     params(
         ("limit" = Option<u64>, Query, description = "Items per page (default: 20, max: 100)"),
@@ -137,6 +138,7 @@ pub async fn list_projects(
 #[utoipa::path(
     post,
     path = "/projects",
+    summary = "Create a project",
     tag = "projects",
     request_body = ProjectCreateRequest,
     responses(
@@ -208,6 +210,7 @@ pub async fn create_project(
 #[utoipa::path(
     get,
     path = "/projects/{id}",
+    summary = "Get a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -240,6 +243,7 @@ pub async fn get_project(
 #[utoipa::path(
     get,
     path = "/projects/{id}/detail",
+    summary = "Get a project with its details",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -289,6 +293,7 @@ pub async fn get_project_detail(
 #[utoipa::path(
     patch,
     path = "/projects/{id}",
+    summary = "Update a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = ProjectUpdateRequest,
@@ -360,6 +365,7 @@ pub async fn update_project(
 #[utoipa::path(
     delete,
     path = "/projects/{id}",
+    summary = "Delete a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -400,6 +406,7 @@ pub async fn delete_project(
 #[utoipa::path(
     post,
     path = "/projects/{id}/members",
+    summary = "Add a member to a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = AddMemberRequest,
@@ -470,6 +477,7 @@ pub async fn add_project_member(
 #[utoipa::path(
     delete,
     path = "/projects/{id}/members/{user_id}",
+    summary = "Remove a member from a project",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -510,6 +518,7 @@ pub async fn remove_project_member(
 #[utoipa::path(
     put,
     path = "/projects/{id}/instructions",
+    summary = "Update a project's instructions",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = InstructionsUpdateRequest,
@@ -548,6 +557,7 @@ pub async fn update_project_instructions(
 #[utoipa::path(
     post,
     path = "/projects/{id}/sources",
+    summary = "Add a source to a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = AddSourceRequest,
@@ -617,6 +627,7 @@ pub async fn add_project_source(
 #[utoipa::path(
     delete,
     path = "/projects/{id}/sources/{source_id}",
+    summary = "Delete a project source",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -657,6 +668,7 @@ pub async fn delete_project_source(
 #[utoipa::path(
     post,
     path = "/projects/{id}/share",
+    summary = "Share a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -684,6 +696,7 @@ pub async fn share_project(
 #[utoipa::path(
     post,
     path = "/conversations/{conversation_id}/projects",
+    summary = "Link a project to a conversation",
     tag = "projects",
     params(("conversation_id" = Uuid, Path, description = "Conversation id")),
     request_body = LinkProjectRequest,
@@ -747,6 +760,7 @@ pub async fn link_project_to_conversation(
 #[utoipa::path(
     delete,
     path = "/conversations/{conversation_id}/projects/{project_id}",
+    summary = "Unlink a project from a conversation",
     tag = "projects",
     params(
         ("conversation_id" = Uuid, Path, description = "Conversation id"),
@@ -793,6 +807,7 @@ pub async fn unlink_project_from_conversation(
 #[utoipa::path(
     get,
     path = "/projects/{id}/members",
+    summary = "List a project's members",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -858,6 +873,7 @@ pub async fn list_project_members(
 #[utoipa::path(
     get,
     path = "/projects/{id}/members/search",
+    summary = "Search users to add to a project",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -908,6 +924,7 @@ pub async fn search_users_for_project(
 #[utoipa::path(
     get,
     path = "/projects/{id}/artifacts",
+    summary = "List a project's artifacts",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -944,6 +961,7 @@ pub async fn list_project_artifacts(
 #[utoipa::path(
     post,
     path = "/projects/{id}/artifacts",
+    summary = "Add an artifact to a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = ArtifactCreateRequest,
@@ -1040,6 +1058,7 @@ pub async fn add_project_artifact(
 #[utoipa::path(
     get,
     path = "/projects/{id}/artifacts/{artifact_id}",
+    summary = "Get a project artifact",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -1078,6 +1097,7 @@ pub async fn get_project_artifact(
 #[utoipa::path(
     put,
     path = "/projects/{id}/artifacts/{artifact_id}",
+    summary = "Update a project artifact",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -1197,6 +1217,7 @@ pub async fn update_project_artifact(
 #[utoipa::path(
     delete,
     path = "/projects/{id}/artifacts/{artifact_id}",
+    summary = "Delete a project artifact",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -1253,6 +1274,7 @@ pub async fn delete_project_artifact(
 #[utoipa::path(
     get,
     path = "/projects/{id}/mcp-servers",
+    summary = "List a project's MCP servers",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -1275,6 +1297,7 @@ pub async fn list_project_mcp_servers(
 #[utoipa::path(
     post,
     path = "/projects/{id}/mcp-servers",
+    summary = "Add an MCP server to a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = AddMcpServerRequest,
@@ -1340,6 +1363,7 @@ pub async fn add_project_mcp_server(
 #[utoipa::path(
     delete,
     path = "/projects/{id}/mcp-servers/{server_id}",
+    summary = "Remove an MCP server from a project",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),

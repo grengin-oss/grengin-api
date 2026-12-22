@@ -33,6 +33,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/models",
+    summary = "List available models",
     tag = "models",
     params(ModelsQuery),
     responses(

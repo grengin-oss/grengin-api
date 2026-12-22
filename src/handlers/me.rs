@@ -61,6 +61,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/me/permissions",
+    summary = "Get your permissions",
     tag = "me",
     responses(
         (status = 200, content_type = "application/json", body = EffectivePermissionsResponse),
@@ -176,6 +177,7 @@ pub async fn get_my_usage(
 #[utoipa::path(
     get,
     path = "/me/analytics/administered-departments",
+    summary = "Get analytics for the departments you administer",
     tag = "me",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -230,6 +232,7 @@ pub async fn get_my_administered_department_analytics(
 #[utoipa::path(
     get,
     path = "/me/analytics/administered-departments/users",
+    summary = "Get user analytics for the departments you administer",
     tag = "me",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -242,6 +245,7 @@ pub async fn get_my_administered_department_analytics(
         ("status" = Option<UserStatus>, Query, description = "Account status"),
         ("role_id" = Option<Uuid>, Query, description = "Filter by RBAC role id"),
         ("department_id" = Option<Uuid>, Query, description = "Filter by department (must be within scope)"),
+        ("live" = Option<bool>, Query, description = "Bypass cache and fetch live data"),
     ),
     responses(
         (status = 200, body = UserAnalytics),
@@ -293,6 +297,7 @@ pub async fn get_my_administered_department_user_analytics(
 #[utoipa::path(
     get,
     path = "/me/administered-departments",
+    summary = "List the departments you administer",
     tag = "me",
     params(
         ("parent_id" = Option<String>, Query, description = "Filter by parent department id (use \"root\" for scope roots)"),
@@ -516,6 +521,7 @@ pub async fn get_my_administered_departments_list(
 #[utoipa::path(
     get,
     path = "/me/administered-departments/tree",
+    summary = "Get the tree of departments you administer",
     tag = "me",
     params(
         ("root_id" = Option<Uuid>, Query, description = "Start from this department (default: scope roots)"),
@@ -714,6 +720,7 @@ pub async fn get_my_administered_departments_tree(
 #[utoipa::path(
     get,
     path = "/me/administered-departments/users",
+    summary = "List members of the departments you administer",
     tag = "me",
     params(
         ("department_id" = Option<Uuid>, Query, description = "Department id (must be within scope). If omitted, lists users across all administered departments."),
@@ -928,6 +935,7 @@ pub async fn get_my_administered_department_members(
 #[utoipa::path(
     get,
     path = "/me/metadata",
+    summary = "Get your metadata",
     tag = "me",
     responses(
         (status = 200, body = MetadataResponse),
@@ -947,6 +955,7 @@ pub async fn get_my_metadata(
 #[utoipa::path(
     put,
     path = "/me/metadata",
+    summary = "Update your metadata",
     tag = "me",
     request_body = UpdateMetadataRequest,
     responses(

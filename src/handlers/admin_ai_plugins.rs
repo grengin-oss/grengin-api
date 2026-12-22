@@ -39,6 +39,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/ai-engines/plugin-schema",
+    summary = "Get the JSON schema for engine plugins",
     tag = "admin",
     responses(
         (status = 200, body = Object),
@@ -61,6 +62,7 @@ pub async fn get_ai_engine_plugin_schema(
 #[utoipa::path(
     post,
     path = "/admin/ai-engines/plugin-validate",
+    summary = "Validate an engine plugin",
     tag = "admin",
     request_body = AIEnginePluginValidationRequest,
     responses(
@@ -157,6 +159,7 @@ pub async fn create_ai_engine(
 #[utoipa::path(
     delete,
     path = "/admin/ai-engines/{engine_key}",
+    summary = "Delete an AI engine",
     tag = "admin",
     params(("engine_key" = String, Path, description = "Custom AI engine key")),
     responses(
@@ -195,6 +198,7 @@ pub async fn delete_ai_engine(
 #[utoipa::path(
     post,
     path = "/admin/ai-engines/{engine_key}/test",
+    summary = "Test an AI engine's connection",
     tag = "admin",
     params(("engine_key" = String, Path, description = "AI engine key")),
     responses(

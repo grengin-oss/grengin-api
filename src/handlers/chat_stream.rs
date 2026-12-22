@@ -129,6 +129,7 @@ use uuid::Uuid;
 #[utoipa::path(
     post,
     path = "/chat/stream/{chat_id}",
+    summary = "Send a message in an existing chat and stream the reply",
     tag = "chat",
     params(
         ("chat_id" = Option<Uuid>, Path, description = "Optional Chat id to stream messages for exiting chat"),
@@ -292,6 +293,7 @@ pub async fn handle_chat_stream_path_doc() {}
 #[utoipa::path(
     post,
     path = "/chat/stream",
+    summary = "Start a new chat and stream the reply",
     tag = "chat",
     request_body = ChatInput,
     responses(

@@ -34,6 +34,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/me/notifications",
+    summary = "List your notifications",
     tag = "me",
     params(
         ("limit" = Option<u64>, Query, description = "Max number of notifications"),
@@ -96,6 +97,7 @@ pub async fn list_my_notifications(
 #[utoipa::path(
     post,
     path = "/me/notifications/{notification_id}/read",
+    summary = "Mark a notification as read",
     tag = "me",
     params(
         ("notification_id" = Uuid, Path, description = "Notification id")
@@ -134,6 +136,7 @@ pub async fn mark_notification_read(
 #[utoipa::path(
     get,
     path = "/me/notifications/stream",
+    summary = "Stream your notifications (SSE)",
     tag = "me",
     responses(
         (status = 200, content_type = "text/event-stream", body = NotificationDto),

@@ -51,6 +51,7 @@ use sea_orm::{
 #[utoipa::path(
     get,
     path = "/admin/ai-engines",
+    summary = "List AI engines",
     tag = "admin",
     description = "All AI engines, ready ones first. By default each engine carries `balance`, its provider account's balance in the same shape as GET /admin/ai-engines/{engine_key}/balance. Providers are asked live and in parallel, and each answer is reused for up to 30 seconds, so a cold list can take up to about 5 seconds; an engine that doesn't answer in time shows status `unavailable`. Pass `include_balance=false` for a fast list with no provider calls and no `balance`.",
     params(AIEnginesQuery),
@@ -147,6 +148,7 @@ pub async fn get_ai_engines(
 #[utoipa::path(
     get,
     path = "/admin/ai-engines/{engine_key}",
+    summary = "Get an AI engine",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")
@@ -231,6 +233,7 @@ pub async fn get_ai_engines_by_key(
 #[utoipa::path(
     get,
     path = "/admin/ai-engines/{engine_key}/models",
+    summary = "List an AI engine's models",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")
@@ -325,6 +328,7 @@ pub async fn get_ai_engine_models_by_key(
 #[utoipa::path(
     put,
     path = "/admin/ai-engines/{engine_key}",
+    summary = "Update an AI engine",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")
@@ -590,6 +594,7 @@ pub async fn update_ai_engines_by_key(
 #[utoipa::path(
     delete,
     path = "/admin/ai-engines/{engine_key}/api-key",
+    summary = "Remove an AI engine's API key",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")
@@ -700,6 +705,7 @@ pub async fn delete_ai_engines_api_key_key(
 #[utoipa::path(
     post,
     path = "/admin/ai-engines/{engine_key}/validate",
+    summary = "Validate an AI engine's API key",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")

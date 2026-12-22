@@ -36,6 +36,7 @@ use uuid::Uuid;
 #[utoipa::path(
     get,
     path = "/admin/role-prompts",
+    summary = "List role prompts",
     tag = "admin",
     params(RolePromptListQuery),
     responses(
@@ -85,6 +86,7 @@ pub async fn list_role_prompts(
 #[utoipa::path(
     get,
     path = "/admin/role-prompts/{prompt_id}",
+    summary = "Get a role prompt",
     tag = "admin",
     params(("prompt_id" = Uuid, Path, description = "Prompt id")),
     responses(
@@ -126,6 +128,7 @@ pub async fn get_role_prompt(
 #[utoipa::path(
     post,
     path = "/admin/role-prompts",
+    summary = "Create a role prompt",
     tag = "admin",
     request_body = RolePromptCreate,
     responses(
@@ -194,6 +197,7 @@ pub async fn create_role_prompt(
 #[utoipa::path(
     put,
     path = "/admin/role-prompts/{prompt_id}",
+    summary = "Update a role prompt",
     tag = "admin",
     request_body = RolePromptUpdate,
     params(("prompt_id" = Uuid, Path, description = "Prompt id")),
@@ -276,6 +280,7 @@ pub async fn update_role_prompt(
 #[utoipa::path(
     delete,
     path = "/admin/role-prompts/{prompt_id}",
+    summary = "Delete a role prompt",
     tag = "admin",
     params(("prompt_id" = Uuid, Path, description = "Prompt id")),
     responses(
@@ -328,6 +333,7 @@ pub async fn delete_role_prompt(
 #[utoipa::path(
     get,
     path = "/admin/department-prompts",
+    summary = "List department prompt assignments",
     tag = "admin",
     params(DepartmentPromptAssignmentListQuery),
     responses(
@@ -377,6 +383,7 @@ pub async fn list_department_prompts(
 #[utoipa::path(
     post,
     path = "/admin/department-prompts",
+    summary = "Assign a prompt to a department",
     tag = "admin",
     request_body = DepartmentPromptAssignmentCreate,
     responses(
@@ -455,6 +462,7 @@ pub async fn assign_department_prompt(
 #[utoipa::path(
     put,
     path = "/admin/department-prompts/{assignment_id}",
+    summary = "Update a department prompt assignment",
     tag = "admin",
     request_body = DepartmentPromptAssignmentUpdate,
     params(("assignment_id" = Uuid, Path, description = "Assignment id")),
@@ -507,6 +515,7 @@ pub async fn update_department_prompt(
 #[utoipa::path(
     delete,
     path = "/admin/department-prompts/{assignment_id}",
+    summary = "Delete a department prompt assignment",
     tag = "admin",
     params(("assignment_id" = Uuid, Path, description = "Assignment id")),
     responses(
@@ -546,6 +555,7 @@ pub async fn delete_department_prompt(
 #[utoipa::path(
     get,
     path = "/admin/prompt-metrics",
+    summary = "Get prompt metrics",
     tag = "admin",
     params(PromptMetricsQuery),
     responses(

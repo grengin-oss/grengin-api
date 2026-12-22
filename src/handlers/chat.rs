@@ -469,6 +469,7 @@ pub async fn get_chat_by_id(
 #[utoipa::path(
     put,
     path = "/chat/{chat_id}",
+    summary = "Update a chat",
     tag = "chat",
     params(
         ("chat_id" = Uuid, Path, description = "Unique identifier for the conversation"),
@@ -549,6 +550,7 @@ pub async fn update_chat_by_id(
 #[utoipa::path(
     delete,
     path = "/chat/{chat_id}",
+    summary = "Delete a chat",
     tag = "chat",
     params(
         ("chat_id" = Uuid, Path, description = "Unique identifier for the conversation"),

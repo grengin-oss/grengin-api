@@ -31,6 +31,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/skills",
+    summary = "List organization skills",
     tag = "skills",
     params(
         ("limit" = Option<u64>, Query, description = "Items per page (default: 20, max: 100)"),
@@ -76,6 +77,7 @@ pub async fn list_skills(
 #[utoipa::path(
     get,
     path = "/skills/{id}",
+    summary = "Get an organization skill",
     tag = "skills",
     params(("id" = Uuid, Path, description = "Skill id")),
     responses(
@@ -100,6 +102,7 @@ pub async fn get_skill(
 #[utoipa::path(
     post,
     path = "/admin/skills",
+    summary = "Create an organization skill",
     tag = "skills",
     request_body = SkillCreateRequest,
     responses(
@@ -142,6 +145,7 @@ pub async fn create_skill(
 #[utoipa::path(
     put,
     path = "/admin/skills/{id}",
+    summary = "Update an organization skill",
     tag = "skills",
     params(("id" = Uuid, Path, description = "Skill id")),
     request_body = SkillUpdateRequest,
@@ -188,6 +192,7 @@ pub async fn update_skill(
 #[utoipa::path(
     delete,
     path = "/admin/skills/{id}",
+    summary = "Delete an organization skill",
     tag = "skills",
     params(("id" = Uuid, Path, description = "Skill id")),
     responses(
@@ -234,6 +239,7 @@ pub async fn delete_skill(
 #[utoipa::path(
     get,
     path = "/conversations/{conversation_id}/skills",
+    summary = "List a conversation's skills",
     tag = "skills",
     params(("conversation_id" = Uuid, Path, description = "Conversation id")),
     responses(
@@ -276,6 +282,7 @@ pub async fn list_conversation_skill_links(
 #[utoipa::path(
     post,
     path = "/conversations/{conversation_id}/skills",
+    summary = "Link a skill to a conversation",
     tag = "skills",
     params(("conversation_id" = Uuid, Path, description = "Conversation id")),
     request_body = LinkSkillRequest,
@@ -318,6 +325,7 @@ pub async fn link_skill(
 #[utoipa::path(
     delete,
     path = "/conversations/{conversation_id}/skills/{skill_id}",
+    summary = "Unlink a skill from a conversation",
     tag = "skills",
     params(
         ("conversation_id" = Uuid, Path, description = "Conversation id"),

@@ -23,7 +23,9 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/branding",
+    summary = "Get public branding",
     tag = "branding",
+    security(()),
     responses(
        (status = 200, body = Branding),
        (status = 503, content_type = "application/json", body = Error, description = "DB timeout/unavailable (code=5001/5000)"),
@@ -39,6 +41,7 @@ pub async fn get_branding(
 #[utoipa::path(
     get,
     path = "/admin/branding",
+    summary = "Get branding settings",
     tag = "admin",
     responses(
        (status = 200, body = Branding),
@@ -59,6 +62,7 @@ pub async fn get_admin_branding(
 #[utoipa::path(
     put,
     path = "/admin/branding",
+    summary = "Update branding settings",
     tag = "admin",
     request_body = BrandingUpdate,
     responses(

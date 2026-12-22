@@ -30,6 +30,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/analytics/overview",
+    summary = "Get the usage analytics overview",
     tag = "analytics",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -80,6 +81,7 @@ pub async fn get_analytics_overview(
 #[utoipa::path(
     get,
     path = "/admin/analytics/users",
+    summary = "Get usage analytics by user",
     tag = "analytics",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -132,6 +134,7 @@ pub async fn get_user_analytics(
 #[utoipa::path(
     get,
     path = "/admin/analytics/departments",
+    summary = "Get usage analytics by department",
     tag = "analytics",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -179,6 +182,7 @@ pub async fn get_department_analytics(
 #[utoipa::path(
     get,
     path = "/admin/analytics/timeseries",
+    summary = "Get usage analytics over time",
     tag = "analytics",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),

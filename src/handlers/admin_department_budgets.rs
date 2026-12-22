@@ -71,6 +71,7 @@ pub fn departments_budget_select() -> sea_orm::Select<departments::Entity> {
 #[utoipa::path(
     get,
     path = "/admin/departments/{department_id}/budget",
+    summary = "Get a department's budget",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "Unique identifier for the department")

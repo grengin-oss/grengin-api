@@ -13,9 +13,12 @@ use reqwest::StatusCode;
 #[utoipa::path(
     post,
     path = "/auth/refresh",
-    tag = "admin",
+    summary = "Exchange a refresh token for a new access token",
+    tag = "auth",
     request_body = RefreshToken,
+    security(()),
     responses(
+       (status = 200, body = AuthToken),
        (status = 400, content_type = "application/json", body = Error, description = "Missing credentials (code=6102)"),
        (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired refresh token, or the user was deleted (code=6103)"),
        (status = 401, content_type = "application/json", body = Error, description = "Account deactivated or suspended (code=6105)"),

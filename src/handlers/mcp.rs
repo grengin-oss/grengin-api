@@ -66,6 +66,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/mcp-servers",
+    summary = "List MCP servers (admin)",
     tag = "admin",
     params(
         ("status" = Option<String>, Query, description = "Filter servers by status"),
@@ -236,6 +237,7 @@ pub async fn create_mcp_server(
 #[utoipa::path(
     get,
     path = "/admin/mcp-servers/{server_id}",
+    summary = "Get an MCP server",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -374,6 +376,7 @@ pub async fn update_mcp_server(
 #[utoipa::path(
     delete,
     path = "/admin/mcp-servers/{server_id}",
+    summary = "Delete an MCP server",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -405,6 +408,7 @@ pub async fn delete_mcp_server(
 #[utoipa::path(
     post,
     path = "/admin/mcp-servers/{server_id}/test",
+    summary = "Test an MCP server's connection",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -427,6 +431,7 @@ pub async fn test_mcp_server(
 #[utoipa::path(
     post,
     path = "/admin/mcp-servers/{server_id}/sync-tools",
+    summary = "Sync an MCP server's tools",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -672,6 +677,7 @@ pub async fn update_mcp_server_access(
 #[utoipa::path(
     get,
     path = "/admin/mcp-servers/{server_id}/tools/access",
+    summary = "Get access rules for an MCP server's tools",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -735,6 +741,7 @@ pub async fn get_mcp_server_tools_access(
 #[utoipa::path(
     put,
     path = "/admin/mcp-servers/{server_id}/tools/access",
+    summary = "Update access rules for an MCP server's tools",
     tag = "admin",
     request_body = BulkToolAccessUpdate,
     params(
@@ -805,6 +812,7 @@ pub async fn update_mcp_server_tools_access(
 #[utoipa::path(
     get,
     path = "/admin/mcp-tools/{tool_id}/access",
+    summary = "Get an MCP tool's access rules",
     tag = "admin",
     params(
         ("tool_id" = Uuid, Path, description = "MCP tool id")
@@ -855,6 +863,7 @@ pub async fn get_mcp_tool_access(
 #[utoipa::path(
     put,
     path = "/admin/mcp-tools/{tool_id}/access",
+    summary = "Update an MCP tool's access rules",
     tag = "admin",
     request_body = McpToolAccessUpdate,
     params(
@@ -904,6 +913,7 @@ pub async fn update_mcp_tool_access(
 #[utoipa::path(
     get,
     path = "/mcp/tools",
+    summary = "List MCP tools",
     tag = "mcp",
     params(
         ("server_id" = Option<Uuid>, Query, description = "Filter tools by server id"),
@@ -946,6 +956,7 @@ pub async fn list_mcp_tools(
 #[utoipa::path(
     get,
     path = "/mcp/connections",
+    summary = "List your MCP connections",
     tag = "mcp",
     responses(
         (status = 200, body = McpUserConnections)
@@ -1042,6 +1053,7 @@ pub async fn save_mcp_credential(
 #[utoipa::path(
     get,
     path = "/mcp/oauth/callback",
+    summary = "Handle an MCP server's OAuth callback",
     tag = "mcp",
     params(
         ("code" = Option<String>, Query, description = "Authorization code"),
@@ -1066,6 +1078,7 @@ pub async fn mcp_oauth_callback(
 #[utoipa::path(
     post,
     path = "/mcp/connections/{server_id}/disconnect",
+    summary = "Disconnect from an MCP server",
     tag = "mcp",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -1095,6 +1108,7 @@ pub async fn disconnect_mcp_connection(
 #[utoipa::path(
     get,
     path = "/mcp/effective-access",
+    summary = "Get your effective MCP access",
     tag = "mcp",
     responses(
         (status = 200, body = McpEffectiveAccessResponse),

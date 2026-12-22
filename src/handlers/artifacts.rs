@@ -20,6 +20,7 @@ use uuid::Uuid;
 #[utoipa::path(
     get,
     path = "/artifacts/{id}",
+    summary = "Get an artifact",
     tag = "artifacts",
     params(
         ("id" = Uuid, Path, description = "Artifact ID"),
@@ -60,6 +61,7 @@ pub async fn get_artifact(
 #[utoipa::path(
     get,
     path = "/conversations/{id}/artifacts",
+    summary = "List a conversation's artifacts",
     tag = "artifacts",
     params(
         ("id" = Uuid, Path, description = "Conversation ID"),
@@ -104,6 +106,7 @@ pub async fn list_conversation_artifacts(
 #[utoipa::path(
     delete,
     path = "/artifacts/{id}",
+    summary = "Delete an artifact",
     tag = "artifacts",
     params(
         ("id" = Uuid, Path, description = "Artifact ID"),

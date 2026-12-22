@@ -43,6 +43,7 @@ use uuid::Uuid;
 #[utoipa::path(
     get,
     path = "/admin/users/{user_id}",
+    summary = "Get a user",
     tag = "admin",
     params(
         ("user_id" = Uuid, Path, description = "User id")
@@ -117,6 +118,7 @@ pub async fn get_user_by_id(
 #[utoipa::path(
     get,
     path = "/admin/users",
+    summary = "List users",
     tag = "admin",
     params(
         ("limit" = Option<u64>, Query, description = "Default value : 20"),
@@ -281,6 +283,7 @@ pub async fn get_users(
 #[utoipa::path(
     post,
     path = "/admin/users",
+    summary = "Add a user",
     tag = "admin",
     request_body = UserCreate,
     responses(
@@ -315,6 +318,7 @@ pub async fn add_new_user(
 #[utoipa::path(
     put,
     path = "/admin/users/{user_id}",
+    summary = "Update a user",
     tag = "admin",
     params(
         ("user_id" = Uuid, Path, description = "User id")
@@ -424,6 +428,7 @@ pub async fn update_user(
 #[utoipa::path(
     patch,
     path = "/admin/users/{user_id}/status",
+    summary = "Change a user's account status",
     tag = "admin",
     params(
         ("user_id" = Uuid, Path, description = "User id")
@@ -495,6 +500,7 @@ pub async fn patch_user_status(
 #[utoipa::path(
     delete,
     path = "/admin/users/{user_id}",
+    summary = "Delete a user",
     tag = "admin",
     params(
         ("user_id" = Uuid, Path, description = "User id")

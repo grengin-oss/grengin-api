@@ -5,7 +5,7 @@ use utoipa::{
     Modify,
     openapi::{
         self,
-        security::{HttpAuthScheme, HttpBuilder, SecurityScheme},
+        security::{HttpAuthScheme, HttpBuilder, SecurityRequirement, SecurityScheme},
     },
 };
 
@@ -27,5 +27,24 @@ impl Modify for ApiSecurityAddon {
                     .build(),
             ),
         );
+
+        // Swagger UI sends the token only to operations that ask for it. Public ones opt out
+        // with `security(())`, so a new endpoint can't be left without it by accident.
+        for item in openapi.paths.paths.values_mut() {
+            for operation in [
+                &mut item.get,
+                &mut item.put,
+                &mut item.post,
+                &mut item.delete,
+                &mut item.patch,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                operation.security.get_or_insert_with(|| {
+                    vec![SecurityRequirement::new("bearerAuth", Vec::<String>::new())]
+                });
+            }
+        }
     }
 }

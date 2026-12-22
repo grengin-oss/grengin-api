@@ -611,6 +611,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_operation_is_documented_and_declares_its_sign_in() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI JSON");
+        let mut public = Vec::new();
+        for (path, item) in document["paths"].as_object().expect("paths") {
+            for (method, operation) in item.as_object().expect("path item") {
+                let name = format!("{method} {path}");
+                assert!(
+                    operation["summary"].is_string() || operation["description"].is_string(),
+                    "{name} has no summary or description"
+                );
+                let responses = operation["responses"].as_object().expect("responses");
+                assert!(
+                    responses
+                        .keys()
+                        .any(|status| status.starts_with('2') || status.starts_with('3')),
+                    "{name} has no success response"
+                );
+                let mut parameters: Vec<_> = operation["parameters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| (p["in"].to_string(), p["name"].to_string()))
+                    .collect();
+                let listed = parameters.len();
+                parameters.sort();
+                parameters.dedup();
+                assert_eq!(parameters.len(), listed, "{name} repeats a parameter");
+                if operation["security"][0].get("bearerAuth").is_none() {
+                    public.push(path.clone());
+                }
+            }
+        }
+        assert_eq!(public.len(), 17, "public operations: {public:?}");
+        assert!(public.iter().all(|path| {
+            path == "/branding"
+                || ["/auth/", "/discovery/", "/errors/"]
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix))
+        }));
+    }
+
+    #[test]
     fn engine_list_documents_its_balance_switch() {
         let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI JSON");
         let operation = &document["paths"]["/admin/ai-engines"]["get"];

@@ -24,6 +24,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/system-metrics",
+    summary = "Get system metrics",
     tag = "admin",
     responses(
         (status = 200, body = SystemMetricsResponse),

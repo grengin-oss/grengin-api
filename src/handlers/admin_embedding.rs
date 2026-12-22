@@ -23,6 +23,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/embedding-config",
+    summary = "Get the embedding configuration",
     tag = "admin",
     responses(
        (status = 200, body = EmbeddingConfigResponse),
@@ -56,6 +57,7 @@ pub async fn get_embedding_config(
 #[utoipa::path(
     put,
     path = "/admin/embedding-config",
+    summary = "Update the embedding configuration",
     tag = "admin",
     request_body = EmbeddingConfigUpdateRequest,
     responses(

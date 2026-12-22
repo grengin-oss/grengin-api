@@ -25,6 +25,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/me/system-prompt",
+    summary = "Get your system prompt",
     tag = "me",
     responses(
         (status = 200, body = SystemPromptResponse),
@@ -65,6 +66,7 @@ pub async fn get_my_system_prompt(
 #[utoipa::path(
     put,
     path = "/me/system-prompt",
+    summary = "Set your system prompt",
     tag = "me",
     request_body = UserPromptPreferenceRequest,
     responses(
@@ -175,6 +177,7 @@ pub async fn set_my_system_prompt(
 #[utoipa::path(
     delete,
     path = "/me/system-prompt",
+    summary = "Reset your system prompt",
     tag = "me",
     responses(
         (status = 204),
@@ -210,6 +213,7 @@ pub async fn reset_my_system_prompt(
 #[utoipa::path(
     post,
     path = "/me/system-prompt/feedback",
+    summary = "Submit feedback on your system prompt",
     tag = "me",
     request_body = PromptFeedbackRequest,
     responses(
