@@ -98,6 +98,7 @@ pub mod pdf_text;
 pub mod permission_grants;
 pub mod project_helpers;
 pub mod project_source_processing;
+pub mod provider_balance;
 pub mod provider_chat;
 pub mod provider_manifests;
 pub mod provider_models;

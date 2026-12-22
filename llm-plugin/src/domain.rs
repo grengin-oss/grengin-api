@@ -413,3 +413,18 @@ pub struct ProviderModel {
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub metadata: Value,
 }
+
+/// One currency's balance; amounts are millionths of the currency unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountBalance {
+    pub currency: String,
+    pub available_micros: i64,
+    pub granted_micros: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BalanceReport {
+    pub balances: Vec<AccountBalance>,
+    pub can_use: Option<bool>,
+    pub top_up_url: Option<String>,
+}

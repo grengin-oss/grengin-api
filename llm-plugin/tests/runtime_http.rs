@@ -2691,3 +2691,228 @@ async fn other_rejections_and_a_second_grant_rejection_are_never_retried() {
     );
     assert_eq!(requests.lock().await.len(), 2);
 }
+
+fn auth_header() -> Value {
+    json!({"Authorization": {"secret": "api_key", "prefix": "Bearer "}})
+}
+
+fn balance_provider(base_url: &str, balance: Value) -> DeclarativeProvider {
+    DeclarativeProvider::new(
+        manifest(base_url, json!({}), json!({"balance": balance})),
+        runtime(base_url.to_string()),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn balance_reads_every_currency_from_the_origin_with_the_engine_credential() {
+    let (base_url, requests) = serve(vec![MockResponse::json(
+        "200 OK",
+        &json!({
+            "is_available": true,
+            "balance_infos": [
+                {"currency": "CNY", "total_balance": "110.00", "granted_balance": "10.00"},
+                {"currency": "usd", "total_balance": 3.5, "granted_balance": "0.00"}
+            ]
+        }),
+    )])
+    .await;
+    let provider = balance_provider(
+        &base_url,
+        json!({
+            "method": "GET",
+            "bodyEncoding": "none",
+            "path": "/user/balance",
+            "fromOrigin": true,
+            "headers": auth_header(),
+            "response": {
+                "balancesPointer": "/balance_infos",
+                "currencyPointer": "/currency",
+                "availablePointer": "/total_balance",
+                "grantedPointer": "/granted_balance",
+                "canUsePointer": "/is_available",
+                "topUpUrl": "https://platform.example.com/top_up"
+            }
+        }),
+    );
+    let report = provider.balance().unwrap().balance().await.unwrap();
+    assert_eq!(report.can_use, Some(true));
+    assert_eq!(
+        report.top_up_url.as_deref(),
+        Some("https://platform.example.com/top_up")
+    );
+    assert_eq!(report.balances.len(), 2);
+    assert_eq!(report.balances[0].currency, "CNY");
+    assert_eq!(report.balances[0].available_micros, 110_000_000);
+    assert_eq!(report.balances[0].granted_micros, Some(10_000_000));
+    assert_eq!(report.balances[1].currency, "USD");
+    assert_eq!(report.balances[1].available_micros, 3_500_000);
+
+    let requests = requests.lock().await;
+    assert!(requests[0].head.starts_with("GET /user/balance HTTP/1.1"));
+    assert!(
+        requests[0]
+            .head
+            .to_ascii_lowercase()
+            .contains("authorization: bearer super-secret")
+    );
+}
+
+#[tokio::test]
+async fn balance_currency_can_follow_the_effective_host() {
+    let (base_url, requests) = serve(vec![MockResponse::json(
+        "200 OK",
+        &json!({"code": 0, "data": {"available_balance": 0, "voucher_balance": 46.58}}),
+    )])
+    .await;
+    let provider = balance_provider(
+        &base_url,
+        json!({
+            "method": "GET",
+            "bodyEncoding": "none",
+            "path": "users/me/balance",
+            "headers": auth_header(),
+            "response": {
+                "currencyByHost": {"127.0.0.1": "CNY"},
+                "currency": "USD",
+                "availablePointer": "/data/available_balance",
+                "grantedPointer": "/data/voucher_balance"
+            }
+        }),
+    );
+    let report = provider.balance().unwrap().balance().await.unwrap();
+    assert_eq!(report.balances[0].currency, "CNY");
+    assert_eq!(report.balances[0].available_micros, 0);
+    assert_eq!(report.balances[0].granted_micros, Some(46_580_000));
+    assert_eq!(report.can_use, Some(false));
+    assert!(
+        requests.lock().await[0]
+            .head
+            .starts_with("GET /v1/users/me/balance HTTP/1.1")
+    );
+}
+
+#[tokio::test]
+async fn a_refused_balance_request_falls_back_once() {
+    let (base_url, requests) = serve(vec![
+        MockResponse::json(
+            "403 Forbidden",
+            &json!({"error": "management key required"}),
+        ),
+        MockResponse::json(
+            "200 OK",
+            &json!({"data": {"limit": 100, "limit_remaining": 74.5, "usage": 25.5}}),
+        ),
+    ])
+    .await;
+    let provider = balance_provider(
+        &base_url,
+        json!({
+            "method": "GET",
+            "bodyEncoding": "none",
+            "path": "credits",
+            "headers": auth_header(),
+            "response": {
+                "currency": "USD",
+                "totalPointer": "/data/total_credits",
+                "usedPointer": "/data/total_usage"
+            },
+            "onRefused": {
+                "method": "GET",
+                "bodyEncoding": "none",
+                "path": "key",
+                "headers": auth_header(),
+                "response": {"currency": "USD", "availablePointer": "/data/limit_remaining"}
+            }
+        }),
+    );
+    let report = provider.balance().unwrap().balance().await.unwrap();
+    assert_eq!(report.balances[0].available_micros, 74_500_000);
+    assert_eq!(report.can_use, Some(true));
+    let requests = requests.lock().await;
+    assert!(requests[0].head.starts_with("GET /v1/credits HTTP/1.1"));
+    assert!(requests[1].head.starts_with("GET /v1/key HTTP/1.1"));
+}
+
+#[tokio::test]
+async fn balance_total_minus_used_and_unusable_amounts() {
+    let (base_url, _) = serve(vec![
+        MockResponse::json(
+            "200 OK",
+            &json!({"data": {"total_credits": 100.5, "total_usage": 25.75}}),
+        ),
+        MockResponse::json("200 OK", &json!({"data": {"total_credits": null}})),
+    ])
+    .await;
+    let provider = balance_provider(
+        &base_url,
+        json!({
+            "method": "GET",
+            "bodyEncoding": "none",
+            "path": "credits",
+            "headers": auth_header(),
+            "response": {
+                "currency": "USD",
+                "totalPointer": "/data/total_credits",
+                "usedPointer": "/data/total_usage"
+            }
+        }),
+    );
+    let balance = provider.balance().unwrap();
+    assert_eq!(
+        balance.balance().await.unwrap().balances[0].available_micros,
+        74_750_000
+    );
+    assert!(matches!(
+        balance.balance().await,
+        Err(ProviderError::ResponseMapping(_))
+    ));
+}
+
+#[test]
+fn balance_is_optional_and_strictly_validated() {
+    let base_url = "https://api.example.com/v1/";
+    let plain = DeclarativeProvider::new(
+        manifest(base_url, json!({}), json!({})),
+        runtime(base_url.to_string()),
+    )
+    .unwrap();
+    assert!(plain.balance().is_none());
+    let serialized = serde_json::to_value(plain.manifest()).unwrap();
+    assert!(serialized["operations"].get("balance").is_none());
+
+    let valid = json!({
+        "method": "GET",
+        "bodyEncoding": "none",
+        "path": "credits",
+        "headers": auth_header(),
+        "response": {"currency": "USD", "availablePointer": "/data/remaining"}
+    });
+    let rejects = |balance: Value| {
+        let value = manifest_value(base_url, json!({}), json!({"balance": balance}));
+        ProviderManifestV1::from_json(&serde_json::to_vec(&value).unwrap()).is_err()
+    };
+    assert!(!rejects(valid.clone()));
+    let with = |pointer: &str, value: Value| {
+        let mut balance = valid.clone();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        balance.pointer_mut(parent).unwrap()[key] = value;
+        balance
+    };
+    assert!(rejects(with("/method", json!("POST"))));
+    assert!(rejects(with("/response/currency", Value::Null)));
+    assert!(rejects(with("/response/currency", json!("usd"))));
+    assert!(rejects(with(
+        "/response/totalPointer",
+        json!("/data/total")
+    )));
+    assert!(rejects(with(
+        "/response/topUpUrl",
+        json!("http://example.com")
+    )));
+    let mut nested = valid.clone();
+    nested["onRefused"] = valid.clone();
+    assert!(!rejects(nested.clone()));
+    nested["onRefused"]["onRefused"] = valid.clone();
+    assert!(rejects(nested));
+}

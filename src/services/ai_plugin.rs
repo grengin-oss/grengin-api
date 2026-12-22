@@ -193,6 +193,7 @@ fn engine_detail(state: &SharedState, engine: ai_engines::Model) -> AIEngineDeta
         base_url_override: engine.base_url_override,
         pending_operation: None,
         created_at: engine.created_at,
+        balance: None,
         updated_at: engine.updated_at,
     }
 }

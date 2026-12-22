@@ -9,7 +9,9 @@ use crate::{
         error::{AuthError, Error},
         permissions::{PERMISSION_AI_PLATFORM_MANAGE, PERMISSION_AI_PLATFORM_VIEW},
     },
-    dto::admin_ai::{AIEngineDetail, AIEngineModels, AIEngineUpdate, AIEngineValidation},
+    dto::admin_ai::{
+        AIEngineDetail, AIEngineModels, AIEngineUpdate, AIEngineValidation, AIEnginesQuery,
+    },
     models::ai_engines::{self, ApiKeyStatus},
     services::ai_engine_helpers::{
         find_engine, load_models_response, load_models_response_refreshed,
@@ -25,6 +27,7 @@ use crate::{
         },
         authorization::{AuthorizationService, PermissionScopeMode},
         grengin_consent::set_enabled as set_grengin_enabled,
+        provider_balance::engine_balances,
         provider_manifests,
         provider_models::{ai_model_from_info, is_chat_selectable_model, to_model_info},
         provider_runtime::{
@@ -36,7 +39,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 use chrono::Utc;
 use reqwest::StatusCode;
@@ -49,6 +52,9 @@ use sea_orm::{
     get,
     path = "/admin/ai-engines",
     tag = "admin",
+    params(
+        ("include_balance" = Option<bool>, Query, description = "true: also return each engine's provider balance (`balance`, same shape as GET /admin/ai-engines/{engine_key}/balance). The providers are asked live in parallel, so the list waits up to about 5 seconds; an engine that doesn't answer in time shows `unavailable`.")
+    ),
     responses(
        (status = 200, body = Vec<AIEngineDetail>),
        (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token (code=6103)"),
@@ -58,6 +64,7 @@ use sea_orm::{
 pub async fn get_ai_engines(
     claims: Claims,
     State(app_state): State<SharedState>,
+    Query(query): Query<AIEnginesQuery>,
 ) -> Result<(StatusCode, Json<Vec<AIEngineDetail>>), AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
     authz
@@ -92,6 +99,11 @@ pub async fn get_ai_engines(
         .map(|engine| engine.engine_key.clone())
         .collect();
     provider_manifests::prefetch(&app_state.req_client, &catalog_keys).await;
+    let mut balances = if query.include_balance.unwrap_or_default() {
+        engine_balances(&app_state, &ai_engines).await
+    } else {
+        Default::default()
+    };
 
     let response = ai_engines
         .into_iter()
@@ -124,6 +136,7 @@ pub async fn get_ai_engines(
                 plugin_config,
                 base_url_override: model.base_url_override,
                 pending_operation: None,
+                balance: balances.remove(&model.id),
                 created_at: model.created_at,
                 updated_at: model.updated_at,
             }
@@ -209,6 +222,7 @@ pub async fn get_ai_engines_by_key(
         plugin_config,
         base_url_override: model.base_url_override,
         pending_operation: None,
+        balance: None,
         created_at: model.created_at,
         updated_at: model.updated_at,
     };
@@ -557,6 +571,7 @@ pub async fn update_ai_engines_by_key(
         plugin_config,
         base_url_override: model.base_url_override,
         pending_operation: None,
+        balance: None,
         created_at: model.created_at,
         updated_at: model.updated_at,
     };
@@ -676,6 +691,7 @@ pub async fn delete_ai_engines_api_key_key(
         plugin_config,
         base_url_override: model.base_url_override,
         pending_operation: None,
+        balance: None,
         created_at: model.created_at,
         updated_at: model.updated_at,
     };
