@@ -121,6 +121,7 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
+    servers((url = "./", description = "This server")),
     paths(
         crate::handlers::connector_console::overview,
         crate::handlers::connector_console::people,

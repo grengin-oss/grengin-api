@@ -21,7 +21,8 @@
 
     <script>
       window.ui = SwaggerUIBundle({
-        url: "/openapi.json",
+        // Relative, so the page also works where a proxy serves the API under /api/.
+        url: "../openapi.json",
         dom_id: "#swagger-ui",
         presets: [
           SwaggerUIBundle.presets.apis,

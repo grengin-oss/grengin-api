@@ -100,6 +100,7 @@ mod tests {
             assert!(page.contains(&format!("./{file}")), "{file}");
             assert!(!docs_asset(file).unwrap().1.is_empty(), "{file}");
         }
+        assert!(page.contains(r#"url: "../openapi.json""#));
         assert_eq!(
             docs_asset("swagger-ui-bundle.js").unwrap().0,
             "text/javascript"
@@ -119,6 +120,7 @@ mod tests {
                 .as_object()
                 .is_some_and(|paths| !paths.is_empty())
         );
+        assert_eq!(document["servers"][0]["url"], "./");
         assert_eq!(openapi_response().status(), StatusCode::OK);
     }
 }
