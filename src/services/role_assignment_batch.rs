@@ -10,7 +10,7 @@ use axum::{
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait, sea_query::LockType,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait, sea_query::LockType,
 };
 use uuid::Uuid;
 
@@ -152,11 +152,11 @@ fn unique<T: Copy + Eq + std::hash::Hash>(items: impl IntoIterator<Item = T>) ->
 // the caller may manage this user. They run before any check of what the user holds, so a caller
 // who may not make a change learns nothing about the user's roles from the answer. Denials are
 // audited, so they run on the pool, not the batch's transaction.
-async fn check(
-    db: &DatabaseConnection,
+async fn check<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     user_id: Uuid,
-    request: UserRoleAssignmentBatchRequest,
+    request: &UserRoleAssignmentBatchRequest,
 ) -> Result<Checked, RoleBatchFailure> {
     let adds = unique(
         request
@@ -329,19 +329,36 @@ async fn find_user<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<(), Auth
         .ok_or(AuthError::ResourceNotFound)
 }
 
-// Two batches for the same user take turns here, so both can't pass the scope check below.
+// The caller's and the user's rows, in id order like department moves: batches touching either
+// person take turns, and two admins changing each other's roles can't deadlock.
+async fn lock_people(
+    txn: &DatabaseTransaction,
+    actor_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), AuthError> {
+    let locked: Vec<Uuid> = users::Entity::find()
+        .select_only()
+        .column(users::Column::Id)
+        .filter(users::Column::Id.is_in(unique([actor_id, user_id])))
+        .filter(users::Column::Status.ne(UserStatus::Deleted))
+        .order_by_asc(users::Column::Id)
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple()
+        .all(txn)
+        .await
+        .map_err(db_error("batch user lock"))?;
+    locked
+        .contains(&user_id)
+        .then_some(())
+        .ok_or(AuthError::ResourceNotFound)
+}
+
+// Runs under lock_people, so two batches for the same user can't both pass the scope check below.
 async fn settle(
     txn: &DatabaseTransaction,
     user_id: Uuid,
     checked: Checked,
 ) -> Result<Plan, RoleBatchFailure> {
-    users::Entity::find_by_id(user_id)
-        .filter(users::Column::Status.ne(UserStatus::Deleted))
-        .lock(LockType::NoKeyUpdate)
-        .one(txn)
-        .await
-        .map_err(db_error("batch user lock"))?
-        .ok_or(AuthError::ResourceNotFound)?;
     let held: HashMap<Uuid, user_role_assignments::Model> = user_role_assignments::Entity::find()
         .filter(user_role_assignments::Column::UserId.eq(user_id))
         .all(txn)
@@ -506,8 +523,18 @@ pub async fn apply_role_batch(
     user_id: Uuid,
     request: UserRoleAssignmentBatchRequest,
 ) -> Result<UserRoleAssignmentBatchResponse, RoleBatchFailure> {
-    let checked = check(db, actor_id, user_id, request).await?;
+    check(db, actor_id, user_id, &request).await?;
     let txn = db.begin().await.map_err(db_error("batch transaction"))?;
+    lock_people(&txn, actor_id, user_id).await?;
+    // Access can change between the first check and the lock, so the batch is decided again here.
+    let checked = match check(&txn, actor_id, user_id, &request).await {
+        Ok(checked) => checked,
+        Err(failure) => {
+            // Only denial audit events are written so far; they must outlive the refusal.
+            let _ = txn.commit().await;
+            return Err(failure);
+        }
+    };
     let planned = settle(&txn, user_id, checked).await?;
     let now = Utc::now();
     let mut added = Vec::new();
