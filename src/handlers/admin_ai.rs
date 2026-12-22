@@ -52,9 +52,8 @@ use sea_orm::{
     get,
     path = "/admin/ai-engines",
     tag = "admin",
-    params(
-        ("include_balance" = Option<bool>, Query, description = "Default true: each engine carries its provider balance (`balance`, same shape as GET /admin/ai-engines/{engine_key}/balance). Providers are asked live in parallel and cached for 30 seconds; the list waits at most about 5 seconds, and an engine that doesn't answer in time shows `unavailable`. false skips the provider calls.")
-    ),
+    description = "All AI engines, ready ones first. By default each engine carries `balance`, its provider account's balance in the same shape as GET /admin/ai-engines/{engine_key}/balance. Providers are asked live and in parallel, and each answer is reused for up to 30 seconds, so a cold list can take up to about 5 seconds; an engine that doesn't answer in time shows status `unavailable`. Pass `include_balance=false` for a fast list with no provider calls and no `balance`.",
+    params(AIEnginesQuery),
     responses(
        (status = 200, body = Vec<AIEngineDetail>),
        (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token (code=6103)"),

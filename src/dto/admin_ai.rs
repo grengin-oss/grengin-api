@@ -10,7 +10,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -68,13 +68,18 @@ pub struct AIEngineDetail {
     pub pending_operation: Option<GrenginOperationStatus>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// On `GET /admin/ai-engines` unless `include_balance=false`.
+    /// The engine's provider balance. Present on `GET /admin/ai-engines` unless
+    /// `include_balance=false`; absent on every other endpoint that returns an engine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance: Option<AIEngineBalance>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct AIEnginesQuery {
+    /// Include each engine's provider balance (`balance`). Default `true`. Pass `false` for a
+    /// fast list: no provider is called and `balance` is left out.
+    #[param(default = true, example = false)]
     pub include_balance: Option<bool>,
 }
 
@@ -395,6 +400,9 @@ mod tests {
     }
 }
 
+/// `available`: `balances` holds the provider's figures. `unsupported`: the provider reports no
+/// balance (no outbound call is made). `missing_api_key`: the engine has no key to ask with.
+/// `unavailable`: the provider couldn't be reached, refused, or didn't answer in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BalanceStatus {
@@ -407,8 +415,13 @@ pub enum BalanceStatus {
 /// One currency's balance. Amounts are millionths of the currency unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ProviderBalance {
+    /// ISO 4217 code, e.g. `USD`.
+    #[schema(example = "USD")]
     pub currency: String,
+    /// Spendable amount in millionths (7670000 = 7.67). Negative when the account is overdrawn.
+    #[schema(example = 7670000)]
     pub available_micros: i64,
+    /// The part of the available amount that was granted (promotional credit), when reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub granted_micros: Option<i64>,
 }
@@ -419,10 +432,14 @@ pub struct ProviderBalance {
 pub struct AIEngineBalance {
     pub engine_key: String,
     pub status: BalanceStatus,
+    /// One entry per currency; empty unless `status` is `available`.
     pub balances: Vec<ProviderBalance>,
+    /// Whether the provider says the account can serve requests now, when it reports that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub can_use: Option<bool>,
+    /// Where an admin adds credit, when the provider has such a page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_up_url: Option<String>,
+    /// When this balance was read from the provider (results are reused for up to 30 seconds).
     pub checked_at: DateTime<Utc>,
 }

@@ -611,6 +611,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn engine_list_documents_its_balance_switch() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI JSON");
+        let operation = &document["paths"]["/admin/ai-engines"]["get"];
+        assert!(
+            operation["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("include_balance=false"))
+        );
+        let parameter = operation["parameters"]
+            .as_array()
+            .and_then(|parameters| {
+                parameters
+                    .iter()
+                    .find(|parameter| parameter["name"] == "include_balance")
+            })
+            .expect("include_balance parameter");
+        assert_eq!(parameter["in"], "query");
+        assert_eq!(parameter["schema"]["default"], true);
+        assert!(
+            parameter["description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            document["components"]["schemas"]["AIEngineDetail"]["properties"]
+                .get("balance")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn connector_console_endpoints_and_permissions_are_documented() {
         let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI JSON");
         for suffix in ["overview", "people", "executions"] {
