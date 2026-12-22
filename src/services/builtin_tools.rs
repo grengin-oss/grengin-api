@@ -16,6 +16,7 @@ use crate::{
     models::{files, mcp_access_policies::McpPermission, skills},
     services::{
         file_storage::{FileWrite, StorageCategory, replace_file_bytes, store_file_bytes},
+        llm_usage_gate::estimate_text_tokens,
         mcp_tools::McpToolDescriptor,
         npm_cdn,
         sandbox_runner::{self, RunOutcome, SandboxRun},
@@ -27,6 +28,8 @@ pub const FLINT_CHART_SKILL: &str = "flint-chart-author";
 pub const CODE_INTERPRETER_SKILL: &str = "code-interpreter";
 pub const FLINT_CHART_VERSION: &str = "1.2.1";
 const EXPERIMENT_FLAG: &str = "EXPERIMENTAL_JS_SANDBOX";
+// The Flint guide adds about 10,000 tokens to every request, so charts can be left out.
+const CHARTS_FLAG: &str = "EXPERIMENTAL_FLINT_CHARTS";
 const MODEL_LOG_CHARS: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +130,11 @@ pub fn experiment_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var(EXPERIMENT_FLAG).is_ok_and(|v| v == "1"))
 }
 
+fn charts_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(CHARTS_FLAG).map_or(true, |v| v != "0"))
+}
+
 // Kept out of the database so a server can go back to a build without the experiment: a seeded
 // migration would stop older builds from starting, and leftover built-in rows would reach every chat.
 // The Flint text is Microsoft's flint-chart-author SKILL.md, vendored unchanged from
@@ -167,6 +175,7 @@ pub fn experimental_skills() -> Vec<skills::Model> {
     let now = chrono::Utc::now();
     EXPERIMENTAL_SKILLS
         .iter()
+        .filter(|(_, identifier, ..)| *identifier != FLINT_CHART_SKILL || charts_enabled())
         .map(
             |&(id, identifier, name, description, avatar, instructions)| skills::Model {
                 id,
@@ -185,6 +194,17 @@ pub fn experimental_skills() -> Vec<skills::Model> {
             },
         )
         .collect()
+}
+
+/// Prompt tokens the built-in skills take. They come on top of the context budget: that budget is
+/// smaller than the chart guide, so counting them would leave no room for project files.
+pub fn builtin_prompt_tokens(active_skills: &[skills::Model]) -> usize {
+    active_skills
+        .iter()
+        .filter(|skill| EXPERIMENTAL_SKILLS.iter().any(|(id, ..)| *id == skill.id))
+        .filter_map(|skill| skill.instructions.as_deref())
+        .map(|text| usize::try_from(estimate_text_tokens(text)).unwrap_or_default())
+        .sum()
 }
 
 /// Adds the built-in tools whose skills are active. Call after connector tools are named, so
@@ -262,7 +282,7 @@ pub async fn execute(
     let purpose = args
         .get("purpose")
         .and_then(Value::as_str)
-        .map(str::to_owned);
+        .map(|purpose| purpose.replace('\0', ""));
     let code = match tool {
         BuiltinTool::RunJs => args.get("code").and_then(Value::as_str).map(str::to_owned),
         BuiltinTool::ValidateFlintChart => args
@@ -296,20 +316,17 @@ pub async fn execute(
     let shown_code = (tool == BuiltinTool::ValidateFlintChart).then(|| code.clone());
     let details = details(shown_code, purpose, &run, files, store_error);
     let model_output = model_output(tool, &details, &code);
-    let (state, timeout_s) = match details.outcome {
-        CodeRunOutcome::Ok => (ToolCallState::Done, None),
-        CodeRunOutcome::TimedOut => (
-            ToolCallState::TimedOut,
-            Some(sandbox_runner::WALL_LIMIT.as_secs()),
-        ),
-        CodeRunOutcome::Unavailable => (ToolCallState::Unreachable, None),
-        _ => (ToolCallState::AppError, None),
+    let state = match details.outcome {
+        CodeRunOutcome::Ok => ToolCallState::Done,
+        CodeRunOutcome::TimedOut => ToolCallState::TimedOut,
+        CodeRunOutcome::Unavailable => ToolCallState::Unreachable,
+        _ => ToolCallState::AppError,
     };
     BuiltinRun {
         is_error: details.outcome != CodeRunOutcome::Ok,
         details,
         state,
-        timeout_s,
+        timeout_s: run.timeout_s,
         model_output,
     }
 }
@@ -612,6 +629,30 @@ mod tests {
                 Some(BuiltinTool::ValidateFlintChart)
             );
         }
+    }
+
+    #[test]
+    fn only_the_built_in_skills_count_as_extra_prompt() {
+        let skill = |id: u128, text: &str| skills::Model {
+            id: Uuid::from_u128(id),
+            identifier: "x".into(),
+            name: "x".into(),
+            description: None,
+            avatar: None,
+            instructions: Some(text.into()),
+            tools_config: None,
+            is_builtin: true,
+            is_active: true,
+            department_id: None,
+            user_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        assert_eq!(builtin_prompt_tokens(&[skill(1, "12345678")]), 0);
+        assert_eq!(
+            builtin_prompt_tokens(&[skill(1, "12345678"), skill(3, "12345678")]),
+            2
+        );
     }
 
     #[test]

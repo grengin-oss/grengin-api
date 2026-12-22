@@ -267,3 +267,53 @@ fn syntax_errors_and_thrown_values_are_reported() {
     assert_eq!(report.outcome, ChildOutcome::ScriptError);
     assert!(report.error.unwrap().message.contains("\"code\":7"));
 }
+
+#[test]
+fn waiting_for_a_package_does_not_use_up_the_run_time() {
+    struct SlowHost;
+    impl ModuleHost for SlowHost {
+        fn fetch(&mut self, _url: &str, _importer: &str) -> Result<String, String> {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            Ok("export const x = 1;".into())
+        }
+    }
+    let limits = RunLimits {
+        cpu_ms: 400,
+        ..RunLimits::default()
+    };
+    let slow = |code: &'static str| {
+        on_engine_stack(move || run(code, limits, Rc::new(RefCell::new(SlowHost))))
+    };
+    let report = slow(
+        "import { x } from 'npm:demo@1.0.0'; let n = 0; for (let i = 0; i < 1e5; i++) n += x; export default n;",
+    );
+    assert_eq!(report.outcome, ChildOutcome::Ok, "{:?}", report.error);
+    let report = slow("import 'npm:demo@1.0.0'; while (true) {}");
+    assert_eq!(report.outcome, ChildOutcome::TimedOut);
+    assert!(report.error.unwrap().message.contains("ran for more than"));
+}
+
+#[test]
+fn a_very_deep_result_comes_back_as_text() {
+    let report = run_code("let a = 1; for (let i = 0; i < 110; i++) a = [a]; export default a;");
+    assert_eq!(report.outcome, ChildOutcome::Ok, "{:?}", report.error);
+    let result = report.result.unwrap();
+    assert_eq!(result["truncated"], true);
+    assert!(result["text"].as_str().unwrap().starts_with("[[["));
+}
+
+#[test]
+fn half_an_emoji_becomes_the_replacement_character() {
+    let report = run_code(
+        r#"
+        const half = "😀".slice(0, 1);
+        console.log("cut " + half);
+        grengin.writeFile("a.txt", half);
+        export default new TextEncoder().encode(half).length;
+        "#,
+    );
+    assert_eq!(report.outcome, ChildOutcome::Ok, "{:?}", report.error);
+    assert_eq!(report.logs[0].text, "cut \u{fffd}");
+    assert_eq!(file_bytes(&report, "a.txt"), "\u{fffd}".as_bytes());
+    assert_eq!(report.result, Some(serde_json::json!(3)));
+}

@@ -246,7 +246,7 @@ pub struct CodeRunError {
     pub stack: Option<String>,
 }
 
-#[derive(Clone, Serialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct GeneratedFile {
     pub file_id: Uuid,
     pub name: String,

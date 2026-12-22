@@ -36,7 +36,7 @@ use crate::{
             content_type_to_ext,
         },
         builtin_tools::{
-            BuiltinRun, ReplyFiles, add_builtin_tools, code_run_summary,
+            BuiltinRun, ReplyFiles, add_builtin_tools, builtin_prompt_tokens, code_run_summary,
             execute as execute_builtin, mark_code_call,
         },
         chat_attachments::{
@@ -716,6 +716,17 @@ pub async fn handle_chat_stream(
         plugin_model_supports_web_search,
         catalog_model_supports_web_search,
     );
+    let supports_mcp_tools = provider_config
+        .descriptor()
+        .capabilities
+        .chat
+        .as_ref()
+        .is_some_and(|chat| chat.tools);
+    // Built-in tools join every chat, so a model its plugin lists as without tools must not get them.
+    let supports_builtin_tools = supports_mcp_tools
+        && plugin_model_info
+            .as_ref()
+            .is_none_or(|model| model.supports_tools);
     let max_tokens = effective_max_tokens(
         req.max_tokens,
         max_output_tokens.and_then(|value| u32::try_from(value).ok()),
@@ -1053,6 +1064,7 @@ pub async fn handle_chat_stream(
             conversation_id,
             claims.user_id,
             &transient_skill_ids,
+            supports_builtin_tools,
         )
         .await
     };
@@ -1149,12 +1161,6 @@ pub async fn handle_chat_stream(
             );
         }
     }
-    let supports_mcp_tools = provider_config
-        .descriptor()
-        .capabilities
-        .chat
-        .as_ref()
-        .is_some_and(|chat| chat.tools);
     let (mcp_tool_lookup, mcp_server_summaries) = if supports_mcp_tools {
         load_mcp_tools(
             &app_state,
@@ -1191,11 +1197,11 @@ pub async fn handle_chat_stream(
     add_project_context(
         &mut previous_prompts,
         project_context.as_ref(),
-        context_budget,
+        context_budget + builtin_prompt_tokens(&active_skills),
     );
     let connector_tool_count = mcp_tool_lookup.len();
     let mut mcp_tool_lookup = mcp_tool_lookup;
-    if supports_mcp_tools {
+    if supports_builtin_tools {
         add_builtin_tools(
             &mut mcp_tool_lookup,
             active_skills.iter().map(|skill| skill.identifier.as_str()),
@@ -2706,11 +2712,12 @@ pub async fn handle_chat_stream(
                });
                for (tool_id, tool_name) in emitted_tc.iter() {
                    if !completed_tr.contains(tool_id) {
+                       let is_code = mcp_tool_lookup.get(tool_name).is_some_and(|tool| tool.builtin.is_some());
                        let failed = ChatStreamToolResult {
                            mcp: None,
                            tool_name: Some(tool_name.clone()),
                            tool_id: Some(tool_id.clone()),
-                           kind: Some(ChatToolKind::Other),
+                           kind: Some(if is_code { ChatToolKind::Code } else { ChatToolKind::Other }),
                            status: Some("error".to_string()),
                            summary: Some(match &limit_message {
                                Some(text) => fixed_summary(text.clone()),
@@ -2719,7 +2726,7 @@ pub async fn handle_chat_stream(
                            state: Some(ToolCallState::Stopped),
                            ..Default::default()
                        };
-                       tool_results.push(serde_json::to_value(&failed).unwrap_or_else(|_| json!({})));
+                       tool_results.push(stored_tool_result(&failed));
                        new_llm_message.tools_results = Set(tool_results.clone());
                        let chat_stream = ChatStream {
                            id: None, title: None, message_id: None, user_message_id: None, is_new: None,

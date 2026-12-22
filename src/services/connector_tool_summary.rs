@@ -6,12 +6,13 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
     dto::chat_stream::{
         ChatStreamToolCall, ChatStreamToolResult, ChatToolKind, ConnectorCallSummary,
-        ConnectorResultSummary, ToolApp, ToolCallState, ToolDetails,
+        ConnectorResultSummary, GeneratedFile, ToolApp, ToolCallState, ToolDetails,
     },
     services::{mcp_client::McpClientError, mcp_tools::McpToolDescriptor},
 };
@@ -127,7 +128,7 @@ pub fn stored_tool_call(call: &ChatStreamToolCall) -> Value {
     if let (Some(mark), Some(object)) = (mark, value.as_object_mut()) {
         object.insert(mark.into(), Value::Bool(true));
     }
-    value
+    storable(value)
 }
 
 pub fn stored_tool_result(result: &ChatStreamToolResult) -> Value {
@@ -137,7 +138,38 @@ pub fn stored_tool_result(result: &ChatStreamToolResult) -> Value {
     {
         object.insert(CODE_RUN_MARK.into(), Value::Bool(true));
     }
-    value
+    storable(value)
+}
+
+// PostgreSQL's jsonb refuses U+0000, which would fail the save and end the reply.
+fn storable(value: Value) -> Value {
+    match value {
+        Value::String(text) if text.contains('\0') => Value::String(text.replace('\0', "\u{fffd}")),
+        Value::Array(items) => items.into_iter().map(storable).collect(),
+        Value::Object(fields) => fields
+            .into_iter()
+            .map(|(key, value)| (key.replace('\0', "\u{fffd}"), storable(value)))
+            .collect(),
+        other => other,
+    }
+}
+
+/// Files written by the code runs among a message's stored results; a rewritten file counts once.
+pub fn generated_files(results: &[Value]) -> Vec<GeneratedFile> {
+    let mut files: Vec<GeneratedFile> = Vec::new();
+    for file in results
+        .iter()
+        .filter(|result| result.get(CODE_RUN_MARK) == Some(&Value::Bool(true)))
+        .filter_map(|result| result.pointer("/code_run/files")?.as_array())
+        .flatten()
+        .filter_map(|file| GeneratedFile::deserialize(file).ok())
+    {
+        match files.iter_mut().find(|known| known.file_id == file.file_id) {
+            Some(known) => *known = file,
+            None => files.push(file),
+        }
+    }
+    files
 }
 
 pub fn tool_details(tool: &McpToolDescriptor) -> ToolDetails {
@@ -1195,6 +1227,36 @@ mod tests {
         assert!(calls[1].get("input").is_none());
         assert!(results[1].get("output").is_none());
         assert_eq!(results[1]["kind"], "other");
+    }
+
+    #[test]
+    fn stored_code_runs_never_hold_a_nul_character() {
+        let result = ChatStreamToolResult {
+            kind: Some(ChatToolKind::Code),
+            output: Some(json!({"a\u{0}": ["x\u{0}y"], "n": 1})),
+            ..Default::default()
+        };
+        let stored = stored_tool_result(&result);
+        assert!(!stored.to_string().contains("\\u0000"), "{stored}");
+        assert_eq!(stored["output"]["a\u{fffd}"][0], "x\u{fffd}y");
+    }
+
+    #[test]
+    fn generated_files_come_only_from_code_runs_and_count_once() {
+        let id = uuid::Uuid::from_u128(9);
+        let run = |size: usize, mark: bool| {
+            let mut run = json!({"code_run": {"files": [
+                {"file_id": id, "name": "a.pdf", "content_type": "application/pdf", "size": size}
+            ]}});
+            if mark {
+                run[CODE_RUN_MARK] = json!(true);
+            }
+            run
+        };
+        let files = generated_files(&[run(1, true), json!({"output": 1}), run(2, true)]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].size, 2);
+        assert!(generated_files(&[run(1, false)]).is_empty());
     }
 
     #[test]

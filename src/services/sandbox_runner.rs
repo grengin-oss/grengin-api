@@ -9,7 +9,7 @@ use std::{
 };
 
 use js_sandbox::{
-    CHILD_FLAG,
+    CHILD_FLAG, LOCKDOWN_FAILED,
     protocol::{ChildMessage, ChildOutcome, ParentMessage, RunLimits, RunReport, RunRequest},
     resolve::check_url,
 };
@@ -19,7 +19,7 @@ use tokio::{
     sync::Semaphore,
 };
 
-use crate::services::npm_cdn;
+use crate::services::{npm_cdn, system_metrics::memory_limit_bytes};
 
 pub const WALL_LIMIT: Duration = Duration::from_secs(60);
 const ADDRESS_SPACE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -28,7 +28,10 @@ const OPEN_FILES: u64 = 16;
 const MAX_MODULES: usize = 200;
 const MAX_MODULE_BYTES: usize = 40 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CONCURRENT_RUNS: usize = 4;
+const MAX_CONCURRENT_RUNS: u64 = 4;
+// One run at its limits, with the copies of its files on both sides of the pipe.
+const MEMORY_PER_RUN: u64 = 512 * 1024 * 1024;
+const QUEUE_LIMIT: Duration = Duration::from_secs(30);
 const STDERR_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +72,8 @@ pub struct SandboxRun {
     pub modules: Vec<LoadedModule>,
     pub failure: Option<String>,
     pub wall_ms: u64,
+    /// The limit a timed-out run hit.
+    pub timeout_s: Option<u64>,
     pub limits: RunLimits,
 }
 
@@ -81,7 +86,12 @@ enum Failure {
 
 fn permits() -> &'static Semaphore {
     static PERMITS: OnceLock<Semaphore> = OnceLock::new();
-    PERMITS.get_or_init(|| Semaphore::new(MAX_CONCURRENT_RUNS))
+    PERMITS.get_or_init(|| Semaphore::new(concurrent_runs(memory_limit_bytes())))
+}
+
+fn concurrent_runs(memory: Option<u64>) -> usize {
+    let runs = memory.map_or(MAX_CONCURRENT_RUNS, |bytes| bytes / MEMORY_PER_RUN);
+    usize::try_from(runs.clamp(1, MAX_CONCURRENT_RUNS)).unwrap_or(1)
 }
 
 /// Runs `code` in a fresh `--js-sandbox` child of this binary.
@@ -99,14 +109,17 @@ pub async fn run(code: &str, cache_dir: &Path) -> SandboxRun {
 }
 
 pub async fn run_with(exe: &Path, code: &str, cache_dir: &Path) -> SandboxRun {
-    let started = Instant::now();
-    let Ok(_permit) = permits().acquire().await else {
+    let queued = Instant::now();
+    let Ok(Ok(_permit)) = tokio::time::timeout(QUEUE_LIMIT, permits().acquire()).await else {
         return finished(
-            started,
+            queued,
             Vec::new(),
-            Err(Failure::Unavailable("sandbox closed".into())),
+            Err(Failure::Unavailable(
+                "too many code runs are in progress; try again in a moment".into(),
+            )),
         );
     };
+    let started = Instant::now();
     let mut modules = Vec::new();
     let driven = tokio::time::timeout(
         WALL_LIMIT,
@@ -117,6 +130,7 @@ pub async fn run_with(exe: &Path, code: &str, cache_dir: &Path) -> SandboxRun {
         Ok(result) => finished(started, modules, result),
         Err(_) => SandboxRun {
             outcome: RunOutcome::TimedOut,
+            timeout_s: Some(WALL_LIMIT.as_secs()),
             failure: Some(format!(
                 "the run took longer than {} seconds and was stopped",
                 WALL_LIMIT.as_secs()
@@ -131,7 +145,8 @@ fn finished(
     modules: Vec<LoadedModule>,
     result: Result<RunReport, Failure>,
 ) -> SandboxRun {
-    let (outcome, report, failure) = match result {
+    let limits = RunLimits::default();
+    let (outcome, report, failure): (RunOutcome, _, _) = match result {
         Ok(report) => (report.outcome.into(), Some(report), None),
         Err(Failure::Unavailable(message)) => (RunOutcome::Unavailable, None, Some(message)),
         Err(Failure::Crashed(message)) => (RunOutcome::Crashed, None, Some(message)),
@@ -144,13 +159,18 @@ fn finished(
             )),
         ),
     };
+    let timeout_s = (outcome == RunOutcome::TimedOut).then(|| match report {
+        Some(_) => limits.cpu_ms / 1000,
+        None => CPU_SECONDS,
+    });
     SandboxRun {
         outcome,
+        timeout_s,
         report,
         modules,
         failure,
         wall_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        limits: RunLimits::default(),
+        limits,
     }
 }
 
@@ -284,6 +304,10 @@ fn classify_exit(status: Option<ExitStatus>, stderr: &str) -> Failure {
     if status.and_then(|s| s.signal()) == Some(libc::SIGXCPU) {
         return Failure::CpuLimit;
     }
+    if status.and_then(|s| s.code()) == Some(LOCKDOWN_FAILED) {
+        eprintln!("code sandbox refused to start: {}", stderr.trim());
+        return Failure::Unavailable("code can't be isolated on this server".into());
+    }
     if stderr.contains("memory allocation of") || stderr.contains("out of memory") {
         return Failure::OutOfMemory("the run ran out of memory".into());
     }
@@ -368,6 +392,20 @@ mod tests {
             classify_exit(Some(ExitStatus::from_raw(libc::SIGSEGV)), ""),
             Failure::Crashed(_)
         ));
+        assert!(matches!(
+            classify_exit(Some(ExitStatus::from_raw(LOCKDOWN_FAILED << 8)), ""),
+            Failure::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn small_servers_run_fewer_scripts_at_once() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(concurrent_runs(Some(256 * MIB)), 1);
+        assert_eq!(concurrent_runs(Some(512 * MIB)), 1);
+        assert_eq!(concurrent_runs(Some(1024 * MIB)), 2);
+        assert_eq!(concurrent_runs(Some(u64::MAX)), 4);
+        assert_eq!(concurrent_runs(None), 4);
     }
 
     // Spawns the real API binary; the VM test script sets GRENGIN_TEST_API_EXE.
@@ -393,6 +431,7 @@ mod tests {
 
         let busy = run_with(&exe, "while (true) {}", &cache).await;
         assert_eq!(busy.outcome, RunOutcome::TimedOut);
+        assert_eq!(busy.timeout_s, Some(30));
 
         let hog = run_with(
             &exe,

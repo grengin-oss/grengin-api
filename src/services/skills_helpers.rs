@@ -143,6 +143,7 @@ pub async fn load_skills_for_stream(
     conversation_id: Uuid,
     user_id: Uuid,
     transient_skill_ids: &[Uuid],
+    supports_tools: bool,
 ) -> Vec<skills::Model> {
     let builtin_ids: Vec<Uuid> = skills::Entity::find()
         .select_only()
@@ -182,7 +183,10 @@ pub async fn load_skills_for_stream(
         .all(db)
         .await
         .unwrap_or_default();
-    active.extend(crate::services::builtin_tools::experimental_skills());
+    // Their instructions tell the model to call a tool, so they are useless without tool support.
+    if supports_tools {
+        active.extend(crate::services::builtin_tools::experimental_skills());
+    }
     active
 }
 

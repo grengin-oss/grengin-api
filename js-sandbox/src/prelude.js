@@ -4,6 +4,10 @@
   'use strict';
   const g = globalThis;
 
+  // A lone surrogate, such as half of a cut emoji, can't cross into UTF-8; browsers replace it too.
+  const text = (value) => String(value).toWellFormed();
+  const utf8Encode = (value) => host.utf8Encode(text(value));
+
   const show = (v) => {
     if (typeof v === 'string') return v;
     if (v instanceof Error) return v.stack ? `${v.name}: ${v.message}\n${v.stack}` : String(v);
@@ -14,7 +18,7 @@
       return String(v);
     }
   };
-  const logger = (level) => (...args) => host.log(level, args.map(show).join(' '));
+  const logger = (level) => (...args) => host.log(level, text(args.map(show).join(' ')));
   g.console = Object.freeze({
     log: logger('log'),
     info: logger('info'),
@@ -36,7 +40,7 @@
       return 'utf-8';
     }
     encode(input = '') {
-      return host.utf8Encode(String(input));
+      return utf8Encode(input);
     }
     encodeInto(input, dest) {
       const bytes = this.encode(input);
@@ -185,7 +189,7 @@
   const blobBytes = new WeakMap();
   const partBytes = (part) => {
     if (blobBytes.has(part)) return blobBytes.get(part);
-    return asBytes(part) || host.utf8Encode(String(part));
+    return asBytes(part) || utf8Encode(part);
   };
   class Blob {
     constructor(parts = [], options = {}) {
@@ -230,7 +234,7 @@
     writeFile(name, data, mime) {
       let bytes;
       let type = mime;
-      if (typeof data === 'string') bytes = host.utf8Encode(data);
+      if (typeof data === 'string') bytes = utf8Encode(data);
       else if (blobBytes.has(data)) {
         bytes = blobBytes.get(data);
         type = type || data.type;
@@ -238,7 +242,7 @@
       if (!bytes) {
         throw new TypeError('grengin.writeFile(name, data, mime?): data must be a string, Uint8Array, ArrayBuffer or Blob');
       }
-      host.writeFile(String(name), String(type || ''), bytes.slice());
+      host.writeFile(text(name), text(type || ''), bytes.slice());
     },
   });
 

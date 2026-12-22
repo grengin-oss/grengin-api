@@ -4,9 +4,9 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Write},
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use base64::Engine;
@@ -17,6 +17,7 @@ use rquickjs::{
 };
 
 use crate::{
+    lockdown::{LOCKDOWN_FAILED, lock_down},
     protocol::{
         ChildMessage, ChildOutcome, LogLevel, LogLine, OutputFile, ParentMessage, RunLimits,
         RunReport, RunStats, ScriptError,
@@ -26,6 +27,8 @@ use crate::{
 
 const PRELUDE: &str = include_str!("prelude.js");
 const MAX_FILE_NAME: usize = 120;
+// serde_json stops at 128 levels, and the result is nested again in the report and the message.
+const MAX_RESULT_DEPTH: usize = 100;
 
 /// Where the loader gets module source. The child asks its parent over stdio; tests use a map.
 pub trait ModuleHost {
@@ -112,6 +115,7 @@ impl Resolver for HostResolver {
 struct HostLoader {
     shared: Rc<RefCell<Shared>>,
     host: Rc<RefCell<dyn ModuleHost>>,
+    downloading: Rc<Cell<Duration>>,
 }
 
 impl Loader for HostLoader {
@@ -128,7 +132,10 @@ impl Loader for HostLoader {
             .get(name)
             .cloned()
             .unwrap_or_default();
+        let asked = Instant::now();
         let fetched = self.host.borrow_mut().fetch(name, &importer);
+        self.downloading
+            .set(self.downloading.get() + asked.elapsed());
         match fetched {
             Ok(source) => Module::declare(ctx.clone(), name, source),
             Err(message) => {
@@ -158,6 +165,10 @@ pub fn child_main() -> i32 {
 }
 
 fn serve_one_run() -> i32 {
+    if let Err(error) = lock_down() {
+        eprintln!("sandbox lockdown failed: {error}");
+        return LOCKDOWN_FAILED;
+    }
     let io = Rc::new(RefCell::new(Io {
         input: io::stdin().lock(),
         output: io::stdout().lock(),
@@ -188,10 +199,13 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
     };
     runtime.set_memory_limit(limits.memory_bytes);
     runtime.set_max_stack_size(limits.stack_bytes);
-    let deadline = started + std::time::Duration::from_millis(limits.cpu_ms);
+    // Waiting for a package isn't the code's time; the parent's wall limit covers downloads.
+    let downloading = Rc::new(Cell::new(Duration::ZERO));
+    let waited = downloading.clone();
+    let budget = Duration::from_millis(limits.cpu_ms);
     let flag = interrupted.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        let late = Instant::now() >= deadline;
+        let late = started.elapsed().saturating_sub(waited.get()) >= budget;
         if late {
             flag.set(true);
         }
@@ -202,6 +216,7 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
         HostLoader {
             shared: shared.clone(),
             host,
+            downloading,
         },
     );
     let context = match Context::full(&runtime) {
@@ -257,8 +272,9 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
             }),
             result,
         ),
-        Err(error) => {
+        Err(mut error) => {
             let outcome = if interrupted.get() {
+                error.message = format!("the code ran for more than {} seconds", budget.as_secs());
                 ChildOutcome::TimedOut
             } else if error.message.contains("out of memory") {
                 ChildOutcome::OutOfMemory
@@ -322,9 +338,13 @@ fn install_globals<'js>(
         "random",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, len: usize| {
             let mut buf = vec![0u8; len.min(65536)];
-            std::fs::File::open("/dev/urandom")
-                .and_then(|mut f| f.read_exact(&mut buf))
-                .map_err(|_| Exception::throw_message(&ctx, "no randomness source"))?;
+            // SAFETY: getrandom writes at most `buf.len()` bytes into `buf`.
+            for chunk in buf.chunks_mut(256) {
+                let got = unsafe { libc::getrandom(chunk.as_mut_ptr().cast(), chunk.len(), 0) };
+                if usize::try_from(got) != Ok(chunk.len()) {
+                    return Err(Exception::throw_message(&ctx, "no randomness source"));
+                }
+            }
             TypedArray::<u8>::new(ctx, buf)
         })?,
     )?;
@@ -422,10 +442,10 @@ fn write_file(
         return Err(message);
     }
     let file = OutputFile {
-        mime: if mime.trim().is_empty() {
-            mime_for(&name).to_owned()
-        } else {
+        mime: if is_mime(mime.trim()) {
             mime.trim().to_ascii_lowercase()
+        } else {
+            mime_for(&name).to_owned()
         },
         name,
         data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -436,6 +456,12 @@ fn write_file(
         None => shared.files.push(file),
     }
     Ok(())
+}
+
+fn is_mime(value: &str) -> bool {
+    value.len() <= 127
+        && value.contains('/')
+        && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
 }
 
 fn decoded_len(b64: &str) -> usize {
@@ -493,14 +519,35 @@ fn export_default<'js>(
         return None;
     }
     let json = ctx.json_stringify(value).ok()??.to_string().ok()?;
-    if json.len() > max_bytes {
-        return Some(serde_json::json!({
+    let fits = json.len() <= max_bytes && nesting(&json) <= MAX_RESULT_DEPTH;
+    // A lone surrogate is valid in JavaScript's JSON but not in serde_json's.
+    let parsed = fits.then(|| serde_json::from_str(&json).ok()).flatten();
+    Some(parsed.unwrap_or_else(|| {
+        serde_json::json!({
             "truncated": true,
             "bytes": json.len(),
             "text": truncate(&json, max_bytes),
-        }));
+        })
+    }))
+}
+
+/// Deepest array or object level of a JSON text.
+fn nesting(json: &str) -> usize {
+    let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for byte in json.bytes() {
+        match (in_string, byte) {
+            (true, _) if escaped => escaped = false,
+            (true, b'\\') => escaped = true,
+            (_, b'"') => in_string = !in_string,
+            (false, b'[' | b'{') => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            (false, b']' | b'}') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
     }
-    serde_json::from_str(&json).ok()
+    deepest
 }
 
 fn truncate(text: &str, max: usize) -> &str {
@@ -598,6 +645,26 @@ mod tests {
         assert!(write_file(&mut shared, "c.bin", "", b"1", limits).is_err());
         assert!(write_file(&mut shared, "b.bin", "", b"12345", limits).is_err());
         assert!(shared.limit_hit.is_some());
+    }
+
+    #[test]
+    fn an_unusable_type_falls_back_to_the_file_name() {
+        let mut shared = Shared::default();
+        for (mime, stored) in [
+            ("Text/CSV; charset=utf-8", "text/csv; charset=utf-8"),
+            ("csv", "application/pdf"),
+            ("text/\u{0}csv", "application/pdf"),
+        ] {
+            write_file(&mut shared, "a.pdf", mime, b"1", RunLimits::default()).unwrap();
+            assert_eq!(shared.files[0].mime, stored);
+        }
+    }
+
+    #[test]
+    fn nesting_ignores_brackets_inside_strings() {
+        assert_eq!(nesting("1"), 0);
+        assert_eq!(nesting(r#"{"a":[{"b":1}],"c":[]}"#), 3);
+        assert_eq!(nesting(r#"["[[[", "\"[[", "\\", []]"#), 2);
     }
 
     #[test]
