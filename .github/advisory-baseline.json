@@ -1,7 +1,7 @@
 {
   "format_version": 1,
-  "recorded_on": "2026-11-26",
-  "expires_on": "2026-12-26",
+  "recorded_on": "2026-12-23",
+  "expires_on": "2027-01-22",
   "findings": [
     {
       "kind": "unmaintained",
