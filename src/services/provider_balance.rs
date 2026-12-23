@@ -23,7 +23,7 @@ use crate::{
 };
 
 const BALANCE_TTL: Duration = Duration::from_secs(30);
-const LIST_BALANCE_WAIT: Duration = Duration::from_secs(5);
+const BALANCE_WAIT: Duration = Duration::from_secs(5);
 
 struct CachedBalance {
     engine_updated_at: DateTime<Utc>,
@@ -60,6 +60,31 @@ fn remember(engine: &ai_engines::Model, balance: &AIEngineBalance) {
 }
 
 pub async fn engine_balance(state: &SharedState, engine: &ai_engines::Model) -> AIEngineBalance {
+    cached_or_asked(engine, BALANCE_WAIT, live_balance(state, engine)).await
+}
+
+// A provider that doesn't answer in time reads as unavailable, and that is remembered too:
+// otherwise every request would wait for it again.
+async fn cached_or_asked(
+    engine: &ai_engines::Model,
+    wait: Duration,
+    live: impl Future<Output = AIEngineBalance>,
+) -> AIEngineBalance {
+    if let Some(balance) = cached(engine, Instant::now()) {
+        return balance;
+    }
+    let balance = tokio::time::timeout(wait, live).await.unwrap_or_else(|_| {
+        eprintln!(
+            "balance for AI engine {} unavailable: timeout",
+            engine.engine_key
+        );
+        outcome(engine, BalanceStatus::Unavailable, None)
+    });
+    remember(engine, &balance);
+    balance
+}
+
+async fn live_balance(state: &SharedState, engine: &ai_engines::Model) -> AIEngineBalance {
     if !GrenginEngine::is_catalog(engine) {
         let manifest = match plugin_config_for(&state.req_client, engine).await {
             Ok(config) => parse_manifest(&config).ok(),
@@ -69,15 +94,12 @@ pub async fn engine_balance(state: &SharedState, engine: &ai_engines::Model) -> 
             return outcome(engine, status, None);
         }
     }
-    if let Some(balance) = cached(engine, Instant::now()) {
-        return balance;
-    }
     let report = if GrenginEngine::is_catalog(engine) {
         grengin_balance().await
     } else {
         plugin_balance(state, engine).await
     };
-    let balance = match report {
+    match report {
         Ok(report) => outcome(engine, BalanceStatus::Available, Some(report)),
         Err(error) => {
             eprintln!(
@@ -87,23 +109,19 @@ pub async fn engine_balance(state: &SharedState, engine: &ai_engines::Model) -> 
             );
             outcome(engine, BalanceStatus::Unavailable, None)
         }
-    };
-    remember(engine, &balance);
-    balance
+    }
 }
 
-// For the engine list: every engine is asked at once, and one that hasn't answered in time reads
-// as unavailable instead of holding the list up.
+// For the engine list: every engine is asked at once.
 pub async fn engine_balances(
     state: &SharedState,
     engines: &[ai_engines::Model],
 ) -> HashMap<Uuid, AIEngineBalance> {
-    futures_util::future::join_all(engines.iter().map(|engine| async move {
-        let balance = tokio::time::timeout(LIST_BALANCE_WAIT, engine_balance(state, engine))
-            .await
-            .unwrap_or_else(|_| outcome(engine, BalanceStatus::Unavailable, None));
-        (engine.id, balance)
-    }))
+    futures_util::future::join_all(
+        engines
+            .iter()
+            .map(|engine| async move { (engine.id, engine_balance(state, engine).await) }),
+    )
     .await
     .into_iter()
     .collect()
@@ -264,6 +282,21 @@ mod tests {
         );
         row.api_key = Some("encrypted".to_string());
         assert_eq!(precheck(Some(&declared), &row), None);
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_never_answers_is_asked_once() {
+        let row = engine("deepseek");
+        let asked = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            let balance = cached_or_asked(&row, Duration::from_millis(20), async {
+                asked.set(asked.get() + 1);
+                std::future::pending().await
+            })
+            .await;
+            assert_eq!(balance.status, BalanceStatus::Unavailable);
+        }
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]

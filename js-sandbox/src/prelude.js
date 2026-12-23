@@ -43,10 +43,16 @@
       return utf8Encode(input);
     }
     encodeInto(input, dest) {
-      const bytes = this.encode(input);
-      const written = Math.min(bytes.length, dest.length);
-      dest.set(bytes.subarray(0, written));
-      return { read: written === bytes.length ? String(input).length : 0, written };
+      let read = 0;
+      let written = 0;
+      for (const char of text(input)) {
+        const bytes = utf8Encode(char);
+        if (written + bytes.length > dest.length) break;
+        dest.set(bytes, written);
+        read += char.length;
+        written += bytes.length;
+      }
+      return { read, written };
     }
   }
 
@@ -142,7 +148,7 @@
   const timers = new Map();
   const schedule = (fn, ms, args, repeat) => {
     const id = ++nextId;
-    const delay = Math.max(repeat ? 1 : 0, Number(ms) || 0);
+    const delay = Math.max(repeat ? 1 : 0, Number.isFinite(Number(ms)) ? Number(ms) : 0);
     timers.set(id, { at: now + delay, fn, args, every: repeat ? delay : 0 });
     return id;
   };

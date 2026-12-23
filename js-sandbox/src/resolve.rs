@@ -32,7 +32,7 @@ pub fn resolve_specifier(base: &str, name: &str) -> Result<String, String> {
     }
     if name.starts_with("https://") || name.starts_with("http://") {
         return Url::parse(name)
-            .map(|url| url.to_string())
+            .map(canonical)
             .map_err(|_| format!("`{name}` is not a valid URL"));
     }
     if name.starts_with('/') || name.starts_with("./") || name.starts_with("../") {
@@ -41,10 +41,20 @@ pub fn resolve_specifier(base: &str, name: &str) -> Result<String, String> {
         })?;
         return base
             .join(name)
-            .map(|url| url.to_string())
+            .map(canonical)
             .map_err(|_| format!("`{name}` can't be resolved against {base}"));
     }
     Err(format!("`{name}` can't be imported. {IMPORT_HELP}"))
+}
+
+// The server never sees a fragment, and jsDelivr's files don't depend on the query. Without them,
+// one module has one URL, so it is loaded and cached once.
+fn canonical(mut url: Url) -> String {
+    url.set_fragment(None);
+    if url.host_str() == Some(JSDELIVR) {
+        url.set_query(None);
+    }
+    url.to_string()
 }
 
 /// Decides whether a resolved URL may be loaded. The model's own imports must pin an exact
@@ -62,6 +72,11 @@ pub fn check_url(url: &str, importer: &str) -> Result<(), String> {
     }
     if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
         return Err(format!("`{url}` must not carry credentials or a port"));
+    }
+    if parsed.as_str() != canonical(parsed.clone()) {
+        return Err(format!(
+            "`{url}` must not carry a fragment or an unused query"
+        ));
     }
     let host = parsed.host_str().unwrap_or_default();
     if ![JSDELIVR, UNPKG, ESM_SH].contains(&host) {
@@ -205,6 +220,24 @@ mod tests {
         ] {
             assert!(check_url(url, MAIN_MODULE).is_ok(), "{url}");
         }
+    }
+
+    #[test]
+    fn one_module_has_one_url() {
+        for name in [
+            "https://cdn.jsdelivr.net/npm/docx@9.16.2/+esm#1",
+            "https://cdn.jsdelivr.net/npm/docx@9.16.2/+esm?copy=2#3",
+        ] {
+            assert_eq!(
+                resolve_specifier(MAIN_MODULE, name).unwrap(),
+                "https://cdn.jsdelivr.net/npm/docx@9.16.2/+esm"
+            );
+            assert!(check_url(name, MAIN_MODULE).is_err());
+        }
+        assert_eq!(
+            resolve_specifier(MAIN_MODULE, "https://esm.sh/docx@9.16.2?bundle#x").unwrap(),
+            "https://esm.sh/docx@9.16.2?bundle"
+        );
     }
 
     #[test]

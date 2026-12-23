@@ -74,8 +74,8 @@ pub fn mcp_client_builder() -> reqwest_mcp::ClientBuilder {
         .dns_resolver(Arc::new(CheckedMcpResolver))
 }
 
-pub fn checked_short_call_builder() -> reqwest::ClientBuilder {
-    checked_sso_call_builder().no_proxy()
+pub fn public_short_call_builder() -> reqwest::ClientBuilder {
+    checked_call_builder(false).no_proxy()
 }
 
 pub fn checked_sso_call_builder() -> reqwest::ClientBuilder {

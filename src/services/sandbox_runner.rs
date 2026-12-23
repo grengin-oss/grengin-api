@@ -11,7 +11,7 @@ use std::{
 use js_sandbox::{
     CHILD_FLAG, LOCKDOWN_FAILED,
     protocol::{ChildMessage, ChildOutcome, ParentMessage, RunLimits, RunReport, RunRequest},
-    resolve::check_url,
+    resolve::{MAIN_MODULE, check_url},
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -266,6 +266,9 @@ async fn load(
 ) -> Result<String, String> {
     // The child already checked this; checking again keeps the policy even if the engine is subverted.
     check_url(url, importer)?;
+    if importer != MAIN_MODULE && !modules.iter().any(|module| module.url == importer) {
+        return Err(format!("{importer} was never loaded"));
+    }
     if modules.len() >= MAX_MODULES {
         return Err(format!("a run may load at most {MAX_MODULES} modules"));
     }

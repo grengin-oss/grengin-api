@@ -35,6 +35,7 @@ const EXPERIMENT_FLAG: &str = "EXPERIMENTAL_JS_SANDBOX";
 // The Flint guide adds about 10,000 tokens to every request, so charts can be left out.
 const CHARTS_FLAG: &str = "EXPERIMENTAL_FLINT_CHARTS";
 const MODEL_LOG_CHARS: usize = 8 * 1024;
+const MAX_RUNS_PER_REPLY: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinTool {
@@ -297,18 +298,29 @@ pub struct BuiltinRun {
     pub model_output: Value,
 }
 
-/// Files written so far in one reply, by name. Models often rebuild a file to improve it; each
-/// rebuild updates the same stored file instead of adding a near-duplicate.
+/// What the built-in tools did so far in one reply. Models often rebuild a file to improve it;
+/// each rebuild updates the same stored file instead of adding a near-duplicate.
 #[derive(Default)]
-pub struct ReplyFiles(HashMap<String, files::Model>);
+pub struct ReplyRuns {
+    runs: usize,
+    files: HashMap<String, files::Model>,
+}
 
 pub async fn execute(
     app_state: &AppState,
     user_id: Uuid,
     tool: BuiltinTool,
     args: &Value,
-    reply_files: &mut ReplyFiles,
+    reply: &mut ReplyRuns,
 ) -> BuiltinRun {
+    // A model can ask for any number of runs in one round, so the round limit doesn't bound them.
+    reply.runs += 1;
+    if reply.runs > MAX_RUNS_PER_REPLY {
+        return refused(
+            CodeRunOutcome::LimitExceeded,
+            &format!("a reply can run code at most {MAX_RUNS_PER_REPLY} times"),
+        );
+    }
     let purpose = args
         .get("purpose")
         .and_then(Value::as_str)
@@ -325,7 +337,7 @@ pub async fn execute(
             BuiltinTool::RunJs => "`code` must be a non-empty string",
             BuiltinTool::ValidateFlintChart => "`chart` must be a ChartAssemblyInput object",
         };
-        return invalid_input(message);
+        return refused(CodeRunOutcome::InvalidInput, message);
     };
     let purpose = purpose.or_else(|| {
         (tool == BuiltinTool::ValidateFlintChart).then(|| chart_purpose(&args["chart"]))
@@ -338,7 +350,14 @@ pub async fn execute(
     // A failed run can still have written partial files; storing them would replace a good version
     // from an earlier step in the same reply.
     let (files, store_error) = if run.outcome == RunOutcome::Ok {
-        store_files(app_state, user_id, &run, purpose.as_deref(), reply_files).await
+        store_files(
+            app_state,
+            user_id,
+            &run,
+            purpose.as_deref(),
+            &mut reply.files,
+        )
+        .await
     } else {
         (Vec::new(), None)
     };
@@ -394,11 +413,11 @@ fn chart_purpose(chart: &Value) -> String {
     }
 }
 
-fn invalid_input(message: &str) -> BuiltinRun {
+fn refused(outcome: CodeRunOutcome, message: &str) -> BuiltinRun {
     let details = CodeRunDetails {
         code: None,
         purpose: None,
-        outcome: CodeRunOutcome::InvalidInput,
+        outcome,
         packages: Vec::new(),
         logs: Vec::new(),
         logs_truncated: false,
@@ -412,7 +431,7 @@ fn invalid_input(message: &str) -> BuiltinRun {
         limits: limits(),
     };
     BuiltinRun {
-        model_output: json!({ "outcome": "invalid_input", "error": message }),
+        model_output: json!({ "outcome": outcome, "error": message }),
         details,
         state: ToolCallState::AppError,
         timeout_s: None,
@@ -425,7 +444,7 @@ async fn store_files(
     user_id: Uuid,
     run: &SandboxRun,
     purpose: Option<&str>,
-    reply_files: &mut ReplyFiles,
+    reply_files: &mut HashMap<String, files::Model>,
 ) -> (Vec<GeneratedFile>, Option<String>) {
     let root = &app_state.settings.file_storage_root;
     let mut stored = Vec::new();
@@ -433,7 +452,18 @@ async fn store_files(
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&file.data_base64) else {
             return (stored, Some(format!("{} could not be decoded", file.name)));
         };
-        let saved = match reply_files.0.get(&file.name).cloned() {
+        // Generated files follow the server's size limit for uploads.
+        let max_bytes = app_state.settings.attachments.max_file_bytes;
+        if bytes.len() as u64 > max_bytes {
+            return (
+                stored,
+                Some(format!(
+                    "{} is larger than this server's {max_bytes}-byte file limit",
+                    file.name
+                )),
+            );
+        }
+        let saved = match reply_files.get(&file.name).cloned() {
             Some(previous) => replace_file_bytes(
                 &app_state.database,
                 root,
@@ -469,13 +499,11 @@ async fn store_files(
                     size: bytes.len(),
                     updated,
                 });
-                reply_files.0.insert(file.name.clone(), model);
+                reply_files.insert(file.name.clone(), model);
             }
             Err(e) => {
-                return (
-                    stored,
-                    Some(format!("{} could not be saved: {e:?}", file.name)),
-                );
+                eprintln!("generated file could not be saved: {e:?}");
+                return (stored, Some(format!("{} could not be saved", file.name)));
             }
         }
     }
@@ -742,7 +770,10 @@ mod tests {
 
     #[test]
     fn missing_code_is_invalid_input_without_running() {
-        let run = invalid_input("`code` must be a non-empty string");
+        let run = refused(
+            CodeRunOutcome::InvalidInput,
+            "`code` must be a non-empty string",
+        );
         assert_eq!(run.details.outcome, CodeRunOutcome::InvalidInput);
         assert_eq!(run.state, ToolCallState::AppError);
         assert!(run.is_error);

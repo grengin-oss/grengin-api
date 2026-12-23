@@ -244,11 +244,10 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
 
     let evaluated = context.with(|ctx| {
         let run_timer = install_globals(&ctx, &shared, limits).map_err(|e| caught(&ctx, e))?;
+        // Made before the code runs and without its globals, so the code can't settle it.
+        let (idle, _resolve, _reject) = Promise::new(&ctx).map_err(|e| caught(&ctx, e))?;
         let (module, promise) = Module::declare(ctx.clone(), MAIN_MODULE, code)
             .and_then(Module::eval)
-            .map_err(|e| caught(&ctx, e))?;
-        let idle: Promise = ctx
-            .eval("new Promise(() => {})")
             .map_err(|e| caught(&ctx, e))?;
         let mut finished = false;
         loop {
@@ -286,7 +285,23 @@ pub fn run(code: &str, limits: RunLimits, host: Rc<RefCell<dyn ModuleHost>>) -> 
         if let Some((_, error)) = rejections.borrow_mut().drain(..).next() {
             return Err(error);
         }
-        Ok(export_default(&ctx, &module, limits.max_result_bytes))
+        let result = export_default(&ctx, &module, limits.max_result_bytes);
+        if interrupted.get() {
+            return Err(ScriptError::default());
+        }
+        result.or_else(|error| {
+            if error.message.contains("out of memory") {
+                return Err(error);
+            }
+            // The run did its work; a result JSON can't hold must not cost the user the files.
+            push_log(
+                &mut shared.borrow_mut(),
+                LogLevel::Warn,
+                format!("the default export can't be returned: {}", error.message),
+                limits.max_log_bytes,
+            );
+            Ok(None)
+        })
     });
 
     let memory_used_bytes = u64::try_from(runtime.memory_usage().memory_used_size).unwrap_or(0);
@@ -371,10 +386,10 @@ fn install_globals<'js>(
         "random",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, len: usize| {
             let mut buf = vec![0u8; len.min(65536)];
-            // SAFETY: getrandom writes at most `buf.len()` bytes into `buf`.
+            // SAFETY: getentropy writes exactly `chunk.len()` bytes, at most 256, into `chunk`.
             for chunk in buf.chunks_mut(256) {
-                let got = unsafe { libc::getrandom(chunk.as_mut_ptr().cast(), chunk.len(), 0) };
-                if usize::try_from(got) != Ok(chunk.len()) {
+                let got = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
+                if got != 0 {
                     return Err(Exception::throw_message(&ctx, "no randomness source"));
                 }
             }
@@ -491,7 +506,7 @@ fn write_file(
     Ok(())
 }
 
-fn is_mime(value: &str) -> bool {
+pub fn is_mime(value: &str) -> bool {
     value.len() <= 127
         && value.contains('/')
         && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
@@ -509,7 +524,9 @@ pub fn sanitize_file_name(name: &str) -> Option<String> {
         .filter(|c| !c.is_control())
         .map(|c| if "<>:\"|?*".contains(c) { '_' } else { c })
         .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').trim();
+    let cleaned = cleaned
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end();
     if cleaned.is_empty() {
         return None;
     }
@@ -546,22 +563,28 @@ fn export_default<'js>(
     ctx: &Ctx<'js>,
     module: &Module<'js, rquickjs::module::Evaluated>,
     max_bytes: usize,
-) -> Option<serde_json::Value> {
-    let value: Value = module.get("default").ok()?;
+) -> Result<Option<serde_json::Value>, ScriptError> {
+    let Ok(value) = module.get::<_, Value>("default") else {
+        ctx.catch();
+        return Ok(None);
+    };
     if value.is_undefined() {
-        return None;
+        return Ok(None);
     }
-    let json = ctx.json_stringify(value).ok()??.to_string().ok()?;
+    let Some(json) = ctx.json_stringify(value).map_err(|e| caught(ctx, e))? else {
+        return Ok(None);
+    };
+    let json = json.to_string().map_err(|e| caught(ctx, e))?;
     let fits = json.len() <= max_bytes && nesting(&json) <= MAX_RESULT_DEPTH;
     // A lone surrogate is valid in JavaScript's JSON but not in serde_json's.
     let parsed = fits.then(|| serde_json::from_str(&json).ok()).flatten();
-    Some(parsed.unwrap_or_else(|| {
+    Ok(Some(parsed.unwrap_or_else(|| {
         serde_json::json!({
             "truncated": true,
             "bytes": json.len(),
             "text": truncate(&json, max_bytes),
         })
-    }))
+    })))
 }
 
 /// Deepest array or object level of a JSON text.
@@ -616,6 +639,7 @@ fn thrown<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> ScriptError {
     }
     let message = ctx
         .json_stringify(value)
+        .inspect_err(|_| drop(ctx.catch()))
         .ok()
         .flatten()
         .and_then(|s| s.to_string().ok())
@@ -664,6 +688,7 @@ mod tests {
         );
         assert_eq!(sanitize_file_name("..hidden").as_deref(), Some("hidden"));
         assert_eq!(sanitize_file_name(" / "), None);
+        assert_eq!(sanitize_file_name(". .."), None);
         assert_eq!(
             sanitize_file_name(&"a".repeat(300)).map(|s| s.len()),
             Some(120)

@@ -371,3 +371,85 @@ fn errors_and_empty_log_lines_stay_small() {
     subverted.files = vec![file; 11];
     assert!(!subverted.is_within(&limits));
 }
+
+#[test]
+fn a_replaced_promise_global_does_not_keep_the_run_going() {
+    let limits = RunLimits {
+        cpu_ms: 2_000,
+        ..RunLimits::default()
+    };
+    for (code, value) in [
+        (
+            "const P = Promise; globalThis.Promise = function () { return P.resolve(); }; export default 1;",
+            1,
+        ),
+        ("globalThis.Promise = null; export default 2;", 2),
+    ] {
+        let report = run_limited(code, limits);
+        assert_eq!(report.outcome, ChildOutcome::Ok, "{:?}", report.error);
+        assert_eq!(report.result, Some(value.into()));
+        assert!(report.stats.run_ms < 1_000);
+    }
+}
+
+#[test]
+fn queued_microtasks_report_their_errors_and_timeouts() {
+    let limits = RunLimits {
+        cpu_ms: 300,
+        ..RunLimits::default()
+    };
+    let thrown = run_limited(
+        "queueMicrotask(() => { throw new Error('boom'); }); export default 1;",
+        limits,
+    );
+    assert_eq!(thrown.outcome, ChildOutcome::ScriptError);
+    assert_eq!(thrown.error.unwrap().message, "boom");
+    let endless = run_limited(
+        "queueMicrotask(() => { while (true) {} }); export default 1;",
+        limits,
+    );
+    assert_eq!(endless.outcome, ChildOutcome::TimedOut);
+    let order = run_code(
+        "const seen = []; Promise.resolve().then(() => seen.push(1)); queueMicrotask(() => seen.push(2)); Promise.resolve().then(() => seen.push(3)); await null; await null; export default seen;",
+    );
+    assert_eq!(order.result, Some(serde_json::json!([1, 2, 3])));
+    assert_eq!(
+        run_code("queueMicrotask(1);").outcome,
+        ChildOutcome::ScriptError
+    );
+}
+
+#[test]
+fn a_result_that_never_serializes_times_out() {
+    let limits = RunLimits {
+        cpu_ms: 300,
+        ..RunLimits::default()
+    };
+    let report = run_limited("export default { toJSON() { while (true) {} } };", limits);
+    assert_eq!(report.outcome, ChildOutcome::TimedOut);
+}
+
+#[test]
+fn a_result_json_cannot_hold_is_explained_and_keeps_the_files() {
+    let report =
+        run_code("grengin.writeFile('a.txt', 'hi'); const a = {}; a.self = a; export default a;");
+    assert_eq!(report.outcome, ChildOutcome::Ok);
+    assert_eq!(report.result, None);
+    assert_eq!(report.files.len(), 1);
+    assert!(
+        report.logs[0].text.contains("circular"),
+        "{:?}",
+        report.logs
+    );
+}
+
+#[test]
+fn encode_into_reports_what_fits() {
+    let report = run_code(
+        "const e = new TextEncoder(); const b = new Uint8Array(4); const r = e.encodeInto('aé😀', b); export default [r.read, r.written, Array.from(b)];",
+    );
+    assert_eq!(
+        report.result,
+        Some(serde_json::json!([2, 3, [97, 195, 169, 0]]))
+    );
+}

@@ -10,12 +10,11 @@ use std::{
 use openssl::sha::sha256;
 use reqwest::{StatusCode, header::LOCATION};
 
-use crate::services::{
-    catalog_download::read_body_capped, safe_egress::checked_short_call_builder,
-};
+use crate::services::{catalog_download::read_body_capped, safe_egress::public_short_call_builder};
 
 const MAX_MODULE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CACHE_FILES: usize = 2_000;
 // jsDelivr builds `+esm` bundles on first request, which can take several seconds.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 3;
@@ -38,7 +37,7 @@ fn client() -> Result<&'static reqwest::Client, String> {
     if let Some(client) = CLIENT.get() {
         return Ok(client);
     }
-    let client = checked_short_call_builder()
+    let client = public_short_call_builder()
         .timeout(FETCH_TIMEOUT)
         .build()
         .map_err(|e| format!("package client unavailable: {e}"))?;
@@ -52,35 +51,55 @@ pub async fn fetch(url: &str, cache_dir: &Path) -> Result<FetchedModule, String>
     }
     let bytes = download(url).await?;
     let fetched = module(bytes, false)?;
-    // The cache is best effort: a failed or skipped write only means the next run downloads again.
-    if tokio::fs::create_dir_all(cache_dir).await.is_ok()
-        && cache_has_room(cache_dir, fetched.source.len()).await
-    {
-        let partial = path.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
-        let written = tokio::fs::write(&partial, fetched.source.as_bytes())
-            .await
-            .is_ok()
-            && tokio::fs::rename(&partial, &path).await.is_ok();
-        if !written {
-            let _ = tokio::fs::remove_file(&partial).await;
-        }
-    }
+    // The cache is best effort: a failed write only means the next run downloads again. One
+    // blocking task, so a run that is stopped here can't leave half a file behind.
+    let (dir, source) = (cache_dir.to_path_buf(), fetched.source.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        store(&dir, &path, &source, MAX_CACHE_BYTES, MAX_CACHE_FILES)
+    })
+    .await;
     Ok(fetched)
 }
 
-// The model picks the packages, so the cache stops growing at a fixed size instead of filling the
-// disk; past it, modules are downloaded for each run.
-async fn cache_has_room(cache_dir: &Path, adding: usize) -> bool {
-    let Ok(mut entries) = tokio::fs::read_dir(cache_dir).await else {
-        return false;
-    };
-    let mut used = 0u64;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if let Ok(meta) = entry.metadata().await {
-            used += meta.len();
+fn store(
+    dir: &Path,
+    path: &Path,
+    source: &str,
+    max_bytes: u64,
+    max_files: usize,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    make_room(dir, source.len() as u64, max_bytes, max_files)?;
+    let partial = path.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
+    let written = std::fs::write(&partial, source).and_then(|()| std::fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
+}
+
+// The model picks the packages, so the cache has a fixed size: the oldest files make way.
+fn make_room(dir: &Path, adding: u64, max_bytes: u64, max_files: usize) -> std::io::Result<()> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), entry.path()))
+        })
+        .collect();
+    files.sort();
+    let mut used = files.iter().map(|(_, len, _)| len).sum::<u64>() + adding;
+    let mut count = files.len() + 1;
+    for (_, len, path) in files {
+        if used <= max_bytes && count <= max_files {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            used -= len;
+            count -= 1;
         }
     }
-    used + adding as u64 <= MAX_CACHE_BYTES
+    Ok(())
 }
 
 /// Follows redirects only within the allowed CDNs, re-checking each hop.
@@ -142,6 +161,27 @@ mod tests {
         assert_eq!(fetched.bytes, 17);
         assert_eq!(fetched.sha256.len(), 64);
         assert!(module(vec![0xff, 0xfe], false).is_err());
+    }
+
+    #[test]
+    fn a_full_cache_drops_its_oldest_files() {
+        let dir = std::env::temp_dir().join(format!("js-cache-test-{}", uuid::Uuid::new_v4()));
+        let kept = |max_bytes, max_files| {
+            for name in ["a.js", "b.js", "c.js"] {
+                store(&dir, &dir.join(name), "1234", max_bytes, max_files).unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            std::fs::remove_dir_all(&dir).unwrap();
+            names
+        };
+        assert_eq!(kept(100, 100), ["a.js", "b.js", "c.js"]);
+        assert_eq!(kept(8, 100), ["b.js", "c.js"]);
+        assert_eq!(kept(100, 1), ["c.js"]);
     }
 
     #[tokio::test]
