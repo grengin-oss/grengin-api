@@ -36,7 +36,8 @@ use crate::{
     services::{
         project_helpers::*,
         project_source_processing::{
-            delete_source_chunks, process_source_before_response, write_artifact_file,
+            delete_source_chunks, process_source_before_response, save_artifact_edit,
+            write_artifact_file,
         },
     },
     state::SharedState,
@@ -45,6 +46,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/projects",
+    summary = "List projects",
     tag = "projects",
     params(
         ("limit" = Option<u64>, Query, description = "Items per page (default: 20, max: 100)"),
@@ -136,6 +138,7 @@ pub async fn list_projects(
 #[utoipa::path(
     post,
     path = "/projects",
+    summary = "Create a project",
     tag = "projects",
     request_body = ProjectCreateRequest,
     responses(
@@ -207,6 +210,7 @@ pub async fn create_project(
 #[utoipa::path(
     get,
     path = "/projects/{id}",
+    summary = "Get a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -239,6 +243,7 @@ pub async fn get_project(
 #[utoipa::path(
     get,
     path = "/projects/{id}/detail",
+    summary = "Get a project with its details",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -260,7 +265,7 @@ pub async fn get_project_detail(
         fetch_counts(&[id], &app_state.database).await?;
     let sources = fetch_project_sources(id, &app_state.database).await?;
     let chats = fetch_project_chats(id, claims.user_id, &app_state.database).await?;
-    let mcp_servers = fetch_project_mcp_servers(id, &app_state.database).await?;
+    let mcp_servers = fetch_project_mcp_servers(id, claims.user_id, &app_state.database).await?;
 
     Ok((
         StatusCode::OK,
@@ -288,6 +293,7 @@ pub async fn get_project_detail(
 #[utoipa::path(
     patch,
     path = "/projects/{id}",
+    summary = "Update a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = ProjectUpdateRequest,
@@ -359,6 +365,7 @@ pub async fn update_project(
 #[utoipa::path(
     delete,
     path = "/projects/{id}",
+    summary = "Delete a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -399,6 +406,7 @@ pub async fn delete_project(
 #[utoipa::path(
     post,
     path = "/projects/{id}/members",
+    summary = "Add a member to a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = AddMemberRequest,
@@ -407,7 +415,7 @@ pub async fn delete_project(
         (status = 400, content_type = "application/json", body = Error, description = "Invalid role"),
         (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token"),
         (status = 403, content_type = "application/json", body = Error, description = "Only project owner can manage members"),
-        (status = 404, content_type = "application/json", body = Error, description = "Project not found"),
+        (status = 404, content_type = "application/json", body = Error, description = "Project not found, or no active user with this id"),
         (status = 409, content_type = "application/json", body = Error, description = "User is already a member"),
     )
 )]
@@ -433,6 +441,7 @@ pub async fn add_project_member(
     if !matches!(role.as_str(), "member" | "owner") {
         return Err(AuthError::InvalidRequest { field: "role" });
     }
+    ensure_addable_member(&app_state.database, req.user_id).await?;
 
     let existing = project_members::Entity::find()
         .filter(project_members::Column::ProjectId.eq(id))
@@ -468,6 +477,7 @@ pub async fn add_project_member(
 #[utoipa::path(
     delete,
     path = "/projects/{id}/members/{user_id}",
+    summary = "Remove a member from a project",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -508,6 +518,7 @@ pub async fn remove_project_member(
 #[utoipa::path(
     put,
     path = "/projects/{id}/instructions",
+    summary = "Update a project's instructions",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = InstructionsUpdateRequest,
@@ -546,6 +557,7 @@ pub async fn update_project_instructions(
 #[utoipa::path(
     post,
     path = "/projects/{id}/sources",
+    summary = "Add a source to a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = AddSourceRequest,
@@ -615,6 +627,7 @@ pub async fn add_project_source(
 #[utoipa::path(
     delete,
     path = "/projects/{id}/sources/{source_id}",
+    summary = "Delete a project source",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -655,6 +668,7 @@ pub async fn delete_project_source(
 #[utoipa::path(
     post,
     path = "/projects/{id}/share",
+    summary = "Share a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -682,6 +696,7 @@ pub async fn share_project(
 #[utoipa::path(
     post,
     path = "/conversations/{conversation_id}/projects",
+    summary = "Link a project to a conversation",
     tag = "projects",
     params(("conversation_id" = Uuid, Path, description = "Conversation id")),
     request_body = LinkProjectRequest,
@@ -745,6 +760,7 @@ pub async fn link_project_to_conversation(
 #[utoipa::path(
     delete,
     path = "/conversations/{conversation_id}/projects/{project_id}",
+    summary = "Unlink a project from a conversation",
     tag = "projects",
     params(
         ("conversation_id" = Uuid, Path, description = "Conversation id"),
@@ -791,6 +807,7 @@ pub async fn unlink_project_from_conversation(
 #[utoipa::path(
     get,
     path = "/projects/{id}/members",
+    summary = "List a project's members",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -856,6 +873,7 @@ pub async fn list_project_members(
 #[utoipa::path(
     get,
     path = "/projects/{id}/members/search",
+    summary = "Search users to add to a project",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -888,39 +906,7 @@ pub async fn search_users_for_project(
 
     let limit = query.limit.unwrap_or(20).min(50);
 
-    let member_user_ids: Vec<Uuid> = project_members::Entity::find()
-        .select_only()
-        .column(project_members::Column::UserId)
-        .filter(project_members::Column::ProjectId.eq(id))
-        .into_tuple::<Uuid>()
-        .all(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("db member ids error: {e}");
-            AuthError::DbTimeout
-        })?;
-
-    let mut excluded = member_user_ids;
-    excluded.push(project.owner_id);
-    excluded.dedup();
-
-    let pattern = format!("%{q}%");
-    let mut user_query = users::Entity::find()
-        .filter(
-            Condition::any()
-                .add(users::Column::Name.into_expr().ilike(&pattern))
-                .add(users::Column::Email.into_expr().ilike(&pattern)),
-        )
-        .limit(limit);
-
-    if !excluded.is_empty() {
-        user_query = user_query.filter(users::Column::Id.is_not_in(excluded));
-    }
-
-    let found = user_query.all(&app_state.database).await.map_err(|e| {
-        eprintln!("db user search error: {e}");
-        AuthError::DbTimeout
-    })?;
+    let found = search_addable_members(&app_state.database, &project, &q, limit).await?;
 
     let result = found
         .into_iter()
@@ -938,6 +924,7 @@ pub async fn search_users_for_project(
 #[utoipa::path(
     get,
     path = "/projects/{id}/artifacts",
+    summary = "List a project's artifacts",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -974,6 +961,7 @@ pub async fn list_project_artifacts(
 #[utoipa::path(
     post,
     path = "/projects/{id}/artifacts",
+    summary = "Add an artifact to a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = ArtifactCreateRequest,
@@ -1070,6 +1058,7 @@ pub async fn add_project_artifact(
 #[utoipa::path(
     get,
     path = "/projects/{id}/artifacts/{artifact_id}",
+    summary = "Get a project artifact",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -1108,6 +1097,7 @@ pub async fn get_project_artifact(
 #[utoipa::path(
     put,
     path = "/projects/{id}/artifacts/{artifact_id}",
+    summary = "Update a project artifact",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -1212,10 +1202,9 @@ pub async fn update_project_artifact(
         retrigger_file_id = Some(file_uuid);
     }
 
-    let updated = active.update(&app_state.database).await.map_err(|e| {
-        eprintln!("db artifact update error: {e}");
-        AuthError::DbTimeout
-    })?;
+    let updated = save_artifact_edit(&app_state.database, active)
+        .await
+        .map_err(|_| AuthError::DbTimeout)?;
 
     let source = match retrigger_file_id {
         Some(fid) => process_source_before_response(app_state, claims.user_id, updated, fid).await,
@@ -1228,6 +1217,7 @@ pub async fn update_project_artifact(
 #[utoipa::path(
     delete,
     path = "/projects/{id}/artifacts/{artifact_id}",
+    summary = "Delete a project artifact",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),
@@ -1284,6 +1274,7 @@ pub async fn delete_project_artifact(
 #[utoipa::path(
     get,
     path = "/projects/{id}/mcp-servers",
+    summary = "List a project's MCP servers",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     responses(
@@ -1299,13 +1290,14 @@ pub async fn list_project_mcp_servers(
 ) -> Result<(StatusCode, Json<Vec<ProjectMcpServerResponse>>), AuthError> {
     let project = get_project_or_404(id, &app_state.database).await?;
     ensure_project_read_access(claims.user_id, &project, &app_state.database).await?;
-    let result = fetch_project_mcp_servers(id, &app_state.database).await?;
+    let result = fetch_project_mcp_servers(id, claims.user_id, &app_state.database).await?;
     Ok((StatusCode::OK, Json(result)))
 }
 
 #[utoipa::path(
     post,
     path = "/projects/{id}/mcp-servers",
+    summary = "Add an MCP server to a project",
     tag = "projects",
     params(("id" = Uuid, Path, description = "Project id")),
     request_body = AddMcpServerRequest,
@@ -1371,6 +1363,7 @@ pub async fn add_project_mcp_server(
 #[utoipa::path(
     delete,
     path = "/projects/{id}/mcp-servers/{server_id}",
+    summary = "Remove an MCP server from a project",
     tag = "projects",
     params(
         ("id" = Uuid, Path, description = "Project id"),

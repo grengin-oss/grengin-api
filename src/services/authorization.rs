@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use chrono::Utc;
-use sea_orm::sea_query::{Alias, BinOper, Expr};
+use sea_orm::sea_query::{Alias, BinOper, Expr, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
     FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QuerySelect, RelationTrait, Set,
@@ -165,6 +165,16 @@ impl<'a, C: ConnectionTrait> AuthorizationService<'a, C> {
         ))
     }
 
+    pub async fn holds_org_wide(&self, user_id: Uuid, permission: &str) -> Result<bool, AuthError> {
+        self.user_has_permission(
+            user_id,
+            permission,
+            None,
+            PermissionScopeMode::RequireOrgWide,
+        )
+        .await
+    }
+
     pub async fn org_wide_permission_holders(
         &self,
         permission: &str,
@@ -311,25 +321,29 @@ impl<'a, C: ConnectionTrait> AuthorizationService<'a, C> {
         Ok(())
     }
 
-    pub async fn recompute_effective_permissions_for_role(
+    // GET /me/permissions rebuilds a missing snapshot. Nearly everyone holds the User role, so
+    // rebuilding them here would take several queries per account inside one request.
+    pub async fn clear_effective_permissions_for_role(
         &self,
         role_id: Uuid,
     ) -> Result<(), AuthError> {
-        let assignments = user_role_assignments::Entity::find()
-            .filter(user_role_assignments::Column::RoleId.eq(role_id))
-            .select_only()
+        let holders = Query::select()
             .column(user_role_assignments::Column::UserId)
-            .into_tuple::<Uuid>()
-            .all(self.db)
+            .from(user_role_assignments::Entity)
+            .and_where(user_role_assignments::Column::RoleId.eq(role_id))
+            .to_owned();
+        users::Entity::update_many()
+            .col_expr(
+                users::Column::EffectivePermissions,
+                Expr::value(sea_orm::Value::Json(None)),
+            )
+            .filter(users::Column::Id.in_subquery(holders))
+            .exec(self.db)
             .await
             .map_err(|e| {
-                eprintln!("assignment lookup error: {e}");
+                eprintln!("clear effective_permissions error: {e}");
                 AuthError::DbTimeout
             })?;
-
-        for user_id in assignments {
-            let _ = self.recompute_effective_permissions(user_id).await;
-        }
         Ok(())
     }
 

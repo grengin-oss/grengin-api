@@ -23,6 +23,7 @@ use crate::{
         authorization::{AuthorizationService, PermissionScopeMode},
         chat_share_notifications,
         chat_stream_helpers::ensure_model_whitelisted,
+        connector_tool_summary::generated_files,
         file_download::download_response,
         file_storage::{
             FileWrite, StorageCategory, file_is_available, find_file_for_user, read_model_bytes,
@@ -389,6 +390,17 @@ async fn capture_snapshot<C: ConnectionTrait>(
     if artifacts.len() > MAX_FILES {
         return Err(AuthError::InvalidRequest { field: "artifacts" });
     }
+    // Generated files only take the room the rest leaves, so they never make a chat unshareable.
+    let mut room_for_generated = {
+        let others: HashSet<Uuid> = rows
+            .iter()
+            .filter_map(|message| message.metadata.as_ref()?.get("files")?.as_array())
+            .flatten()
+            .filter_map(|file| file.get("id")?.as_str()?.parse().ok())
+            .chain(artifacts.iter().map(|artifact| artifact.file_id))
+            .collect();
+        MAX_FILES.saturating_sub(others.len())
+    };
     let mut inline = HashMap::new();
     let mut captured = Vec::new();
     let mut file_ids = HashSet::new();
@@ -430,6 +442,29 @@ async fn capture_snapshot<C: ConnectionTrait>(
             };
             let Some(captured) = captured else { continue };
             register_attachment(&mut seen, &captured, is_inline)?;
+            attachments.push(captured);
+        }
+        // Code steps aren't shared, so the files they made are listed with the message.
+        for file in generated_files(&message.tools_results) {
+            if room_for_generated == 0 {
+                break;
+            }
+            room_for_generated -= 1;
+            let input = File {
+                id: file.file_id,
+                name: file.name,
+                content_type: file.content_type,
+                size: Some(file.size),
+                openai_id: None,
+                base64: None,
+            };
+            let Some(captured) =
+                capture_file(state, conversation.user_id, input, &mut inline).await?
+            else {
+                continue;
+            };
+            file_ids.insert(captured.id);
+            register_attachment(&mut seen, &captured, false)?;
             attachments.push(captured);
         }
         let mut message_artifacts = Vec::new();
@@ -681,9 +716,7 @@ pub async fn update_share(
     if let Some(access) = request.access {
         active.access = Set(access);
     }
-    if request.notify.is_some() {
-        active.notify = Set(notify);
-    }
+    active.notify = Set(notify);
     if request.clear_expiry || request.expires_at.is_some() {
         active.expires_at = Set(request.expires_at);
     }

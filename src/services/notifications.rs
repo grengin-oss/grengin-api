@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::{collections::HashSet, convert::Infallible, time::Duration};
 
+use axum::response::sse::Event;
 use chrono::{DateTime, Utc};
+use futures_util::Stream;
 use rust_decimal::Decimal;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, JoinType, PaginatorTrait, QueryFilter, QuerySelect,
@@ -13,19 +15,25 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    auth::permissions::{PERMISSION_DEPARTMENTS_VIEW, split_permission_key},
+    auth::permissions::{PERMISSION_BUDGET_VIEW, split_permission_key},
     dto::notifications::NotificationDto,
     error::AppError,
     models::{
         departments, notifications, permissions, role_permissions, roles, user_role_assignments,
         users::{self, UserStatus},
     },
-    services::budget_allocation::{BudgetHealth, period_bounds, sum_child_allocations},
+    services::{
+        budget_allocation::{BudgetHealth, period_bounds, sum_child_allocations},
+        chat_share_notifications::{Delivery, delivery},
+    },
     state::SharedState,
 };
 
 const BUDGET_LOW_KIND: &str = "budget.low";
 const BUDGET_EXHAUSTED_KIND: &str = "budget.exhausted";
+// Lambda resets the execution environment when an invocation hits its timeout,
+// so the stream ends on its own first.
+const LAMBDA_STREAM_DEFAULT: Duration = Duration::from_secs(25);
 
 #[derive(Clone, Debug)]
 pub struct NotificationEvent {
@@ -61,13 +69,23 @@ pub fn to_notification_dto(model: &notifications::Model) -> NotificationDto {
 }
 
 pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Result<(), AppError> {
-    let department_id =
-        crate::services::budget_allocation::budget_owner_id(&state.database, department_id)
+    let owners =
+        crate::services::budget_allocation::budget_owner_ids(&state.database, department_id)
             .await
             .map_err(|error| {
                 eprintln!("budget notification owner lookup failed: {error}");
                 AppError::DbTimeout
             })?;
+    for owner in owners {
+        emit_department_budget_alert(state, owner).await?;
+    }
+    Ok(())
+}
+
+async fn emit_department_budget_alert(
+    state: &SharedState,
+    department_id: Uuid,
+) -> Result<(), AppError> {
     let dept = departments::Entity::find()
         .select_only()
         .column(departments::Column::Name)
@@ -134,7 +152,7 @@ pub async fn emit_budget_alerts(state: &SharedState, department_id: Uuid) -> Res
     recipient_ids.extend(department_members);
 
     recipient_ids
-        .extend(org_wide_permission_holders(&state.database, PERMISSION_DEPARTMENTS_VIEW).await?);
+        .extend(org_wide_permission_holders(&state.database, PERMISSION_BUDGET_VIEW).await?);
 
     let (title, body) = match kind {
         BUDGET_EXHAUSTED_KIND => (
@@ -283,4 +301,97 @@ pub async fn insert_notifications<C: ConnectionTrait>(
             AppError::DbTimeout
         })?;
     Ok(events)
+}
+
+fn stream_limit(configured: Option<&str>, on_lambda: bool) -> Option<Duration> {
+    match configured.map(str::trim).map(str::parse::<u64>) {
+        Some(Ok(0)) => None,
+        Some(Ok(seconds)) => Some(Duration::from_secs(seconds)),
+        _ if on_lambda => Some(LAMBDA_STREAM_DEFAULT),
+        _ => None,
+    }
+}
+
+// A limit too large to add to the clock means no limit, not a panic.
+fn stream_deadline(
+    now: tokio::time::Instant,
+    limit: Option<Duration>,
+) -> Option<tokio::time::Instant> {
+    now.checked_add(limit?)
+}
+
+pub fn user_notification_stream(
+    state: SharedState,
+    user_id: Uuid,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    let mut rx = state.notification_hub.subscribe();
+    let limit = stream_limit(
+        std::env::var("NOTIFICATIONS_STREAM_MAX_SECONDS")
+            .ok()
+            .as_deref(),
+        std::env::var_os("AWS_LAMBDA_FUNCTION_NAME").is_some(),
+    );
+    let deadline = stream_deadline(tokio::time::Instant::now(), limit);
+    async_stream::stream! {
+        loop {
+            let received = match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(received) => received,
+                    Err(_) => break,
+                },
+                None => rx.recv().await,
+            };
+            match received {
+                Ok(event) => match delivery(&state, &event, user_id).await {
+                    Delivery::Send => {
+                        let data = serde_json::to_string(&event.notification)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        yield Ok(Event::default().event("notification").data(data));
+                    }
+                    Delivery::Skip => continue,
+                    Delivery::Close => break,
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_limit_is_unbounded_off_lambda_and_bounded_on_lambda() {
+        assert_eq!(stream_limit(None, false), None);
+        assert_eq!(stream_limit(None, true), Some(LAMBDA_STREAM_DEFAULT));
+        assert_eq!(
+            stream_limit(Some("75"), true),
+            Some(Duration::from_secs(75))
+        );
+        assert_eq!(
+            stream_limit(Some(" 40 "), false),
+            Some(Duration::from_secs(40))
+        );
+        assert_eq!(stream_limit(Some("0"), true), None);
+        assert_eq!(
+            stream_limit(Some("soon"), true),
+            Some(LAMBDA_STREAM_DEFAULT)
+        );
+        assert_eq!(stream_limit(Some("-5"), false), None);
+    }
+
+    #[test]
+    fn an_unrepresentable_deadline_means_no_deadline() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(stream_deadline(now, None), None);
+        assert_eq!(
+            stream_deadline(now, Some(Duration::from_secs(75))),
+            Some(now + Duration::from_secs(75))
+        );
+        let huge = stream_limit(Some(&u64::MAX.to_string()), true);
+        assert_eq!(huge, Some(Duration::from_secs(u64::MAX)));
+        assert_eq!(stream_deadline(now, huge), None);
+    }
 }

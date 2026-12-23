@@ -20,6 +20,7 @@ use crate::{
     },
     models::users::UserStatus,
     services::{
+        analytics::ensure_supported_period,
         analytics_cache, analytics_scope,
         authorization::{AuthorizationService, PermissionScopeMode},
     },
@@ -29,6 +30,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/analytics/overview",
+    summary = "Get the usage analytics overview",
     tag = "analytics",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -49,6 +51,7 @@ pub async fn get_analytics_overview(
     Query(query): Query<AnalyticsQuery>,
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<AnalyticsOverview>), AuthError> {
+    ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(
@@ -78,6 +81,7 @@ pub async fn get_analytics_overview(
 #[utoipa::path(
     get,
     path = "/admin/analytics/users",
+    summary = "Get usage analytics by user",
     tag = "analytics",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -105,6 +109,7 @@ pub async fn get_user_analytics(
     Query(query): Query<UserAnalyticsQuery>,
     State(app_state): State<SharedState>,
 ) -> Result<(axum::http::StatusCode, Json<UserAnalytics>), AuthError> {
+    ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(
@@ -129,6 +134,7 @@ pub async fn get_user_analytics(
 #[utoipa::path(
     get,
     path = "/admin/analytics/departments",
+    summary = "Get usage analytics by department",
     tag = "analytics",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -136,6 +142,7 @@ pub async fn get_user_analytics(
         ("offset" = Option<u64>, Query, description = "Number of items to skip (default: 0)"),
         ("limit" = Option<u64>, Query, description = "Items per page (default: 20)"),
         ("search" = Option<String>, Query, description = "Search by department name"),
+        ("department_id" = Option<Uuid>, Query, description = "Only this department and the ones below it"),
         ("sort" = Option<crate::dto::analytics::DepartmentAnalyticsSortRule>, Query, description = "Sort by name, created_at, updated_at, members, or sub_departments"),
         ("ascending" = Option<bool>, Query, description = "Sort ascending when true (default: false)"),
         ("live" = Option<bool>, Query, description = "Bypass cache and fetch live data"),
@@ -154,6 +161,7 @@ pub async fn get_department_analytics(
     Query(query): Query<DepartmentAnalyticsQuery>,
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<DepartmentAnalytics>), AuthError> {
+    ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(
@@ -174,6 +182,7 @@ pub async fn get_department_analytics(
 #[utoipa::path(
     get,
     path = "/admin/analytics/timeseries",
+    summary = "Get usage analytics over time",
     tag = "analytics",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -195,6 +204,7 @@ pub async fn get_timeseries_analytics(
     Query(query): Query<TimeSeriesQuery>,
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<AnalyticsTimeSeries>), AuthError> {
+    ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(

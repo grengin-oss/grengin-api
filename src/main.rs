@@ -19,8 +19,22 @@ pub mod services;
 pub mod state;
 pub mod utils;
 
+fn main() -> Result<(), Error> {
+    if services::pdf_text::is_child_invocation() {
+        services::pdf_text::child_main();
+    }
+    // The code sandbox re-runs this binary as a one-shot child; it must start no runtime or app.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == js_sandbox::CHILD_FLAG)
+    {
+        std::process::exit(js_sandbox::child_main());
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Error> {
+async fn serve() -> Result<(), Error> {
     init_app().await?;
     Ok(())
 }

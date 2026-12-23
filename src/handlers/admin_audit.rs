@@ -34,6 +34,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/audit/actions",
+    summary = "List audit log action types",
     tag = "admin",
     responses(
         (status = 200, body = Vec<AuditLogAction>),
@@ -62,6 +63,7 @@ pub async fn get_audit_actions(
 #[utoipa::path(
     get,
     path = "/admin/audit-logs",
+    summary = "List audit log entries",
     tag = "admin",
     params(AuditLogsQuery),
     responses(
@@ -113,6 +115,7 @@ pub async fn get_audit_logs(
 #[utoipa::path(
     get,
     path = "/admin/audit-logs/export",
+    summary = "Export audit log entries",
     tag = "admin",
     params(AuditLogsExportQuery),
     responses(
@@ -188,6 +191,7 @@ pub async fn export_audit_logs(
 #[utoipa::path(
     post,
     path = "/admin/audit-logs/redact/{user_id}",
+    summary = "Redact a user's audit log entries",
     tag = "admin",
     params(("user_id" = Uuid, Path, description = "User id to redact PII for")),
     responses(

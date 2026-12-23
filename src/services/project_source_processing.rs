@@ -4,8 +4,9 @@
 use base64::prelude::*;
 use chrono::Utc;
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
+    DatabaseConnection, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    RelationTrait, Statement, TransactionTrait, sea_query::SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -13,11 +14,15 @@ use crate::{
     config::setting::EmbeddingSettings,
     error::AppError,
     models::{
-        files, project_source_chunks, project_sources, project_sources::ProcessingStatus, projects,
+        files::{self, FileUploadStatus},
+        project_source_chunks, project_sources,
+        project_sources::ProcessingStatus,
+        projects,
     },
     services::{
         file_storage::{FileWrite, StorageCategory, store_file_bytes},
         llm_usage_gate::{TokenCounts, UsagePurpose, UsageSubject, authorize_usage},
+        pdf_text,
         provider_chat::{generate_provider_response, provider_error_class},
         provider_resolver::resolve_provider,
         rag::{format_pgvector, generate_embeddings},
@@ -26,14 +31,28 @@ use crate::{
     state::SharedState,
 };
 
-pub async fn update_source_status(
+// Deleting a file keeps its source and stored text, so every read of that text asks for this.
+pub fn source_file_exists() -> SimpleExpr {
+    project_sources::Column::FileId.in_subquery(
+        files::Entity::find()
+            .select_only()
+            .column(files::Column::Id)
+            .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
+            .into_query(),
+    )
+}
+
+// An artifact edit gives the source a new file. A job still reading the old one changes nothing
+// and gets false.
+async fn update_source_status(
     db: &DatabaseConnection,
     source_id: Uuid,
+    file_id: Uuid,
     status: ProcessingStatus,
     error: Option<&str>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     use sea_orm::sea_query::Expr;
-    project_sources::Entity::update_many()
+    let updated = project_sources::Entity::update_many()
         .col_expr(
             project_sources::Column::ProcessingStatus,
             Expr::value(status.to_string()),
@@ -43,13 +62,14 @@ pub async fn update_source_status(
             Expr::value(error.map(|s| s.to_string())),
         )
         .filter(project_sources::Column::Id.eq(source_id))
+        .filter(project_sources::Column::FileId.eq(file_id))
         .exec(db)
         .await
         .map_err(|e| {
             eprintln!("status update error: {e}");
             AppError::DbTimeout
         })?;
-    Ok(())
+    Ok(updated.rows_affected > 0)
 }
 
 pub fn chunk_text(text: &str) -> Vec<String> {
@@ -132,8 +152,8 @@ fn extract_spreadsheet_text(bytes: &[u8]) -> Result<String, String> {
     Ok(all_text.join("\n\n"))
 }
 
-fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
-    match pdf_extract::extract_text_from_mem(bytes) {
+async fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
+    match pdf_text::extract(bytes.to_vec()).await {
         Ok(text) => {
             let trimmed = text.trim().to_string();
             // Below 50 chars is likely a scan-only PDF with no extractable text
@@ -143,8 +163,8 @@ fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
                 None
             }
         }
-        Err(e) => {
-            eprintln!("pdf-extract error: {e}");
+        Err(failure) => {
+            eprintln!("pdf text extraction failed: {failure:?}");
             None
         }
     }
@@ -284,7 +304,7 @@ async fn extract_text_from_file(
                 eprintln!("spreadsheet extraction failed: {e}");
                 String::new()
             }),
-        "application/pdf" => match extract_pdf_text(&bytes) {
+        "application/pdf" => match extract_pdf_text(&bytes).await {
             Some(text) => text,
             None => extract_text_via_llm(app_state, user_id, bytes, "application/pdf").await?,
         },
@@ -303,8 +323,8 @@ async fn extract_text_from_file(
     Ok(text)
 }
 
-pub async fn delete_source_chunks(
-    db: &DatabaseConnection,
+pub async fn delete_source_chunks<C: ConnectionTrait>(
+    db: &C,
     source_id: Uuid,
 ) -> Result<(), AppError> {
     project_source_chunks::Entity::delete_many()
@@ -318,36 +338,58 @@ pub async fn delete_source_chunks(
     Ok(())
 }
 
+// Postgres takes at most 65,535 values in one statement and a chunk uses six.
+const CHUNKS_PER_INSERT: usize = 1000;
+// Providers also limit how many texts one embedding request may hold.
+const CHUNKS_PER_EMBEDDING: u64 = 100;
+
 // Text is stored first and embedded after, so a file is readable without an embedding model.
+// The lock holds off an edit until this text is saved; text of a replaced file returns false.
 async fn store_chunks(
     db: &DatabaseConnection,
     source_id: Uuid,
     project_id: Uuid,
+    file_id: Uuid,
     chunks: &[String],
-) -> Result<(), AppError> {
-    delete_source_chunks(db, source_id).await?;
-    let now = Utc::now();
-    let rows = chunks
-        .iter()
-        .enumerate()
-        .map(|(i, chunk)| project_source_chunks::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            project_source_id: Set(source_id),
-            project_id: Set(project_id),
-            chunk_index: Set(i as i32),
-            content: Set(chunk.clone()),
-            created_at: Set(now),
-            // Unset, not Set(None): a NULL bound as text is rejected by the pgvector column.
-            ..Default::default()
-        });
-    project_source_chunks::Entity::insert_many(rows)
-        .exec_without_returning(db)
+) -> Result<bool, AppError> {
+    let failed = |e: sea_orm::DbErr| {
+        eprintln!("chunk insert error: {e}");
+        AppError::DbTimeout
+    };
+    let txn = db.begin().await.map_err(failed)?;
+    let current = project_sources::Entity::find_by_id(source_id)
+        .filter(project_sources::Column::FileId.eq(file_id))
+        .lock_exclusive()
+        .one(&txn)
         .await
-        .map_err(|e| {
-            eprintln!("chunk insert error: {e}");
-            AppError::DbTimeout
-        })?;
-    Ok(())
+        .map_err(failed)?;
+    if current.is_none() {
+        return Ok(false);
+    }
+    delete_source_chunks(&txn, source_id).await?;
+    let now = Utc::now();
+    for (batch, texts) in chunks.chunks(CHUNKS_PER_INSERT).enumerate() {
+        let first_index = batch * CHUNKS_PER_INSERT;
+        let rows = texts
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| project_source_chunks::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                project_source_id: Set(source_id),
+                project_id: Set(project_id),
+                chunk_index: Set((first_index + i) as i32),
+                content: Set(chunk.clone()),
+                created_at: Set(now),
+                // Unset, not Set(None): a NULL bound as text is rejected by the pgvector column.
+                ..Default::default()
+            });
+        project_source_chunks::Entity::insert_many(rows)
+            .exec_without_returning(&txn)
+            .await
+            .map_err(failed)?;
+    }
+    txn.commit().await.map_err(failed)?;
+    Ok(true)
 }
 
 // Embeds a source's chunks that the enabled model has not embedded. A failure leaves them
@@ -373,31 +415,65 @@ async fn embed_missing_chunks(
     source_id: Uuid,
 ) -> Result<(), AppError> {
     let db = &app_state.database;
-    // Only id and text: the pgvector column does not decode into the model's String.
-    let chunks = project_source_chunks::Entity::find()
-        .filter(project_source_chunks::Column::ProjectSourceId.eq(source_id))
-        .filter(not_embedded_by(config))
-        .order_by_asc(project_source_chunks::Column::ChunkIndex)
-        .select_only()
-        .column(project_source_chunks::Column::Id)
-        .column(project_source_chunks::Column::Content)
-        .into_tuple::<(Uuid, String)>()
-        .all(db)
-        .await
-        .map_err(|_| AppError::DbTimeout)?;
-    if chunks.is_empty() {
-        return Ok(());
+    // An upload and a backfill can reach the same file. The second one waits, then finds only
+    // what the first one left, so no text is charged twice.
+    let _source = app_state.source_embedding_locks.lock(source_id).await;
+    let mut embedded_to = -1;
+    loop {
+        // The change that replaced these settings started a backfill of its own.
+        if app_state.settings.get_embedding_config().await.as_ref() != Some(config) {
+            return Ok(());
+        }
+        // Read again for each request: the file can be deleted or replaced while this waits for
+        // the lock or for the provider, and its text must not be sent after that.
+        // Only these columns: the pgvector column does not decode into the model's String.
+        let chunks = project_source_chunks::Entity::find()
+            .join(
+                JoinType::InnerJoin,
+                project_source_chunks::Relation::ProjectSource.def(),
+            )
+            .filter(source_file_exists())
+            .filter(project_source_chunks::Column::ProjectSourceId.eq(source_id))
+            .filter(project_source_chunks::Column::ChunkIndex.gt(embedded_to))
+            .filter(not_embedded_by(config))
+            .order_by_asc(project_source_chunks::Column::ChunkIndex)
+            .limit(CHUNKS_PER_EMBEDDING)
+            .select_only()
+            .column(project_source_chunks::Column::Id)
+            .column(project_source_chunks::Column::Content)
+            .column(project_source_chunks::Column::ChunkIndex)
+            .into_tuple::<(Uuid, String, i32)>()
+            .all(db)
+            .await
+            .map_err(|_| AppError::DbTimeout)?;
+        let Some((_, _, last)) = chunks.last() else {
+            return Ok(());
+        };
+        embedded_to = *last;
+        embed_chunks(app_state, config, user_id, &chunks).await?;
     }
+}
+
+async fn embed_chunks(
+    app_state: &SharedState,
+    config: &EmbeddingSettings,
+    user_id: Uuid,
+    chunks: &[(Uuid, String, i32)],
+) -> Result<(), AppError> {
+    let db = &app_state.database;
     let subject = UsageSubject {
         user_id,
         purpose: UsagePurpose::SourceEmbedding,
         conversation_id: None,
     };
-    let texts = chunks.iter().map(|(_, content)| content.clone()).collect();
+    let texts = chunks
+        .iter()
+        .map(|(_, content, _)| content.clone())
+        .collect();
     let embeddings = generate_embeddings(app_state, config, subject, texts)
         .await?
         .ok_or(AppError::ServiceTemporarilyUnavailable)?;
-    for ((chunk_id, _), embedding) in chunks.iter().zip(embeddings.iter()) {
+    for ((chunk_id, ..), embedding) in chunks.iter().zip(embeddings.iter()) {
         // $4::vector cast required — SeaORM has no pgvector type and no crate integration exists.
         db.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -450,6 +526,11 @@ pub(crate) async fn embed_pending_project_sources(app_state: &SharedState) {
             JoinType::InnerJoin,
             project_source_chunks::Relation::Project.def(),
         )
+        .join(
+            JoinType::InnerJoin,
+            project_source_chunks::Relation::ProjectSource.def(),
+        )
+        .filter(source_file_exists())
         .filter(not_embedded_by(&config))
         .select_only()
         .column(project_source_chunks::Column::ProjectSourceId)
@@ -467,8 +548,7 @@ pub(crate) async fn embed_pending_project_sources(app_state: &SharedState) {
     };
     for (source_id, owner) in pending {
         if let Err(e) = embed_missing_chunks(app_state, &config, owner, source_id).await {
-            eprintln!("embedding backfill stopped at source {source_id}: {e:?}");
-            return;
+            eprintln!("embedding backfill skipped source {source_id}: {e:?}");
         }
     }
 }
@@ -476,6 +556,7 @@ pub(crate) async fn embed_pending_project_sources(app_state: &SharedState) {
 // What a project member sees on a source that cannot be searched.
 enum SourceFailure {
     NoText,
+    Deleted,
     Failed(AppError),
 }
 
@@ -483,6 +564,7 @@ impl SourceFailure {
     fn message(&self) -> String {
         match self {
             Self::NoText => "No text could be read from this file.".to_string(),
+            Self::Deleted => "This file was deleted.".to_string(),
             Self::Failed(error) => format!("{error:?}"),
         }
     }
@@ -503,17 +585,22 @@ pub async fn process_project_source(
 ) {
     let db = &app_state.database;
 
-    if let Err(e) = update_source_status(db, source_id, ProcessingStatus::Processing, None).await {
-        eprintln!("processing status update failed: {e:?}");
-        return;
+    match update_source_status(db, source_id, file_id, ProcessingStatus::Processing, None).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            eprintln!("processing status update failed: {e:?}");
+            return;
+        }
     }
 
     let result: Result<(), SourceFailure> = async {
         let file = files::Entity::find_by_id(file_id)
+            .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
             .one(db)
             .await
             .map_err(|_| AppError::DbTimeout)?
-            .ok_or(AppError::ResourceNotFound)?;
+            .ok_or(SourceFailure::Deleted)?;
 
         let bytes = crate::services::file_storage::read_model_bytes(
             &app_state.settings.file_storage_root,
@@ -526,20 +613,23 @@ pub async fn process_project_source(
         if chunks.is_empty() {
             return Err(SourceFailure::NoText);
         }
-        store_chunks(db, source_id, project_id, &chunks).await?;
-        embed_source_chunks(&app_state, user_id, source_id).await;
+        if store_chunks(db, source_id, project_id, file_id, &chunks).await? {
+            embed_source_chunks(&app_state, user_id, source_id).await;
+        }
         Ok(())
     }
     .await;
 
     match result {
         Ok(()) => {
-            let _ = update_source_status(db, source_id, ProcessingStatus::Ready, None).await;
+            let _ =
+                update_source_status(db, source_id, file_id, ProcessingStatus::Ready, None).await;
         }
         Err(failure) => {
             let _ = update_source_status(
                 db,
                 source_id,
+                file_id,
                 ProcessingStatus::Error,
                 Some(&failure.message()),
             )
@@ -570,6 +660,26 @@ pub async fn process_source_before_response(
         Ok(Some(processed)) => processed,
         _ => source,
     }
+}
+
+// New content drops the old text in the same step, so stored text always belongs to the source's
+// current file and a waiting job cannot send the replaced version.
+pub async fn save_artifact_edit(
+    db: &DatabaseConnection,
+    edit: project_sources::ActiveModel,
+) -> Result<project_sources::Model, AppError> {
+    let failed = |e: sea_orm::DbErr| {
+        eprintln!("db artifact update error: {e}");
+        AppError::DbTimeout
+    };
+    let replaces_file = edit.file_id.is_set();
+    let txn = db.begin().await.map_err(failed)?;
+    let updated = edit.update(&txn).await.map_err(failed)?;
+    if replaces_file {
+        delete_source_chunks(&txn, updated.id).await?;
+    }
+    txn.commit().await.map_err(failed)?;
+    Ok(updated)
 }
 
 pub async fn write_artifact_file(

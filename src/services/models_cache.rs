@@ -40,6 +40,9 @@ pub struct ProvidersCache {
     pub models_by_key: HashMap<String, ModelInfo>,
     pub title_model_by_engine: HashMap<String, String>,
     pub plugin_url_by_key: HashMap<String, String>,
+    // Kept beside plugin.json because runtimes older than the balance operation reject manifests
+    // that contain it, while every runtime reads this index leniently.
+    pub plugin_balance_by_key: HashMap<String, Value>,
     pub picker: PickerMetadata,
     fetched_at: Instant,
 }
@@ -134,6 +137,18 @@ pub async fn load_providers_cached(
     Ok(load_models_cache(req_client).await?.providers)
 }
 
+pub async fn load_plugin_balance_cached(
+    req_client: &reqwest::Client,
+    engine_key: &str,
+) -> Option<Value> {
+    load_models_cache(req_client)
+        .await
+        .ok()?
+        .plugin_balance_by_key
+        .get(engine_key)
+        .cloned()
+}
+
 pub async fn load_plugin_urls_cached(
     req_client: &reqwest::Client,
 ) -> Result<HashMap<String, String>, Error> {
@@ -195,6 +210,7 @@ struct FetchedData {
     providers: Vec<ProviderInfo>,
     title_model_by_engine: HashMap<String, String>,
     plugin_url_by_key: HashMap<String, String>,
+    plugin_balance_by_key: HashMap<String, Value>,
     picker: PickerMetadata,
     complete: bool,
 }
@@ -225,6 +241,7 @@ fn build_providers_cache(mut data: FetchedData) -> ProvidersCache {
         models_by_key,
         title_model_by_engine: data.title_model_by_engine,
         plugin_url_by_key: data.plugin_url_by_key,
+        plugin_balance_by_key: data.plugin_balance_by_key,
         picker: data.picker,
         // A copy that kept older data for a failed document is refreshed again soon.
         fetched_at: if data.complete {
@@ -247,7 +264,7 @@ async fn fetch_all(
         fetch_json(req_client, SPECIALTIES_URL),
         fetch_json(req_client, PRICE_TIERS_URL),
     );
-    let (providers, plugin_url_by_key) = providers?;
+    let (providers, plugin_url_by_key, plugin_balance_by_key) = providers?;
     let complete = title_model_by_engine.is_ok() && specialties.is_ok() && price_tiers.is_ok();
     let picker = previous
         .map(|cache| cache.picker.clone())
@@ -263,6 +280,7 @@ async fn fetch_all(
         providers,
         title_model_by_engine,
         plugin_url_by_key,
+        plugin_balance_by_key,
         picker,
         complete,
     })
@@ -270,7 +288,14 @@ async fn fetch_all(
 
 async fn fetch_providers(
     req_client: &reqwest::Client,
-) -> Result<(Vec<ProviderInfo>, HashMap<String, String>), Error> {
+) -> Result<
+    (
+        Vec<ProviderInfo>,
+        HashMap<String, String>,
+        HashMap<String, Value>,
+    ),
+    Error,
+> {
     let providers_value = fetch_json_candidates(req_client, &PROVIDERS_URLS).await?;
     let providers_array = providers_value
         .as_array()
@@ -278,10 +303,17 @@ async fn fetch_providers(
 
     let mut stubs = Vec::with_capacity(providers_array.len());
     let mut plugin_url_by_key = HashMap::new();
+    let mut plugin_balance_by_key = HashMap::new();
     for provider_value in providers_array {
         let stub = parse_provider_stub(provider_value)?;
         if let Some(plugin_url) = stub.plugin_url.clone() {
             plugin_url_by_key.insert(stub.provider.key.clone(), plugin_url);
+        }
+        if let Some(balance) = provider_value
+            .pointer("/plugin/balance")
+            .filter(|balance| !balance.is_null())
+        {
+            plugin_balance_by_key.insert(stub.provider.key.clone(), balance.clone());
         }
         stubs.push(stub);
     }
@@ -322,7 +354,7 @@ async fn fetch_providers(
     }))
     .await?;
 
-    Ok((providers, plugin_url_by_key))
+    Ok((providers, plugin_url_by_key, plugin_balance_by_key))
 }
 
 async fn fetch_title_models(
@@ -891,6 +923,7 @@ mod tests {
             models_by_key: HashMap::new(),
             title_model_by_engine: HashMap::new(),
             plugin_url_by_key: HashMap::new(),
+            plugin_balance_by_key: HashMap::new(),
             picker: crate::services::model_picker::PickerMetadata::built_in(),
             fetched_at: Instant::now(),
         };

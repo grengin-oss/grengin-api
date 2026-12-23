@@ -9,7 +9,9 @@ use crate::{
         error::{AuthError, Error},
         permissions::{PERMISSION_AI_PLATFORM_MANAGE, PERMISSION_AI_PLATFORM_VIEW},
     },
-    dto::admin_ai::{AIEngineDetail, AIEngineModels, AIEngineUpdate, AIEngineValidation},
+    dto::admin_ai::{
+        AIEngineDetail, AIEngineModels, AIEngineUpdate, AIEngineValidation, AIEnginesQuery,
+    },
     models::ai_engines::{self, ApiKeyStatus},
     services::ai_engine_helpers::{
         find_engine, load_models_response, load_models_response_refreshed,
@@ -19,12 +21,13 @@ use crate::{
         ai_engine_defaults::{catalog_starter_models, enabled_after_key},
         ai_plugin::{
             apply_base_url_override, apply_grengin_update, check_replacement_connection,
-            discover_custom_engine_models, ensure_key_follows_destination,
-            key_status_after_listing, require_enable_preconditions, validate_custom_engine,
-            validate_grengin_connection, validation_outcome,
+            compile_key, discover_custom_engine_models, ensure_key_follows_destination,
+            ensure_plugin_config_fits, key_status_after_listing, require_enable_preconditions,
+            validate_custom_engine, validate_grengin_connection, validation_outcome,
         },
         authorization::{AuthorizationService, PermissionScopeMode},
         grengin_consent::set_enabled as set_grengin_enabled,
+        provider_balance::engine_balances,
         provider_manifests,
         provider_models::{ai_model_from_info, is_chat_selectable_model, to_model_info},
         provider_runtime::{
@@ -36,7 +39,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 use chrono::Utc;
 use reqwest::StatusCode;
@@ -48,7 +51,10 @@ use sea_orm::{
 #[utoipa::path(
     get,
     path = "/admin/ai-engines",
+    summary = "List AI engines",
     tag = "admin",
+    description = "All AI engines, ready ones first. By default each engine carries `balance`, its provider account's balance in the same shape as GET /admin/ai-engines/{engine_key}/balance. Providers are asked live and in parallel, and each answer is reused for up to 30 seconds, so a cold list can take up to about 5 seconds; an engine that doesn't answer in time shows status `unavailable`. Pass `include_balance=false` for a fast list with no provider calls and no `balance`.",
+    params(AIEnginesQuery),
     responses(
        (status = 200, body = Vec<AIEngineDetail>),
        (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token (code=6103)"),
@@ -58,6 +64,7 @@ use sea_orm::{
 pub async fn get_ai_engines(
     claims: Claims,
     State(app_state): State<SharedState>,
+    Query(query): Query<AIEnginesQuery>,
 ) -> Result<(StatusCode, Json<Vec<AIEngineDetail>>), AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
     authz
@@ -68,6 +75,11 @@ pub async fn get_ai_engines(
             PermissionScopeMode::RequireOrgWide,
             None,
         )
+        .await?;
+    // A custom engine's manifest can carry literal header values, so someone who may only look at
+    // engines gets neither the manifest nor a preview of the key.
+    let manages = authz
+        .holds_org_wide(claims.user_id, PERMISSION_AI_PLATFORM_MANAGE)
         .await?;
     let ai_models = load_models_response_refreshed(&app_state).await.ok();
     let selector = ai_engines::Entity::find();
@@ -87,6 +99,11 @@ pub async fn get_ai_engines(
         .map(|engine| engine.engine_key.clone())
         .collect();
     provider_manifests::prefetch(&app_state.req_client, &catalog_keys).await;
+    let mut balances = if query.include_balance.unwrap_or(true) {
+        engine_balances(&app_state, &ai_engines).await
+    } else {
+        Default::default()
+    };
 
     let response = ai_engines
         .into_iter()
@@ -94,6 +111,7 @@ pub async fn get_ai_engines(
             let plugin_config = model
                 .plugin_config
                 .as_ref()
+                .filter(|_| manages)
                 .and_then(|value| serde_json::from_value(value.clone()).ok());
             let (icon, icon_dark) = ai_models
                 .as_ref()
@@ -108,7 +126,9 @@ pub async fn get_ai_engines(
                 is_enabled: model.is_enabled,
                 api_key_configured: model.api_key.is_some(),
                 api_key_status: model.api_key_status,
-                api_key_preview: app_state.get_decrypted_api_key_preview(&model.api_key),
+                api_key_preview: app_state
+                    .get_decrypted_api_key_preview(&model.api_key)
+                    .filter(|_| manages),
                 api_key_last_validated_at: model.api_key_validated_at,
                 whitelisted_models: model.whitelist_models,
                 default_model: Some(model.default_model).filter(|model| !model.is_empty()),
@@ -116,6 +136,7 @@ pub async fn get_ai_engines(
                 plugin_config,
                 base_url_override: model.base_url_override,
                 pending_operation: None,
+                balance: balances.remove(&model.id),
                 created_at: model.created_at,
                 updated_at: model.updated_at,
             }
@@ -127,6 +148,7 @@ pub async fn get_ai_engines(
 #[utoipa::path(
     get,
     path = "/admin/ai-engines/{engine_key}",
+    summary = "Get an AI engine",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")
@@ -153,6 +175,11 @@ pub async fn get_ai_engines_by_key(
             None,
         )
         .await?;
+    // A custom engine's manifest can carry literal header values, so someone who may only look at
+    // engines gets neither the manifest nor a preview of the key.
+    let manages = authz
+        .holds_org_wide(claims.user_id, PERMISSION_AI_PLATFORM_MANAGE)
+        .await?;
     let model = ai_engines::Entity::find()
         .filter(ai_engines::Column::EngineKey.eq(ai_engine_key))
         .order_by_desc(ai_engines::Column::CreatedAt)
@@ -166,6 +193,7 @@ pub async fn get_ai_engines_by_key(
     let plugin_config = model
         .plugin_config
         .as_ref()
+        .filter(|_| manages)
         .and_then(|value| serde_json::from_value(value.clone()).ok());
     let (icon, icon_dark) = if model.plugin_config.is_some() {
         (None, None)
@@ -185,7 +213,9 @@ pub async fn get_ai_engines_by_key(
         is_enabled: model.is_enabled,
         api_key_configured: model.api_key.is_some(),
         api_key_status: model.api_key_status,
-        api_key_preview: app_state.get_decrypted_api_key_preview(&model.api_key),
+        api_key_preview: app_state
+            .get_decrypted_api_key_preview(&model.api_key)
+            .filter(|_| manages),
         api_key_last_validated_at: model.api_key_validated_at,
         whitelisted_models: model.whitelist_models,
         default_model: Some(model.default_model).filter(|model| !model.is_empty()),
@@ -193,6 +223,7 @@ pub async fn get_ai_engines_by_key(
         plugin_config,
         base_url_override: model.base_url_override,
         pending_operation: None,
+        balance: None,
         created_at: model.created_at,
         updated_at: model.updated_at,
     };
@@ -202,6 +233,7 @@ pub async fn get_ai_engines_by_key(
 #[utoipa::path(
     get,
     path = "/admin/ai-engines/{engine_key}/models",
+    summary = "List an AI engine's models",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")
@@ -296,6 +328,7 @@ pub async fn get_ai_engine_models_by_key(
 #[utoipa::path(
     put,
     path = "/admin/ai-engines/{engine_key}",
+    summary = "Update an AI engine",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")
@@ -325,6 +358,7 @@ pub async fn update_ai_engines_by_key(
         )
         .await?;
     let ai_engine = find_engine(&app_state.database, &ai_engine_key).await?;
+    ensure_plugin_config_fits(&ai_engine, req.plugin_config.is_some())?;
     let mut active_model = ai_engine.clone().into_active_model();
     let catalog_grengin = GrenginEngine::is_catalog(&ai_engine);
     let (icon, icon_dark) = if catalog_grengin || ai_engine.plugin_config.is_some() {
@@ -474,12 +508,7 @@ pub async fn update_ai_engines_by_key(
         let manifest = parse_manifest(&config).map_err(|_| AuthError::InvalidRequest {
             field: "plugin_config",
         })?;
-        let compile_key = decrypted_api_key.clone().or_else(|| {
-            (!model.is_enabled)
-                .then(|| manifest.credentials.first())
-                .flatten()
-                .map(|_| "validation-placeholder".to_string())
-        });
+        let compile_key = compile_key(&manifest, decrypted_api_key.clone(), model.is_enabled);
         Some(
             compile_engine(config, &model.engine_key, compile_key, None).map_err(|_| {
                 AuthError::InvalidRequest {
@@ -497,6 +526,7 @@ pub async fn update_ai_engines_by_key(
         active_model.api_key_status = Set(status);
         active_model.api_key_validated_at = Set(Some(Utc::now()));
     }
+    let change = app_state.engine_changes.write().await;
     let model = save_engine_if_unchanged(&app_state.database, &ai_engine, active_model).await?;
     app_state
         .live_models_cache
@@ -522,6 +552,7 @@ pub async fn update_ai_engines_by_key(
     } else {
         unregister_provider(&app_state, &model.engine_key).await;
     }
+    drop(change);
     let plugin_config = model
         .plugin_config
         .as_ref()
@@ -543,6 +574,7 @@ pub async fn update_ai_engines_by_key(
         plugin_config,
         base_url_override: model.base_url_override,
         pending_operation: None,
+        balance: None,
         created_at: model.created_at,
         updated_at: model.updated_at,
     };
@@ -562,6 +594,7 @@ pub async fn update_ai_engines_by_key(
 #[utoipa::path(
     delete,
     path = "/admin/ai-engines/{engine_key}/api-key",
+    summary = "Remove an AI engine's API key",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")
@@ -607,6 +640,7 @@ pub async fn delete_ai_engines_api_key_key(
     active_model.updated_at = Set(Utc::now());
     active_model.api_key_status = Set(ApiKeyStatus::NotConfigured);
     active_model.is_enabled = Set(false);
+    let change = app_state.engine_changes.write().await;
     // Persist first: resolve_provider re-registers from the DB on a registry miss, so evicting
     // before the row is disabled lets a concurrent chat put the deleted key back until restart.
     active_model
@@ -631,6 +665,7 @@ pub async fn delete_ai_engines_api_key_key(
             AuthError::DbTimeout
         })?;
     unregister_provider(&app_state, &ai_engine.engine_key).await;
+    drop(change);
     app_state
         .live_models_cache
         .invalidate(&ai_engine.engine_key)
@@ -660,6 +695,7 @@ pub async fn delete_ai_engines_api_key_key(
         plugin_config,
         base_url_override: model.base_url_override,
         pending_operation: None,
+        balance: None,
         created_at: model.created_at,
         updated_at: model.updated_at,
     };
@@ -669,6 +705,7 @@ pub async fn delete_ai_engines_api_key_key(
 #[utoipa::path(
     post,
     path = "/admin/ai-engines/{engine_key}/validate",
+    summary = "Validate an AI engine's API key",
     tag = "admin",
     params(
         ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")

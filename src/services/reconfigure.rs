@@ -171,6 +171,28 @@ impl BinaryUpdatePlan {
     }
 }
 
+// The email reaches a root script, so only plain address characters pass: nothing a shell or a
+// config file would treat specially, and no leading '-' that would read as an option.
+pub fn valid_contact_email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    let label = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    value.len() <= 254
+        && !local.is_empty()
+        && !local.starts_with('-')
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(label)
+}
+
 pub fn domain_reconfigure_script_path() -> String {
     if let Some(explicit) = std::env::var("DOMAIN_RECONFIGURE_SCRIPT")
         .or_else(|_| std::env::var("GRENGIN_DOMAIN_RECONFIGURE_SCRIPT"))
@@ -499,6 +521,29 @@ mod tests {
     use super::*;
 
     const MIRROR: &str = "https://mirror.example.com/grengin";
+
+    #[test]
+    fn a_contact_email_cannot_pass_as_a_script_option() {
+        for email in ["ops@example.com", "first.last+tls@mail.example.co.uk"] {
+            assert!(valid_contact_email(email), "{email}");
+        }
+        for email in [
+            "--staging@example.com",
+            "-x@example.com",
+            "ops@localhost",
+            "a b@example.com",
+            "nobody",
+            "$(id)@example.com",
+            "`id`@example.com",
+            "a;b@example.com",
+            "ops@.example.com",
+            "ops@-bad.example.com",
+            "ops@example.com;reboot",
+            "ops\u{a0}@example.com",
+        ] {
+            assert!(!valid_contact_email(email), "{email}");
+        }
+    }
 
     fn plan(release_base_url: &str) -> BinaryUpdatePlan {
         BinaryUpdatePlan {

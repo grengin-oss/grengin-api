@@ -17,6 +17,7 @@ use crate::{
     models::{mcp_servers, messages::StopReason, sso_providers},
     services::discovery_catalog::DiscoveryCatalog,
     services::http_client::short_call_client,
+    services::keyed_locks::KeyedLocks,
     services::live_models_cache::LiveModelsCache,
     services::mcp_client::McpServerClient,
     services::notifications::NotificationEvent,
@@ -45,6 +46,9 @@ use tokio::sync::{Notify, RwLock, broadcast};
 use uuid::Uuid;
 
 pub type StreamCancellations = Arc<RwLock<StreamRegistry>>;
+
+// Shown for a secret that is too short to abbreviate or that the viewer may not see part of.
+pub const HIDDEN_SECRET: &str = "••••";
 
 // What an edit's reply shows while it generates: its new turn in place of the conversation from
 // the edited message on. The turn is still hidden in the database until the edit commits.
@@ -216,6 +220,10 @@ pub struct AppState {
     pub provider_registry: ProviderRegistry,
     pub live_models_cache: LiveModelsCache,
     pub discovery_catalog: DiscoveryCatalog,
+    // Written while an AI engine is saved and put in memory, so a slower edit can't bring back a key
+    // that was deleted in between. Read while taking an engine's provider from memory.
+    pub engine_changes: RwLock<()>,
+    pub source_embedding_locks: KeyedLocks<Uuid>,
 }
 
 #[derive(Clone)]
@@ -420,6 +428,8 @@ impl AppState {
             stream_cancellations: StreamCancellations::default(),
             provider_registry: ProviderRegistry::new(),
             live_models_cache: LiveModelsCache::new(),
+            engine_changes: Default::default(),
+            source_embedding_locks: Default::default(),
             discovery_catalog,
         };
         if !schema_behind {
@@ -455,6 +465,8 @@ impl AppState {
             stream_cancellations: StreamCancellations::default(),
             provider_registry: ProviderRegistry::new(),
             live_models_cache: LiveModelsCache::new(),
+            engine_changes: Default::default(),
+            source_embedding_locks: Default::default(),
         })
     }
 
@@ -802,7 +814,7 @@ impl AppState {
                 let chars: Vec<char> = key.chars().collect();
                 let len = chars.len();
                 if len <= keep * 2 {
-                    Some(key.to_string())
+                    Some(HIDDEN_SECRET.to_string())
                 } else {
                     let start: String = chars.iter().take(keep).collect();
                     let end: String = chars.iter().skip(len - keep).collect();

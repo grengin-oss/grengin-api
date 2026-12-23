@@ -24,6 +24,7 @@ use uuid::Uuid;
 #[utoipa::path(
     delete,
     path = "/chat/{chat_id}/message/{message_id}",
+    summary = "Delete a chat message",
     tag = "chat",
     params(
         ("chat_id" = Uuid, Path, description = "Unique identifier for the conversation"),

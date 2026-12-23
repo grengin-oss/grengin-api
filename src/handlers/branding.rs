@@ -15,7 +15,7 @@ use crate::{
     dto::branding::{Branding, BrandingUpdate},
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
-        branding_helpers::{get_or_create_branding, model_to_response},
+        branding_helpers::{ensure_branding_viewable, get_or_create_branding, model_to_response},
     },
     state::SharedState,
 };
@@ -23,7 +23,9 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/branding",
+    summary = "Get public branding",
     tag = "branding",
+    security(()),
     responses(
        (status = 200, body = Branding),
        (status = 503, content_type = "application/json", body = Error, description = "DB timeout/unavailable (code=5001/5000)"),
@@ -39,6 +41,7 @@ pub async fn get_branding(
 #[utoipa::path(
     get,
     path = "/admin/branding",
+    summary = "Get branding settings",
     tag = "admin",
     responses(
        (status = 200, body = Branding),
@@ -51,16 +54,7 @@ pub async fn get_admin_branding(
     claims: Claims,
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<Branding>), AuthError> {
-    let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_AI_PLATFORM_MANAGE,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            None,
-        )
-        .await?;
+    ensure_branding_viewable(&app_state.database, claims.user_id).await?;
     let branding = get_or_create_branding(&app_state).await?;
     Ok((StatusCode::OK, Json(model_to_response(&branding))))
 }
@@ -68,6 +62,7 @@ pub async fn get_admin_branding(
 #[utoipa::path(
     put,
     path = "/admin/branding",
+    summary = "Update branding settings",
     tag = "admin",
     request_body = BrandingUpdate,
     responses(

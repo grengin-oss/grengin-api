@@ -96,6 +96,175 @@
         "$array"
       ]
     },
+    "BalanceOperation": {
+      "description": "Reads the provider account's remaining balance or credit with the engine's own credential.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MappingExpression"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "bodyEncoding": {
+          "$ref": "#/$defs/BodyEncoding",
+          "default": "json"
+        },
+        "fromOrigin": {
+          "description": "Resolves `path` from the base URL's origin instead of its path. The scheme, host and port\nnever change, so the credential goes only where every other operation already sends it.",
+          "type": "boolean",
+          "default": false
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/HeaderValueSpec"
+          },
+          "default": {}
+        },
+        "maxResponseBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "method": {
+          "$ref": "#/$defs/HttpMethod",
+          "default": "POST"
+        },
+        "onRefused": {
+          "description": "Tried once when the provider refuses this request with 401 or 403, for credentials that\ncan read their own limit but not the account's balance.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BalanceOperation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "path": {
+          "type": "string"
+        },
+        "query": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/MappingExpression"
+          },
+          "default": {}
+        },
+        "response": {
+          "$ref": "#/$defs/BalanceResponseSpec"
+        },
+        "timeoutMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "response"
+      ]
+    },
+    "BalanceResponseSpec": {
+      "description": "Maps a balance response. Entry pointers are relative to each item of `balancesPointer`, or to\nthe whole response when it is absent; `canUsePointer` is relative to the response.",
+      "type": "object",
+      "properties": {
+        "availablePointer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "balancesPointer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "bodyEncoding": {
+          "$ref": "#/$defs/StructuredBodyEncoding",
+          "default": "json"
+        },
+        "canUsePointer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "currency": {
+          "description": "ISO 4217 code used when neither the response nor the host names one.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "currencyByHost": {
+          "description": "ISO 4217 code chosen by the effective base URL host, for accounts billed per platform.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "currencyPointer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "grantedPointer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "topUpUrl": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "totalPointer": {
+          "description": "With `usedPointer`, the available amount is total minus used.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "usedPointer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
     "Base64DecodeExpression": {
       "type": "object",
       "properties": {
@@ -1178,6 +1347,16 @@
     "ProviderOperations": {
       "type": "object",
       "properties": {
+        "balance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BalanceOperation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "chatStream": {
           "anyOf": [
             {

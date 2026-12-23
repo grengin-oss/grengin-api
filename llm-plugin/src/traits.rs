@@ -4,8 +4,8 @@
 use async_trait::async_trait;
 
 use crate::{
-    ChatRequest, EmbeddingRequest, EmbeddingResult, ImageRequest, ImageResult, ProviderDescriptor,
-    ProviderError, ProviderEventStream, ProviderModel, ToolResult,
+    BalanceReport, ChatRequest, EmbeddingRequest, EmbeddingResult, ImageRequest, ImageResult,
+    ProviderDescriptor, ProviderError, ProviderEventStream, ProviderModel, ToolResult,
 };
 
 pub trait ProviderPlugin: Send + Sync {
@@ -17,6 +17,14 @@ pub trait ProviderPlugin: Send + Sync {
     fn includes_declared_models(&self) -> bool {
         false
     }
+    fn balance(&self) -> Option<&dyn BalanceProvider> {
+        None
+    }
+}
+
+#[async_trait]
+pub trait BalanceProvider: Send + Sync {
+    async fn balance(&self) -> Result<BalanceReport, ProviderError>;
 }
 
 #[async_trait]

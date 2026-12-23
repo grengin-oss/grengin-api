@@ -10,7 +10,9 @@ use axum::{Json, response::IntoResponse};
 #[utoipa::path(
     get,
     path = "/errors/app",
+    summary = "List application error codes",
     tag = "errors",
+    security(()),
     responses(
         (status = 200, content_type = "application/json", body = Vec<AppErrorCatalogItem>)
     )
@@ -22,7 +24,9 @@ pub async fn get_app_error_catalog() -> impl IntoResponse {
 #[utoipa::path(
     get,
     path = "/errors/auth",
+    summary = "List authentication error codes",
     tag = "errors",
+    security(()),
     responses(
         (status = 200, content_type = "application/json", body = Vec<AuthErrorCatalogItem>)
     )

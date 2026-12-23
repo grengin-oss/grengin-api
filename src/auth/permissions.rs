@@ -57,7 +57,7 @@ pub const PERMISSIONS: &[PermissionDefinition] = &[
     PermissionDefinition {
         domain: "mcp_servers",
         action: "view",
-        is_scopeable: false,
+        is_scopeable: true,
     },
     PermissionDefinition {
         domain: "mcp_servers",
@@ -141,6 +141,12 @@ pub const PERMISSION_SYSTEM_MAINTAIN: &str = "system:maintain";
 pub const PERMISSION_SKILLS_VIEW: &str = "skills:view";
 pub const PERMISSION_SKILLS_MANAGE: &str = "skills:manage";
 pub const PERMISSION_CHATS_SHARE: &str = "chats:share";
+
+// HR Admin hands out these roles and no others, even though they hold permissions it lacks.
+pub const HR_ASSIGNABLE_ROLES: &[&str] = &[ROLE_DEPARTMENT_ADMIN, ROLE_OBSERVER, ROLE_USER];
+
+// The only permissions that can be switched on and off in the built-in User role.
+pub const MEMBER_FEATURES: &[&str] = &[PERMISSION_CHATS_SHARE];
 
 pub fn permission_key(domain: &str, action: &str) -> String {
     format!("{domain}:{action}")

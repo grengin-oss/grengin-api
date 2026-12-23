@@ -15,7 +15,6 @@ use crate::{
     services::{
         chat_attachments::hydrate_files,
         llm_usage_gate::{TokenCounts, UsageCharge, UsagePurpose, UsageSubject},
-        model_pricing::ModelPricing,
         provider_chat::{generate_provider_title, provider_error_class},
     },
     state::SharedState,
@@ -37,7 +36,7 @@ pub async fn create_conversation(
         input.department_id,
         &input.provider,
         &input.model,
-        ModelPricing::flat(input.input_rate, input.output_rate),
+        input.pricing,
     );
     let response = if input.is_image_gen || input.via_gateway {
         None

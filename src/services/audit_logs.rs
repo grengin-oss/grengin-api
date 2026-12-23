@@ -15,7 +15,10 @@ use crate::{
     auth::{error::AuthError, permissions::ROLE_SUPER_ADMIN},
     dto::audit_logs::{AuditLogEntry, AuditLogsRedactedPayload},
     models::audit_logs,
-    services::{auth_audit::record_required_auth_event, authorization::AuthorizationService},
+    services::{
+        audit_redaction::redact_stored_details, auth_audit::record_required_auth_event,
+        authorization::AuthorizationService,
+    },
 };
 
 const DEFAULT_RETENTION_DAYS: i64 = 365;
@@ -239,13 +242,16 @@ fn audit_log_retention_days() -> i64 {
 pub const EXPORT_BATCH_LIMIT: u64 = 500;
 
 pub fn to_entry(model: audit_logs::Model) -> AuditLogEntry {
+    let details = model
+        .details
+        .map(|details| redact_stored_details(details, model.resource_type.as_deref()));
     AuditLogEntry {
         id: model.id,
         user_id: model.user_id,
         action: model.action,
         resource_type: model.resource_type,
         resource_id: model.resource_id,
-        details: model.details,
+        details,
         ip_address: model.ip_address,
         user_agent: model.user_agent,
         created_at: model.created_at,
@@ -260,11 +266,31 @@ pub fn export_max_rows() -> u64 {
         .unwrap_or(50_000)
 }
 
-pub fn csv_escape(value: &str) -> String {
+// Spreadsheets run a cell that starts with one of these as a formula, and the User-Agent is whatever
+// the client sent. An apostrophe in front makes it text. Where the list separator is a semicolon,
+// Excel also starts a cell at each one inside a value.
+fn defuse_formulas(value: &str) -> String {
+    let mut safe = String::with_capacity(value.len());
+    let mut starts_cell = true;
+    for character in value.chars() {
+        if starts_cell && matches!(character, '=' | '+' | '-' | '@' | '＝' | '＋' | '－' | '＠')
+        {
+            safe.push('\'');
+        }
+        starts_cell = character == ';'
+            || character.is_control()
+            || (starts_cell && (character.is_whitespace() || character == '"'));
+        safe.push(character);
+    }
+    safe
+}
+
+fn csv_field(value: &str) -> String {
+    let value = defuse_formulas(value);
     if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
         return format!("\"{}\"", value.replace('"', "\"\""));
     }
-    value.to_string()
+    value
 }
 
 pub fn render_csv(entries: &[AuditLogEntry]) -> String {
@@ -280,18 +306,70 @@ pub fn render_csv(entries: &[AuditLogEntry]) -> String {
             .map(|value| value.to_string())
             .unwrap_or_default();
         let row = [
-            csv_escape(&entry.id.to_string()),
-            csv_escape(&entry.user_id.map(|v| v.to_string()).unwrap_or_default()),
-            csv_escape(&entry.action),
-            csv_escape(&entry.resource_type.clone().unwrap_or_default()),
-            csv_escape(&entry.resource_id.clone().unwrap_or_default()),
-            csv_escape(&entry.ip_address.clone().unwrap_or_default()),
-            csv_escape(&entry.user_agent.clone().unwrap_or_default()),
-            csv_escape(&entry.created_at.to_rfc3339()),
-            csv_escape(&details),
+            csv_field(&entry.id.to_string()),
+            csv_field(&entry.user_id.map(|v| v.to_string()).unwrap_or_default()),
+            csv_field(&entry.action),
+            csv_field(&entry.resource_type.clone().unwrap_or_default()),
+            csv_field(&entry.resource_id.clone().unwrap_or_default()),
+            csv_field(&entry.ip_address.clone().unwrap_or_default()),
+            csv_field(&entry.user_agent.clone().unwrap_or_default()),
+            csv_field(&entry.created_at.to_rfc3339()),
+            csv_field(&details),
         ]
         .join(",");
         lines.push(row);
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::csv::CsvReader;
+
+    #[test]
+    fn formulas_in_exported_fields_are_text() {
+        for (value, exported) in [
+            ("=1+1", "'=1+1"),
+            ("+1", "'+1"),
+            ("-1", "'-1"),
+            ("@SUM(A1)", "'@SUM(A1)"),
+            ("＝1", "'＝1"),
+            (" \t=1", " \t'=1"),
+            ("\"=1\"", "\"'=1\""),
+            ("x;=cmd|' /C calc'!A0", "x;'=cmd|' /C calc'!A0"),
+            ("x\r\n=1", "x\r\n'=1"),
+            ("Bot/2.1 (a; +http://b)", "Bot/2.1 (a; '+http://b)"),
+        ] {
+            assert_eq!(defuse_formulas(value), exported);
+        }
+        for value in [
+            "Mozilla/5.0 (X11; Linux x86_64)",
+            "admin_user-updated",
+            r#"{"a":"b=c"}"#,
+            "2026-12-16T10:00:00+00:00",
+        ] {
+            assert_eq!(defuse_formulas(value), value);
+        }
+    }
+
+    #[test]
+    fn an_exported_row_reads_back_with_its_formulas_defused() {
+        let csv = render_csv(&[AuditLogEntry {
+            id: Uuid::nil(),
+            user_id: None,
+            action: "login".into(),
+            resource_type: None,
+            resource_id: Some("-2".into()),
+            details: Some(serde_json::json!({ "name": "a, \"b\"" })),
+            ip_address: None,
+            user_agent: Some("=HYPERLINK(\"https://a.example\",\"b\")".into()),
+            created_at: DateTime::UNIX_EPOCH,
+        }]);
+        let rows = CsvReader::new(csv.as_bytes()).records();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][4], "'-2");
+        assert_eq!(rows[0][6], "'=HYPERLINK(\"https://a.example\",\"b\")");
+        assert_eq!(rows[0][8], r#"{"name":"a, \"b\""}"#);
+    }
 }

@@ -291,6 +291,7 @@ impl SsoProviderSeed {
             created_at: Set(now),
             updated_at: Set(now),
             bootstrapped_at: Set(self.has_credentials.then_some(now)),
+            client_secret_expires_at: Set(None),
         })
     }
 
@@ -479,6 +480,7 @@ mod tests {
 
         let bootstrapped = sso_providers::Model {
             bootstrapped_at: Some(Utc::now()),
+            client_secret_expires_at: None,
             is_enabled: false,
             ..provider_model("google", false)
         };
@@ -675,6 +677,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             bootstrapped_at: None,
+            client_secret_expires_at: None,
         }
     }
 }

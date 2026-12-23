@@ -4,7 +4,8 @@
 use crate::{
     auth::error::AuthError,
     error::AppError,
-    models::{mcp_connections, mcp_servers},
+    models::mcp_servers,
+    services::{connector_sign_ins::SignIns, visible_departments::VisibleDepartments},
     state::SharedState,
 };
 use axum::{
@@ -13,35 +14,22 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use chrono::Utc;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::json;
 use uuid::Uuid;
 
 pub async fn resolve_server_connected(
     state: &SharedState,
     server: &mcp_servers::Model,
+    visible: &VisibleDepartments,
 ) -> Result<bool, AuthError> {
-    match server.transport_type {
-        mcp_servers::McpTransportType::Stdio => Ok(server.status.as_deref() == Some("connected")),
-        mcp_servers::McpTransportType::Http
-        | mcp_servers::McpTransportType::Sse
-        | mcp_servers::McpTransportType::Websocket => {
-            let now = Utc::now();
-            let connections = mcp_connections::Entity::find()
-                .filter(mcp_connections::Column::ServerId.eq(server.id))
-                .filter(mcp_connections::Column::Connected.eq(true))
-                .all(&state.database)
-                .await
-                .map_err(|e| {
-                    eprintln!("mcp connections lookup error: {e}");
-                    AuthError::DbTimeout
-                })?;
-            Ok(connections.into_iter().any(|row| {
-                let not_expired = row.expires_at.map(|exp| exp > now).unwrap_or(true);
-                row.connected && not_expired
-            }))
-        }
-    }
+    let sign_ins = SignIns::load(
+        &state.database,
+        std::slice::from_ref(server),
+        visible,
+        Utc::now(),
+    )
+    .await?;
+    Ok(sign_ins.connected(server))
 }
 
 pub fn build_oauth_callback_response(

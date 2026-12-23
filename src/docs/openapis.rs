@@ -5,11 +5,11 @@ use crate::auth::claims::Claims;
 use crate::auth::error::{AuthError, AuthErrorCode, AuthErrorDetailVariant, Error};
 use crate::docs::{app_error_catlog::AppErrorCatalogItem, security::ApiSecurityAddon};
 use crate::dto::admin_ai::{
-    AIEngineConnectionTest, AIEngineCreate, AIEngineDetail, AIEngineModels,
+    AIEngineBalance, AIEngineConnectionTest, AIEngineCreate, AIEngineDetail, AIEngineModels,
     AIEnginePluginValidationRequest, AIEnginePluginValidationResponse, AIEngineUpdate,
-    AIEngineValidation, AiModel, AiModelCapabilities, GrenginCatalog, GrenginCatalogModel,
-    GrenginConnectionState, GrenginFundingSource, GrenginOperationStatus, GrenginStatus,
-    PluginModel,
+    AIEngineValidation, AiModel, AiModelCapabilities, BalanceStatus, GrenginCatalog,
+    GrenginCatalogModel, GrenginConnectionState, GrenginFundingSource, GrenginOperationStatus,
+    GrenginStatus, PluginModel, ProviderBalance,
 };
 use crate::dto::admin_department::{
     Department, DepartmentCreate, DepartmentListQuery, DepartmentMembersResponse, DepartmentMove,
@@ -23,11 +23,15 @@ use crate::dto::admin_reconfigure_dto::{
     DomainReconfigureResponse, ReconfigureAvailableResponse, ReconfigureScriptAvailability,
 };
 use crate::dto::admin_roles::{
-    PermissionDto, PermissionsResponse, RoleDto, RoleRequest, RoleUpdateRequest, RolesResponse,
+    FailedRoleOperation, PermissionDto, PermissionsResponse, RoleBatchError,
+    RoleBatchFailureReason, RoleBatchOperationType, RoleDto, RoleRequest, RoleUpdateRequest,
+    RolesResponse, UserRoleAssignmentBatchRequest, UserRoleAssignmentBatchResponse,
     UserRoleAssignmentDto, UserRoleAssignmentInput, UserRoleAssignmentsResponse,
 };
 use crate::dto::admin_sso_providers::{
-    GrenginProxySetupRequest, GrenginProxySetupValidationRequest, SsoProvider, SsoProviderUpdate,
+    DeploymentType, GrenginProxySetupRequest, GrenginProxySetupValidationRequest, SsoCallbackUrl,
+    SsoHealthReason, SsoHealthStatus, SsoProvider, SsoProviderCatalog, SsoProviderCatalogEntry,
+    SsoProviderCreate, SsoProviderGroup, SsoProviderHealth, SsoProviderStatus, SsoProviderUpdate,
     SsoProviderValidationRequest, SsoProviderValidationResponse,
 };
 use crate::dto::admin_user::{PaginatedUsers, User, UserCreate, UserPatchRequest, UserUpdate};
@@ -47,7 +51,7 @@ use crate::dto::chat::{
     PaginatedConversations, SelectBranchRequest, TokenUsage,
 };
 use crate::dto::chat_shares::*;
-use crate::dto::chat_stream::{ChatInput, ChatStream};
+use crate::dto::chat_stream::{ChatInput, ChatStream, McpReconnectRequiredEvent};
 use crate::dto::common::{PaginationQuery, SortRule};
 use crate::dto::connector_console::*;
 use crate::dto::discovery::{
@@ -57,12 +61,12 @@ use crate::dto::discovery::{
 use crate::dto::files::{Attachment, File, FileResponse, FileUploadRequest};
 use crate::dto::mcp::{
     BulkToolAccessUpdate, BulkToolAccessUpdateResponse, McpAccessRule, McpAccessRuleInput,
-    McpAuthorize, McpCredentialRequest, McpDisconnect, McpEffectiveAccessResponse,
-    McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback, McpResolvedVia, McpServer,
-    McpServerAccessList, McpServerAccessUpdate, McpServerCatalogEntry, McpServerCatalogResponse,
-    McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult, McpTool, McpToolAccess,
-    McpToolAccessUpdate, McpToolExecution, McpToolSummary, McpTools, McpUserConnection,
-    McpUserConnections, PaginatedMcpServers, PaginatedMcpToolExecutions,
+    McpAuthorize, McpChatPreference, McpChatPreferenceUpdate, McpCredentialRequest, McpDisconnect,
+    McpEffectiveAccessResponse, McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback,
+    McpResolvedVia, McpServer, McpServerAccessList, McpServerAccessUpdate, McpServerCatalogEntry,
+    McpServerCatalogResponse, McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult,
+    McpTool, McpToolAccess, McpToolAccessUpdate, McpToolExecution, McpToolSummary, McpTools,
+    McpUserConnection, McpUserConnections, PaginatedMcpServers, PaginatedMcpToolExecutions,
 };
 use crate::dto::me::EffectivePermissionsResponse;
 use crate::dto::me::MeDepartmentUsersResponse;
@@ -117,6 +121,7 @@ use utoipa::OpenApi;
 
 #[derive(OpenApi)]
 #[openapi(
+    servers((url = "./", description = "This server")),
     paths(
         crate::handlers::connector_console::overview,
         crate::handlers::connector_console::people,
@@ -184,6 +189,7 @@ use utoipa::OpenApi;
         admin_ai_plugins::validate_ai_engine_plugin,
         admin_ai_plugins::create_ai_engine,
         admin_ai_plugins::get_grengin_status,
+        admin_ai_plugins::get_ai_engine_balance,
         admin_ai_plugins::get_grengin_catalog,
         admin_ai_plugins::delete_ai_engine,
         admin_ai_plugins::test_ai_engine_connection,
@@ -195,6 +201,8 @@ use utoipa::OpenApi;
         admin_sso_provider::quick_setup_grengin_proxy,
         admin_sso_provider::update_sso_provider_by_id,
         admin_sso_provider::delete_sso_provider_by_id,
+        admin_sso_provider::get_sso_provider_catalog,
+        admin_sso_provider::get_sso_callback_url,
         file::get_file_by_id,
         file::get_files,
         file::delete_file_by_id,
@@ -230,6 +238,7 @@ use utoipa::OpenApi;
         admin_roles::delete_role,
         admin_roles::list_user_role_assignments,
         admin_roles::assign_role_to_user,
+        admin_roles::apply_user_role_batch,
         admin_roles::remove_role_from_user,
         admin_mcp::get_mcp_server_access,
         admin_mcp::update_mcp_server_access,
@@ -255,6 +264,7 @@ use utoipa::OpenApi;
         me_prompts::submit_prompt_feedback,
         mcp::list_mcp_servers,
         mcp::list_public_mcp_servers,
+        mcp::update_mcp_chat_preference,
         mcp::create_mcp_server,
         mcp::get_mcp_server,
         mcp::update_mcp_server,
@@ -274,6 +284,7 @@ use utoipa::OpenApi;
         mcp::mcp_oauth_callback,
         mcp::get_mcp_effective_access,
         me::get_my_permissions,
+        me::get_my_usage,
         notifications::list_my_notifications,
         notifications::mark_notification_read,
         notifications::stream_my_notifications,
@@ -363,6 +374,9 @@ use utoipa::OpenApi;
             AIEngineDetail,
             AIEngineUpdate,
             GrenginStatus,
+            AIEngineBalance,
+            BalanceStatus,
+            ProviderBalance,
             GrenginCatalog,
             GrenginCatalogModel,
             GrenginFundingSource,
@@ -385,7 +399,17 @@ use utoipa::OpenApi;
             AiModel,
             AiModelCapabilities,
             SsoProvider,
+            SsoProviderCreate,
             SsoProviderUpdate,
+            SsoProviderStatus,
+            SsoProviderHealth,
+            SsoHealthStatus,
+            SsoHealthReason,
+            SsoProviderCatalog,
+            SsoProviderCatalogEntry,
+            SsoProviderGroup,
+            DeploymentType,
+            SsoCallbackUrl,
             SsoProviderValidationRequest,
             SsoProviderValidationResponse,
             GrenginProxySetupValidationRequest,
@@ -436,6 +460,12 @@ use utoipa::OpenApi;
             UserRoleAssignmentDto,
             UserRoleAssignmentInput,
             UserRoleAssignmentsResponse,
+            UserRoleAssignmentBatchRequest,
+            UserRoleAssignmentBatchResponse,
+            RoleBatchError,
+            FailedRoleOperation,
+            RoleBatchOperationType,
+            RoleBatchFailureReason,
             McpAccessDefault,
             McpServerAccess,
             McpServer,
@@ -463,6 +493,9 @@ use utoipa::OpenApi;
             PaginatedMcpToolExecutions,
             McpServerCatalogEntry,
             McpServerCatalogResponse,
+            McpChatPreference,
+            McpChatPreferenceUpdate,
+            McpReconnectRequiredEvent,
             McpAccessRule,
             McpAccessRuleInput,
             McpServerAccessList,
@@ -577,6 +610,79 @@ pub struct ApiDoc;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_operation_is_documented_and_declares_its_sign_in() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI JSON");
+        let mut public = Vec::new();
+        for (path, item) in document["paths"].as_object().expect("paths") {
+            for (method, operation) in item.as_object().expect("path item") {
+                let name = format!("{method} {path}");
+                assert!(
+                    operation["summary"].is_string() || operation["description"].is_string(),
+                    "{name} has no summary or description"
+                );
+                let responses = operation["responses"].as_object().expect("responses");
+                assert!(
+                    responses
+                        .keys()
+                        .any(|status| status.starts_with('2') || status.starts_with('3')),
+                    "{name} has no success response"
+                );
+                let mut parameters: Vec<_> = operation["parameters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| (p["in"].to_string(), p["name"].to_string()))
+                    .collect();
+                let listed = parameters.len();
+                parameters.sort();
+                parameters.dedup();
+                assert_eq!(parameters.len(), listed, "{name} repeats a parameter");
+                if operation["security"][0].get("bearerAuth").is_none() {
+                    public.push(path.clone());
+                }
+            }
+        }
+        assert_eq!(public.len(), 17, "public operations: {public:?}");
+        assert!(public.iter().all(|path| {
+            path == "/branding"
+                || ["/auth/", "/discovery/", "/errors/"]
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix))
+        }));
+    }
+
+    #[test]
+    fn engine_list_documents_its_balance_switch() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI JSON");
+        let operation = &document["paths"]["/admin/ai-engines"]["get"];
+        assert!(
+            operation["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("include_balance=false"))
+        );
+        let parameter = operation["parameters"]
+            .as_array()
+            .and_then(|parameters| {
+                parameters
+                    .iter()
+                    .find(|parameter| parameter["name"] == "include_balance")
+            })
+            .expect("include_balance parameter");
+        assert_eq!(parameter["in"], "query");
+        assert_eq!(parameter["schema"]["default"], true);
+        assert!(
+            parameter["description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            document["components"]["schemas"]["AIEngineDetail"]["properties"]
+                .get("balance")
+                .is_some()
+        );
+    }
 
     #[test]
     fn connector_console_endpoints_and_permissions_are_documented() {

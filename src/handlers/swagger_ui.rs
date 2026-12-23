@@ -9,7 +9,7 @@ use axum::{
 use crate::services::swagger_ui::{docs_asset_response, openapi_response};
 
 pub async fn swagger_ui_redirect() -> Redirect {
-    Redirect::to("/swagger-ui/")
+    Redirect::to("swagger-ui/")
 }
 
 pub async fn swagger_ui_index() -> Response {

@@ -54,7 +54,9 @@ fn apple_frontend_callback_url(
 #[utoipa::path(
     get,
     path = "/auth/providers",
+    summary = "List the available sign-in providers",
     tag = "auth",
+    security(()),
     responses(
         (status = 200, body = Vec<AuthProviderSummary>, description = "Authentication providers configured on this installation"),
         (status = 503, content_type = "application/json", body = Error, description = "Authentication configuration unavailable"),
@@ -70,12 +72,15 @@ pub async fn list_auth_providers(
 #[utoipa::path(
     get,
     path = "/auth/{provider}",
+    summary = "Start sign-in with a provider",
     tag = "auth",
     operation_id = "initiateAuth",
     params(
         ("provider" = String, Path, description = "Auth provider identifier (e.g., google, azure, keycloak)"),
         ("redirect_uri" = Option<String>, Query, description = "Optional post-login redirect target", format = "uri")),
+    security(()),
     responses(
+        (status = 303, description = "Redirect to the provider's sign-in page"),
         (status = 400, content_type = "application/json", body = Error, description = "Invalid auth provider (code=6200)"),
         (status = 400, content_type = "application/json", body = Error, description = "Invalid redirect URI (code=6202)"),
         (status = 401, content_type = "application/json", body = Error, description = "Account deactivated (code=6105)"),
@@ -226,17 +231,20 @@ pub async fn oidc_login_start(
 #[utoipa::path(
     get,
     path = "/auth/{provider}/callback",
+    summary = "Handle a provider's sign-in callback (query)",
     tag = "auth",
     operation_id = "authCallback",
     params(
         ("provider" = String, Path, description = "Auth provider identifier (e.g., google, azure, keycloak)"),
-        ("code" = String, Query, description = "Authorization code from provider"),
+        ("code" = Option<String>, Query, description = "Authorization code from provider"),
         ("assertion" = Option<String>, Query, description = "Signed identity assertion from Grengin SSO proxy"),
         ("state" = String, Query, description = "CSRF state"),
         ("error" = Option<String>, Query, description = "Error code from provider"),
         ("error_description" = Option<String>, Query, description = "Error description from provider")
     ),
+    security(()),
     responses(
+        (status = 200, body = AuthToken, description = "Signed in"),
         (status = 400, content_type = "application/json", body = Error, description = "Missing credentials (code=6102)"),
         (status = 400, content_type = "application/json", body = Error, description = "Invalid auth provider (code=6200)"),
         (status = 400, content_type = "application/json", body = Error, description = "Invalid callback parameters (code=6201)"),
@@ -264,13 +272,16 @@ pub async fn oidc_oauth_callback_get(
 #[utoipa::path(
     post,
     path = "/auth/{provider}/callback",
+    summary = "Handle a provider's sign-in callback (JSON)",
     tag = "auth",
     operation_id = "authCallbackPost",
     params(
         ("provider" = String, Path, description = "Auth provider identifier (e.g., google, azure, keycloak)"),
     ),
     request_body(content = AuthCallback, description = "OAuth callback parameters"),
+    security(()),
     responses(
+        (status = 200, body = AuthToken, description = "Signed in"),
         (status = 400, content_type = "application/json", body = Error, description = "Missing credentials (code=6102)"),
         (status = 400, content_type = "application/json", body = Error, description = "Invalid auth provider (code=6200)"),
         (status = 400, content_type = "application/json", body = Error, description = "Invalid callback parameters (code=6201)"),
@@ -298,9 +309,11 @@ pub async fn oidc_oauth_callback_post(
 #[utoipa::path(
     post,
     path = "/auth/apple/callback",
+    summary = "Handle the Apple sign-in callback",
     tag = "auth",
     operation_id = "appleAuthCallback",
     request_body(content = AuthCallback, content_type = "application/x-www-form-urlencoded", description = "Sign in with Apple form_post callback"),
+    security(()),
     responses(
         (status = 303, description = "Authentication result returned to the configured frontend callback"),
         (status = 400, content_type = "application/json", body = Error, description = "Frontend callback configuration is invalid"),
@@ -339,14 +352,16 @@ pub async fn apple_oauth_callback_form(
 #[utoipa::path(
     get,
     path = "/auth/azure/mobile/callback",
+    summary = "Handle the Azure mobile sign-in callback (query)",
     tag = "auth",
     operation_id = "azureMobileAuthCallback",
     params(
-        ("code" = String, Query, description = "Authorization code from Azure"),
+        ("code" = Option<String>, Query, description = "Authorization code from Azure"),
         ("state" = String, Query, description = "CSRF state"),
         ("error" = Option<String>, Query, description = "Error code from Azure"),
         ("error_description" = Option<String>, Query, description = "Error description from Azure")
     ),
+    security(()),
     responses(
         (status = 200, body = AuthToken),
         (status = 400, content_type = "application/json", body = Error, description = "Invalid callback parameters or redirect URI"),
@@ -371,9 +386,11 @@ pub async fn azure_mobile_oauth_callback_get(
 #[utoipa::path(
     post,
     path = "/auth/azure/mobile/callback",
+    summary = "Handle the Azure mobile sign-in callback (JSON)",
     tag = "auth",
     operation_id = "azureMobileAuthCallbackPost",
     request_body(content = AuthCallback, description = "Azure mobile OAuth callback parameters"),
+    security(()),
     responses(
         (status = 200, body = AuthToken),
         (status = 400, content_type = "application/json", body = Error, description = "Invalid callback parameters or redirect URI"),
@@ -431,6 +448,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             bootstrapped_at: None,
+            client_secret_expires_at: None,
         });
 
         let payload = serde_json::to_value(summary).expect("provider summary serializes");

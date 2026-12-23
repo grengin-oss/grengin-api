@@ -22,6 +22,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/reconfigure/available",
+    summary = "Check which reconfigure scripts are available",
     tag = "admin",
     responses(
        (status = 200, body = ReconfigureAvailableResponse),
@@ -136,6 +137,27 @@ pub async fn reconfigure_domain(
             Json(DomainReconfigureResponse {
                 success: false,
                 message: "Email is required when ssl_mode is letsencrypt".to_string(),
+                domain,
+                ssl_mode,
+                redirect_url: String::new(),
+                script_path,
+                output: vec![],
+            }),
+        ));
+    }
+
+    if request
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .is_some_and(|email| !reconfigure::valid_contact_email(email))
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(DomainReconfigureResponse {
+                success: false,
+                message: "Email is not a valid address".to_string(),
                 domain,
                 ssl_mode,
                 redirect_url: String::new(),
@@ -268,6 +290,7 @@ pub async fn reconfigure_domain(
 #[utoipa::path(
     post,
     path = "/admin/reconfigure/binaries",
+    summary = "Start a binaries update",
     tag = "admin",
     request_body = BinariesUpdateRequest,
     responses(

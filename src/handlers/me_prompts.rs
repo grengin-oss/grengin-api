@@ -17,14 +17,15 @@ use crate::{
     dto::prompts::{
         PromptFeedbackRequest, PromptSource, SystemPromptResponse, UserPromptPreferenceRequest,
     },
-    models::{prompt_feedback, role_prompts, user_prompt_preferences},
-    services::system_prompts,
+    models::{prompt_feedback, user_prompt_preferences},
+    services::system_prompts::{self, PromptChoice},
     state::SharedState,
 };
 
 #[utoipa::path(
     get,
     path = "/me/system-prompt",
+    summary = "Get your system prompt",
     tag = "me",
     responses(
         (status = 200, body = SystemPromptResponse),
@@ -65,11 +66,13 @@ pub async fn get_my_system_prompt(
 #[utoipa::path(
     put,
     path = "/me/system-prompt",
+    summary = "Set your system prompt",
     tag = "me",
     request_body = UserPromptPreferenceRequest,
     responses(
         (status = 200, body = SystemPromptResponse),
         (status = 401, content_type = "application/json", body = Error),
+        (status = 403, content_type = "application/json", body = Error),
         (status = 404, content_type = "application/json", body = Error),
         (status = 409, content_type = "application/json", body = Error),
         (status = 503, content_type = "application/json", body = Error),
@@ -94,16 +97,16 @@ pub async fn set_my_system_prompt(
     }
 
     if let Some(prompt_id) = req.prompt_id {
-        let exists = role_prompts::Entity::find_by_id(prompt_id)
-            .one(&app_state.database)
+        let choice = system_prompts::prompt_choice(&app_state.database, claims.user_id, prompt_id)
             .await
             .map_err(|e| {
                 eprintln!("prompt lookup error: {e}");
                 AuthError::DbTimeout
-            })?
-            .is_some();
-        if !exists {
-            return Err(AuthError::ResourceNotFound);
+            })?;
+        match choice {
+            PromptChoice::Allowed => {}
+            PromptChoice::Missing => return Err(AuthError::ResourceNotFound),
+            PromptChoice::NotOffered => return Err(AuthError::PermissionDenied),
         }
     }
 
@@ -174,6 +177,7 @@ pub async fn set_my_system_prompt(
 #[utoipa::path(
     delete,
     path = "/me/system-prompt",
+    summary = "Reset your system prompt",
     tag = "me",
     responses(
         (status = 204),
@@ -209,6 +213,7 @@ pub async fn reset_my_system_prompt(
 #[utoipa::path(
     post,
     path = "/me/system-prompt/feedback",
+    summary = "Submit feedback on your system prompt",
     tag = "me",
     request_body = PromptFeedbackRequest,
     responses(
@@ -229,16 +234,16 @@ pub async fn submit_prompt_feedback(
     }
 
     if let Some(prompt_id) = req.prompt_id {
-        let exists = role_prompts::Entity::find_by_id(prompt_id)
-            .one(&app_state.database)
+        let choice = system_prompts::prompt_choice(&app_state.database, claims.user_id, prompt_id)
             .await
             .map_err(|e| {
                 eprintln!("prompt lookup error: {e}");
                 AuthError::DbTimeout
-            })?
-            .is_some();
-        if !exists {
-            return Err(AuthError::ResourceNotFound);
+            })?;
+        match choice {
+            PromptChoice::Allowed => {}
+            PromptChoice::Missing => return Err(AuthError::ResourceNotFound),
+            PromptChoice::NotOffered => return Err(AuthError::PermissionDenied),
         }
     }
 

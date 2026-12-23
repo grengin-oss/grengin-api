@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
+    auth::error::AuthError,
     dto::analytics::{
         AnalyticsOverview, AnalyticsTimeSeries, DepartmentAnalytics, DepartmentAnalyticsItem,
         DepartmentAnalyticsQuery, DepartmentAnalyticsSortRule, ModelUsage,
@@ -15,7 +16,7 @@ use crate::{
     },
     services::authorization::is_path_within_scope,
 };
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use migration::{ExprTrait, SimpleExpr, extension::postgres::PgExpr};
 use rust_decimal::Decimal;
 use sea_orm::{
@@ -34,6 +35,19 @@ fn scope_condition(scope_paths: &[String]) -> Condition {
         ));
     }
     cond
+}
+
+async fn department_path(db: &DatabaseConnection, department_id: Uuid) -> Result<String, DbErr> {
+    departments::Entity::find_by_id(department_id)
+        .select_only()
+        .expr_as(
+            Expr::col((departments::Entity, departments::Column::Path)).cast_as(Alias::new("text")),
+            "path",
+        )
+        .into_tuple::<String>()
+        .one(db)
+        .await
+        .map(Option::unwrap_or_default)
 }
 
 fn department_within_scope(scope_paths: &[String], dept_path: &str) -> bool {
@@ -93,6 +107,21 @@ struct UserAnalyticsRow {
 
     #[sea_orm(from_alias = "last_activity")]
     last_activity: Option<DateTime<Utc>>,
+}
+
+const SUPPORTED_YEARS: std::ops::RangeInclusive<i32> = 1970..=2999;
+
+// Growth rates look back one more period, and dates near the calendar's limits overflow there.
+pub fn ensure_supported_period(
+    start_date: Option<NaiveDate>,
+    end_date: Option<NaiveDate>,
+) -> Result<(), AuthError> {
+    for (date, field) in [(start_date, "start_date"), (end_date, "end_date")] {
+        if date.is_some_and(|date| !SUPPORTED_YEARS.contains(&date.year())) {
+            return Err(AuthError::InvalidRequest { field });
+        }
+    }
+    Ok(())
 }
 
 fn day_start_utc(d: NaiveDate) -> DateTime<Utc> {
@@ -485,14 +514,19 @@ struct DepartmentAnalyticsRow {
 
 pub async fn get_department_analytics(
     db: &DatabaseConnection,
-    start_date: Option<NaiveDate>,
-    end_date: Option<NaiveDate>,
-    limit: Option<u64>,
-    offset: Option<u64>,
-    search: Option<String>,
-    sort: Option<DepartmentAnalyticsSortRule>,
-    ascending: Option<bool>,
+    query: DepartmentAnalyticsQuery,
 ) -> Result<DepartmentAnalytics, DbErr> {
+    let DepartmentAnalyticsQuery {
+        start_date,
+        end_date,
+        offset,
+        limit,
+        search,
+        department_id,
+        sort,
+        ascending,
+        live: _,
+    } = query;
     let limit = super::pagination::page_limit(limit, 20);
     let offset = offset.unwrap_or(0);
     // Message window condition (kept inside CASE so departments with 0 messages still show up)
@@ -618,6 +652,14 @@ pub async fn get_department_analytics(
             select.order_by(Expr::expr(child_count_expr.clone()), order)
         }
     };
+
+    if let Some(department_id) = department_id {
+        let path = department_path(db, department_id).await?;
+        if path.is_empty() {
+            return Ok(empty_department_analytics_response(limit, offset));
+        }
+        select = select.filter(scope_condition(&[path]));
+    }
 
     if let Some(search) = search.as_ref().filter(|s| !s.trim().is_empty()) {
         select = select.filter(
@@ -800,24 +842,11 @@ pub async fn get_department_analytics_scoped(
     select = select.filter(scope_condition(scope_paths));
 
     if let Some(dept_id) = query.department_id {
-        let dept_path = departments::Entity::find_by_id(dept_id)
-            .select_only()
-            .expr_as(
-                Expr::col((departments::Entity, departments::Column::Path))
-                    .cast_as(Alias::new("text")),
-                "path",
-            )
-            .into_tuple::<String>()
-            .one(db)
-            .await?
-            .unwrap_or_default();
+        let dept_path = department_path(db, dept_id).await?;
         if !department_within_scope(scope_paths, &dept_path) {
             return Ok(empty_department_analytics_response(limit, offset));
         }
-        select = select.filter(Expr::col(departments::Column::Path).binary(
-            BinOper::Custom("<@".into()),
-            Expr::val(dept_path).cast_as(Alias::new("ltree")),
-        ));
+        select = select.filter(scope_condition(&[dept_path]));
     }
 
     if let Some(search) = query.search.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -1237,12 +1266,30 @@ pub async fn get_timeseries_analytics(
 
 #[cfg(test)]
 mod tests {
-    use super::{department_within_scope, scope_condition};
+    use super::{department_within_scope, ensure_supported_period, scope_condition};
+    use crate::auth::error::AuthError;
     use crate::models::departments;
     use sea_orm::{DbBackend, EntityTrait, QueryFilter, QueryTrait};
 
     fn scopes(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    #[test]
+    fn dates_that_would_overflow_the_growth_window_are_refused() {
+        let date = |year| chrono::NaiveDate::from_ymd_opt(year, 1, 1);
+        assert!(ensure_supported_period(None, None).is_ok());
+        assert!(ensure_supported_period(date(1970), date(2999)).is_ok());
+        assert!(matches!(
+            ensure_supported_period(date(-4000), date(2026)),
+            Err(AuthError::InvalidRequest {
+                field: "start_date"
+            })
+        ));
+        assert!(matches!(
+            ensure_supported_period(date(2026), date(262_142)),
+            Err(AuthError::InvalidRequest { field: "end_date" })
+        ));
     }
 
     #[test]

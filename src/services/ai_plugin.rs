@@ -193,6 +193,7 @@ fn engine_detail(state: &SharedState, engine: ai_engines::Model) -> AIEngineDeta
         base_url_override: engine.base_url_override,
         pending_operation: None,
         created_at: engine.created_at,
+        balance: None,
         updated_at: engine.updated_at,
     }
 }
@@ -469,6 +470,19 @@ fn require_usable_custom_key(
 ) -> Result<(), AuthError> {
     if plugin_config.is_some() && *status == ApiKeyStatus::Invalid {
         return Err(AuthError::InvalidRequest { field: "api_key" });
+    }
+    Ok(())
+}
+
+// A plugin config is what makes an engine custom; a catalog engine must stay on its catalog plugin.
+pub fn ensure_plugin_config_fits(
+    engine: &ai_engines::Model,
+    plugin_config_supplied: bool,
+) -> Result<(), AuthError> {
+    if plugin_config_supplied && engine.plugin_config.is_none() {
+        return Err(AuthError::InvalidRequest {
+            field: "plugin_config",
+        });
     }
     Ok(())
 }
@@ -802,6 +816,17 @@ pub(super) async fn lock_engine_installation(
     .map_err(|_| AuthError::DbTimeout)
 }
 
+// A disabled engine is compiled only to check its configuration, and that needs some key. An
+// enabled one serves requests, so it runs with the key it has, or with none.
+pub fn compile_key(
+    manifest: &llm_plugin::ProviderManifestV1,
+    api_key: Option<String>,
+    is_enabled: bool,
+) -> Option<String> {
+    let needs_placeholder = !is_enabled && !manifest.credentials.is_empty();
+    api_key.or_else(|| needs_placeholder.then(|| "validation-placeholder".to_string()))
+}
+
 pub async fn create_engine(
     state: &SharedState,
     request: AIEngineCreate,
@@ -875,12 +900,7 @@ pub async fn create_engine(
     {
         return Err(AuthError::InvalidRequest { field: "api_key" });
     }
-    let compile_key = api_key.clone().or_else(|| {
-        manifest
-            .credentials
-            .first()
-            .map(|_| "validation-placeholder".to_string())
-    });
+    let compile_key = compile_key(&manifest, api_key.clone(), is_enabled);
     let provider = compile_engine(
         config.clone(),
         &manifest.id,
@@ -978,6 +998,7 @@ pub async fn create_engine(
     if is_enabled {
         require_custom_model_selection(plugin_config.as_ref(), &whitelist_models)?;
     }
+    let change = state.engine_changes.write().await;
     let txn = state
         .database
         .begin()
@@ -1032,6 +1053,7 @@ pub async fn create_engine(
     if engine.is_enabled {
         state.provider_registry.register(provider).await;
     }
+    drop(change);
     let mut detail = engine_detail(state, engine);
     if grengin_enable {
         let (pending, enabled) = super::grengin_consent::set_enabled(state, true).await?;
@@ -1044,6 +1066,22 @@ pub async fn create_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enabled_engine_never_runs_with_a_made_up_key() {
+        let config = crate::services::provider_runtime::embedded_plugin_config("openai")
+            .expect("embedded manifest")
+            .expect("engine is embedded");
+        let mut manifest = parse_manifest(&config).expect("manifest");
+        manifest.credentials[0].required = false;
+        let given = || Some("sk-given".to_string());
+        assert_eq!(compile_key(&manifest, None, true), None);
+        assert!(compile_key(&manifest, None, false).is_some());
+        assert_eq!(compile_key(&manifest, given(), true), given());
+        assert_eq!(compile_key(&manifest, given(), false), given());
+        manifest.credentials.clear();
+        assert_eq!(compile_key(&manifest, None, false), None);
+    }
 
     fn engine(plugin_config: Option<serde_json::Value>) -> ai_engines::Model {
         let now = Utc::now();
@@ -1209,6 +1247,18 @@ mod tests {
         );
         // An engine that is already enabled stays editable after its key is rejected.
         assert!(require_enable_preconditions(&rejected, &rejected, false).is_ok());
+    }
+
+    #[test]
+    fn a_catalog_engine_cannot_be_given_a_plugin_config() {
+        assert!(matches!(
+            ensure_plugin_config_fits(&engine(None), true),
+            Err(AuthError::InvalidRequest {
+                field: "plugin_config"
+            })
+        ));
+        assert!(ensure_plugin_config_fits(&engine(None), false).is_ok());
+        assert!(ensure_plugin_config_fits(&engine(Some(serde_json::json!({}))), true).is_ok());
     }
 
     #[test]

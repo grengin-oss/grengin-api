@@ -26,26 +26,20 @@ use crate::{
     },
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
-        budget_allocation::{refresh_department_budget_available, requested_budget_allocation},
-        department_access::{
-            BudgetSettings, budget_change_requires_allocate, ensure_budget_change_allowed,
-            ensure_member_move_allowed, ensure_member_release_to_parent_allowed,
-            ensure_members_manageable, ensure_reparent_allowed,
+        budget_allocation::refresh_all_budget_available,
+        department_access::{ensure_members_manageable, removed_members_join_parent},
+        department_changes::{
+            check_department_move, check_department_update, check_new_department, settle_checks,
         },
         department_helpers::{
-            build_ltree_path, delete_department_with_scoped_assignments,
-            department_budget_snapshot, departments_base_select, departments_tree_select,
-            ensure_allocation_covers_children, ensure_allocation_fits_parent,
-            ensure_department_move_allowed, ensure_parent_outside_subtree,
+            delete_department_with_scoped_assignments, department_budget_snapshot,
+            departments_base_select, departments_tree_select, ensure_department_move_allowed,
             load_department_admin_ids_map, lock_department, lock_department_hierarchy,
-            plan_department_admin_sync, plan_new_department_admins, reparent_department,
-            sync_department_allowed_models,
+            reparent_department, sync_department_allowed_models,
         },
-        department_policies::{
-            load_allowed_models_map, validate_allowed_models_subset, validate_retention_days,
-        },
+        department_members::move_users_into_department,
+        department_policies::load_allowed_models_map,
         notifications::emit_budget_alerts,
-        role_assignment::ensure_user_unassignment_allowed,
     },
     state::SharedState,
 };
@@ -56,7 +50,6 @@ use axum::{
 use chrono::Utc;
 use migration::{Alias, BinOper, Func, SimpleExpr, extension::postgres::PgExpr};
 use reqwest::StatusCode;
-use rust_decimal::Decimal;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait as _, QueryFilter, Statement,
     TransactionTrait,
@@ -84,6 +77,7 @@ fn department_admin_plan(
 #[utoipa::path(
     post,
     path = "/admin/departments",
+    summary = "Create a department",
     tag = "admin",
     request_body = DepartmentCreate,
     responses(
@@ -124,56 +118,16 @@ pub async fn create_department(
         AuthError::DbTimeout
     })?;
     lock_department_hierarchy(&txn).await?;
-    // Recheck after waiting for a concurrent move; its new path may be outside our scope.
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_DEPARTMENTS_MANAGE,
-            req.parent_id,
-            PermissionScopeMode::RequireOrgWide,
-            req.parent_id,
-        )
-        .await?;
-
-    if let Some(models) = req.allowed_models.as_deref() {
-        validate_allowed_models_subset(&app_state.database, req.parent_id, models)
-            .await
-            .map_err(|e| {
-                eprintln!("allowed models validation error: {e}");
-                AuthError::DbConflict
-            })?;
-    }
-
-    validate_retention_days(&app_state.database, req.parent_id, req.retention_days)
-        .await
-        .map_err(|e| {
-            eprintln!("retention_days validation error: {e}");
-            AuthError::DbConflict
-        })?;
-
-    // Fetch parent (if any) to compute path/depth
-    let (parent_path, depth) = if let Some(parent_id) = req.parent_id {
-        let parent = departments_base_select()
-            .filter(departments::Column::Id.eq(parent_id))
-            .into_model::<DepartmentRow>()
-            .one(&txn)
-            .await
-            .map_err(|e| {
-                eprintln!("db error: {e}");
-                AuthError::DbTimeout
-            })?
-            .ok_or(AuthError::DbNotFound)?;
-
-        (Some(parent.path), parent.depth + 1)
-    } else {
-        (None, 0)
-    };
-
-    let path_str = build_ltree_path(parent_path.as_deref(), id)?;
-
-    if depth > 9 {
-        return Err(AuthError::ServiceTemporarilyUnavailable);
-    }
+    let checked = check_new_department(
+        &txn,
+        claims.user_id,
+        id,
+        &req,
+        &requested_admin_ids,
+        assign_creator,
+    )
+    .await;
+    let (txn, plan) = settle_checks(txn, checked).await?;
 
     let insert = SqlQuery::insert()
         .into_table(departments::Entity)
@@ -193,25 +147,13 @@ pub async fn create_department(
             req.name.clone().into(),
             req.description.clone().into(),
             req.parent_id.into(),
-            depth.into(),
-            Expr::val(path_str.clone())
-                .cast_as(Alias::new("ltree"))
-                .into(),
+            plan.depth.into(),
+            Expr::val(plan.path).cast_as(Alias::new("ltree")).into(),
             req.retention_days.into(),
             created_at.into(),
             updated_at.into(),
         ])
         .to_owned();
-    let admin_changes = plan_new_department_admins(
-        &app_state.database,
-        claims.user_id,
-        id,
-        &path_str,
-        &requested_admin_ids,
-        assign_creator,
-    )
-    .await?;
-
     let (sql, values) = insert.build(PostgresQueryBuilder);
     txn.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
@@ -224,11 +166,14 @@ pub async fn create_department(
         AuthError::DbTimeout
     })?;
     sync_department_allowed_models(&txn, id, req.allowed_models.as_deref()).await?;
-    let written_admin_changes = admin_changes.write(&txn, claims.user_id).await?;
+    let written_admin_changes = plan.admin_changes.write(&txn, claims.user_id).await?;
     txn.commit().await.map_err(|e| {
         eprintln!("department create commit error: {e}");
         AuthError::DbTimeout
     })?;
+    if let Err(e) = refresh_all_budget_available(&app_state.database).await {
+        eprintln!("refresh budget available error: {e}");
+    }
     written_admin_changes.finish(&authz).await;
 
     let (_, Json(response)) = get_department_by_id(claims, State(app_state), Path(id)).await?;
@@ -238,6 +183,7 @@ pub async fn create_department(
 #[utoipa::path(
     get,
     path = "/admin/departments",
+    summary = "List departments",
     tag = "admin",
     params(
         ("parent_id" = Option<String>, Query, description = "Filter by parent department id (use \"root\" for top-level)"),
@@ -397,13 +343,8 @@ pub async fn list_departments(
     for d in rows {
         let member_count = *direct_map.get(&d.id).unwrap_or(&0) as i32;
         let child_count = *child_map.get(&d.id).unwrap_or(&0) as i32;
-        let (budget_distributed, budget_available, budget_used) = department_budget_snapshot(
-            &app_state.database,
-            d.id,
-            d.budget_allocated,
-            d.budget_period,
-        )
-        .await?;
+        let (budget_distributed, budget_available, budget_used) =
+            department_budget_snapshot(&app_state.database, d.id).await?;
         let admin_ids = admin_map.get(&d.id).cloned().unwrap_or_default();
         let allowed_models = allowed_models_map.get(&d.id).cloned().unwrap_or_default();
 
@@ -456,6 +397,7 @@ pub async fn list_departments(
 #[utoipa::path(
     get,
     path = "/admin/departments/tree",
+    summary = "Get the department tree",
     tag = "admin",
     params(
         ("root_id" = Option<Uuid>, Query, description = "Start from this department (default: entire org)"),
@@ -655,6 +597,7 @@ pub async fn get_departments_tree(
 #[utoipa::path(
     get,
     path = "/admin/departments/{department_id}",
+    summary = "Get a department",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "Department id")
@@ -747,13 +690,8 @@ pub async fn get_department_by_id(
             AuthError::DbTimeout
         })? as i32;
 
-    let (budget_distributed, budget_available, budget_used) = department_budget_snapshot(
-        &app_state.database,
-        dept.id,
-        dept.budget_allocated,
-        dept.budget_period,
-    )
-    .await?;
+    let (budget_distributed, budget_available, budget_used) =
+        department_budget_snapshot(&app_state.database, dept.id).await?;
 
     let allowed_models_map = load_allowed_models_map(&app_state.database, &[dept.id])
         .await
@@ -793,6 +731,7 @@ pub async fn get_department_by_id(
 
 #[utoipa::path(
     put, path = "/admin/departments/{department_id}",
+    summary = "Update a department",
     tag = "admin", params( ("department_id" = Uuid, Path, description = "Department id") ),
     request_body = DepartmentUpdate,
     responses(
@@ -826,149 +765,35 @@ pub async fn update_department(
         AuthError::DbTimeout
     })?;
     lock_department(&txn, department_id).await?;
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_DEPARTMENTS_MANAGE,
-            Some(department_id),
-            PermissionScopeMode::RequireOrgWide,
-            Some(department_id),
-        )
-        .await?;
-
-    let dept = departments_base_select()
-        .filter(departments::Column::Id.eq(department_id))
-        .into_model::<DepartmentRow>()
-        .one(&txn)
-        .await
-        .map_err(|e| {
-            eprintln!("db error: {e}");
-            AuthError::DbTimeout
-        })?
-        .ok_or(AuthError::DbNotFound)?;
-
-    let name = req.name.clone().unwrap_or(dept.name.clone());
-    let description = req.description.clone().unwrap_or(dept.description.clone());
-    let parent_id = req.parent_id.or(dept.parent_id);
-    let parent_changed = parent_id != dept.parent_id;
-    let budget_period = req.budget_period.unwrap_or(dept.budget_period);
-    let action_on_exceed = req.action_on_exceed.unwrap_or(dept.action_on_exceed);
-    let retention_days = req.retention_days.or(dept.retention_days);
-    let budget_allocated = match req.budget_allocated {
-        Some(value) => requested_budget_allocation(value)?,
-        None => dept.budget_allocated,
-    };
-
-    if parent_changed {
-        ensure_reparent_allowed(
-            &app_state.database,
-            claims.user_id,
-            department_id,
-            parent_id,
-        )
-        .await?;
-        ensure_parent_outside_subtree(&app_state.database, department_id, parent_id).await?;
-    }
-    if budget_change_requires_allocate(
-        &BudgetSettings {
-            allocated: dept.budget_allocated,
-            period: dept.budget_period,
-            action_on_exceed: dept.action_on_exceed,
-        },
-        &BudgetSettings {
-            allocated: budget_allocated,
-            period: budget_period,
-            action_on_exceed,
-        },
-        parent_changed,
-    ) {
-        ensure_budget_change_allowed(
-            &app_state.database,
-            claims.user_id,
-            department_id,
-            parent_id,
-        )
-        .await?;
-    }
-
-    if (req.parent_id.is_some() || req.budget_allocated.is_some())
-        && let Some(parent_id) = parent_id
-    {
-        ensure_allocation_fits_parent(&app_state.database, parent_id, dept.id, budget_allocated)
-            .await?;
-    }
-    if req.budget_allocated.is_some() {
-        ensure_allocation_covers_children(&app_state.database, dept.id, budget_allocated).await?;
-    }
-
-    if let Some(models) = req.allowed_models.as_deref() {
-        validate_allowed_models_subset(&app_state.database, parent_id, models)
-            .await
-            .map_err(|e| {
-                eprintln!("allowed models validation error: {e}");
-                AuthError::DbConflict
-            })?;
-    } else if parent_changed {
-        let current_allowed = load_allowed_models_map(&app_state.database, &[department_id])
-            .await
-            .map_err(|e| {
-                eprintln!("allowed models load error: {e}");
-                AuthError::DbTimeout
-            })?
-            .remove(&department_id)
-            .unwrap_or_default();
-        validate_allowed_models_subset(&app_state.database, parent_id, &current_allowed)
-            .await
-            .map_err(|e| {
-                eprintln!("allowed models validation error: {e}");
-                AuthError::DbConflict
-            })?;
-    }
-
-    validate_retention_days(&app_state.database, parent_id, retention_days)
-        .await
-        .map_err(|e| {
-            eprintln!("retention_days validation error: {e}");
-            AuthError::DbConflict
-        })?;
-
+    let checked = check_department_update(&txn, claims.user_id, department_id, &req).await;
+    let (txn, plan) = settle_checks(txn, checked).await?;
     let updated_at = Utc::now();
-    let admin_changes = match req.admin_ids.as_deref() {
-        Some(admin_ids) => Some(
-            plan_department_admin_sync(
-                &authz,
-                &app_state.database,
-                claims.user_id,
-                department_id,
-                admin_ids,
-            )
-            .await?,
-        ),
-        None => None,
-    };
 
-    if parent_changed {
-        reparent_department(&txn, department_id, parent_id, updated_at).await?;
+    if plan.parent_changed {
+        reparent_department(&txn, department_id, plan.parent_id, updated_at).await?;
     }
 
     departments::Entity::update_many()
-        .col_expr(departments::Column::Name, Expr::value(name))
-        .col_expr(departments::Column::Description, Expr::value(description))
+        .col_expr(departments::Column::Name, Expr::value(plan.name))
+        .col_expr(
+            departments::Column::Description,
+            Expr::value(plan.description),
+        )
         .col_expr(
             departments::Column::RetentionDays,
-            Expr::value(retention_days),
+            Expr::value(plan.retention_days),
         )
         .col_expr(
             departments::Column::BudgetAllocated,
-            Expr::value(budget_allocated),
+            Expr::value(plan.budget_allocated),
         )
         .col_expr(
             departments::Column::BudgetPeriod,
-            Expr::value(budget_period),
+            Expr::value(plan.budget_period),
         )
         .col_expr(
             departments::Column::ActionOnExceed,
-            Expr::value(action_on_exceed),
+            Expr::value(plan.action_on_exceed),
         )
         .col_expr(departments::Column::UpdatedAt, Expr::value(updated_at))
         .filter(departments::Column::Id.eq(department_id))
@@ -982,7 +807,7 @@ pub async fn update_department(
     if req.allowed_models.is_some() {
         sync_department_allowed_models(&txn, department_id, req.allowed_models.as_deref()).await?;
     }
-    let written_admin_changes = match admin_changes {
+    let written_admin_changes = match plan.admin_changes {
         Some(admin_changes) => Some(admin_changes.write(&txn, claims.user_id).await?),
         None => None,
     };
@@ -996,13 +821,13 @@ pub async fn update_department(
         written.finish(&authz).await;
     }
 
-    if let Err(e) = refresh_department_budget_available(&app_state.database, department_id).await {
+    if let Err(e) = refresh_all_budget_available(&app_state.database).await {
         eprintln!("refresh budget available error: {e}");
     } else if let Err(e) = emit_budget_alerts(&app_state, department_id).await {
         eprintln!("emit budget alert error: {:?}", e);
     }
 
-    if parent_changed {
+    if plan.parent_changed {
         let _ = authz
             .recompute_effective_permissions_for_department_scope(department_id)
             .await;
@@ -1014,6 +839,7 @@ pub async fn update_department(
 #[utoipa::path(
     post,
     path = "/admin/departments/{department_id}/move",
+    summary = "Move a department",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "Department id")
@@ -1046,84 +872,18 @@ pub async fn move_department(
         AuthError::DbTimeout
     })?;
     lock_department_hierarchy(&txn).await?;
-    ensure_department_move_allowed(&txn, claims.user_id, department_id, req.new_parent_id).await?;
+    let checked =
+        check_department_move(&txn, claims.user_id, department_id, req.new_parent_id).await;
+    let (txn, ()) = settle_checks(txn, checked).await?;
 
-    let dept = departments_base_select()
-        .filter(departments::Column::Id.eq(department_id))
-        .into_model::<DepartmentRow>()
-        .one(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("db error: {e}");
-            AuthError::DbTimeout
-        })?
-        .ok_or(AuthError::DbNotFound)?;
-
-    let new_parent = departments_base_select()
-        .filter(departments::Column::Id.eq(req.new_parent_id))
-        .into_model::<DepartmentRow>()
-        .one(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("db error: {e}");
-            AuthError::DbTimeout
-        })?
-        .ok_or(AuthError::DbNotFound)?;
-
-    let current_allowed = load_allowed_models_map(&app_state.database, &[department_id])
-        .await
-        .map_err(|e| {
-            eprintln!("allowed models load error: {e}");
-            AuthError::DbTimeout
-        })?
-        .remove(&department_id)
-        .unwrap_or_default();
-    validate_allowed_models_subset(&app_state.database, Some(new_parent.id), &current_allowed)
-        .await
-        .map_err(|e| {
-            eprintln!("allowed models validation error: {e}");
-            AuthError::DbConflict
-        })?;
-    validate_retention_days(
-        &app_state.database,
-        Some(new_parent.id),
-        dept.retention_days,
-    )
-    .await
-    .map_err(|e| {
-        eprintln!("retention_days validation error: {e}");
-        AuthError::DbConflict
-    })?;
-
-    let budget = BudgetSettings {
-        allocated: dept.budget_allocated,
-        period: dept.budget_period,
-        action_on_exceed: dept.action_on_exceed,
-    };
-    if budget_change_requires_allocate(&budget, &budget, true) {
-        ensure_budget_change_allowed(
-            &app_state.database,
-            claims.user_id,
-            department_id,
-            Some(new_parent.id),
-        )
-        .await?;
-    }
-    if dept.budget_allocated > Decimal::ZERO {
-        ensure_allocation_fits_parent(
-            &app_state.database,
-            new_parent.id,
-            dept.id,
-            dept.budget_allocated,
-        )
-        .await?;
-    }
-
-    reparent_department(&txn, department_id, Some(new_parent.id), Utc::now()).await?;
+    reparent_department(&txn, department_id, Some(req.new_parent_id), Utc::now()).await?;
     txn.commit().await.map_err(|e| {
         eprintln!("department move commit error: {e}");
         AuthError::DbTimeout
     })?;
+    if let Err(e) = refresh_all_budget_available(&app_state.database).await {
+        eprintln!("refresh budget available error: {e}");
+    }
 
     let _ = AuthorizationService::new(&app_state.database)
         .recompute_effective_permissions_for_department_scope(department_id)
@@ -1135,6 +895,7 @@ pub async fn move_department(
 #[utoipa::path(
     delete,
     path = "/admin/departments/{department_id}",
+    summary = "Delete a department",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "Department id")
@@ -1163,6 +924,9 @@ pub async fn delete_department(
         .await?;
     delete_department_with_scoped_assignments(&app_state.database, department_id, claims.user_id)
         .await?;
+    if let Err(e) = refresh_all_budget_available(&app_state.database).await {
+        eprintln!("refresh budget available error: {e}");
+    }
     let _ = authz.recompute_effective_permissions_for_all_users().await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1170,6 +934,7 @@ pub async fn delete_department(
 #[utoipa::path(
     post,
     path = "/admin/departments/{department_id}/members",
+    summary = "Add members to a department",
     tag = "admin",
     request_body = Vec<Uuid>,
     params(
@@ -1198,44 +963,27 @@ pub async fn add_users_in_department(
             Some(department_id),
         )
         .await?;
-    ensure_member_move_allowed(
+    move_users_into_department(
         &app_state.database,
         claims.user_id,
         department_id,
         &user_ids,
     )
     .await?;
-    ensure_members_manageable(&app_state.database, claims.user_id, &user_ids).await?;
-    let response = get_department_by_id(
-        claims,
-        State(app_state.clone()),
-        Path(department_id.clone()),
-    )
-    .await
-    .map_err(|_| AuthError::DbTimeout)?;
-    users::Entity::update_many()
-        .filter(users::Column::Id.is_in(user_ids.clone()))
-        .col_expr(users::Column::DepartmentId, Expr::value(department_id))
-        .col_expr(users::Column::UpdatedAt, Expr::value(Utc::now()))
-        .exec(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("db update many error: {e}");
-            AuthError::DbTimeout
-        })?;
     let _ = authz
         .recompute_effective_permissions_for_users(&user_ids)
         .await;
-    Ok(response)
+    get_department_by_id(claims, State(app_state), Path(department_id)).await
 }
 
 #[utoipa::path(
     delete,
     path = "/admin/departments/{department_id}/members",
+    summary = "Remove members from a department",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "Department id"),
-        ("department_id" = Uuid, Path, description = "Department id"),
+        ("force" = Option<bool>, Query, description = "true: move the removed members to the parent department. Default false. Callers without org-wide user management always move members to the parent department."),
     ),
     responses(
        (status = 200, body = Department),
@@ -1261,13 +1009,14 @@ pub async fn remove_users_from_department(
             Some(department_id),
         )
         .await?;
-    let force = query.force.unwrap_or(false);
-    if force {
-        ensure_member_release_to_parent_allowed(&app_state.database, claims.user_id, department_id)
-            .await?;
-    } else {
-        ensure_user_unassignment_allowed(&app_state.database, claims.user_id, None).await?;
-    }
+    let to_parent = removed_members_join_parent(
+        &app_state.database,
+        claims.user_id,
+        department_id,
+        &user_ids,
+        query.force.unwrap_or(false),
+    )
+    .await?;
     ensure_members_manageable(&app_state.database, claims.user_id, &user_ids).await?;
 
     let users_t = Alias::new(users::Entity.table_name());
@@ -1283,7 +1032,7 @@ pub async fn remove_users_from_department(
     let parent_subexpr: SimpleExpr =
         SimpleExpr::SubQuery(None, Box::new(parent_select.into_sub_query_statement()));
 
-    let new_dept_expr: SimpleExpr = if force {
+    let new_dept_expr: SimpleExpr = if to_parent {
         parent_subexpr
     } else {
         // department_id = NULL
@@ -1323,10 +1072,11 @@ pub async fn remove_users_from_department(
 #[utoipa::path(
     get,
     path = "/admin/departments/{department_id}/members",
+    summary = "List a department's members",
     tag = "admin",
     params(
         ("department_id" = Uuid, Path, description = "department_id Uuid"),
-        ("include_sub_department" = bool, Query, description = "Default value : false"),
+        ("include_sub_department" = Option<bool>, Query, description = "Default value : false"),
         ("search" = Option<String>, Query, description = "Search by name,email,department"),
         ("status" = Option<UserStatus>, Query, description = "Account status"),
         ("role_id" = Option<Uuid>, Query, description = "Filter by RBAC role id"),

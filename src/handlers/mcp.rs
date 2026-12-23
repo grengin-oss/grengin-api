@@ -9,10 +9,7 @@ use axum::{
 };
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
-};
-use serde_json::json;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -26,23 +23,26 @@ use crate::{
     dto::mcp::{
         BulkToolAccessUpdate, BulkToolAccessUpdateResponse, ListExecutionsQuery,
         ListPublicMcpServersQuery, ListServersQuery, ListToolsQuery, McpAuthorize,
-        McpAuthorizeQuery, McpCredentialRequest, McpDisconnect, McpEffectiveAccessResponse,
-        McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback, McpOauthCallbackQuery,
-        McpServer, McpServerAccessList, McpServerAccessUpdate, McpServerCatalogResponse,
-        McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult, McpTool,
-        McpToolAccess, McpToolAccessUpdate, McpTools, McpUserConnection, McpUserConnections,
-        PaginatedMcpServers, PaginatedMcpToolExecutions,
+        McpAuthorizeQuery, McpChatPreference, McpChatPreferenceUpdate, McpCredentialRequest,
+        McpDisconnect, McpEffectiveAccessResponse, McpEffectiveServerAccess,
+        McpEffectiveToolAccess, McpOauthCallback, McpOauthCallbackQuery, McpServer,
+        McpServerAccessList, McpServerAccessUpdate, McpServerCatalogResponse, McpServerCreate,
+        McpServerTestResult, McpServerUpdate, McpSyncResult, McpTool, McpToolAccess,
+        McpToolAccessUpdate, McpTools, McpUserConnection, McpUserConnections, PaginatedMcpServers,
+        PaginatedMcpToolExecutions,
     },
     error::AppError,
     models::{
         mcp_access_policies,
-        mcp_access_policies::{McpAccessTarget, McpAccessType},
+        mcp_access_policies::{McpAccessTarget, McpAccessType, McpPermission},
         mcp_connections, mcp_servers,
         mcp_servers::{McpDefaultAccess, McpTransportType},
         mcp_tools,
     },
     services::authorization::{AuthorizationService, PermissionScopeMode},
+    services::connector_chat_tools::set_chat_preference,
     services::connector_console_helpers::*,
+    services::connector_sign_ins::SignIns,
     services::mcp_access::{
         ToolAccessChange, build_access_context, ensure_rule_types_allowed, load_server_rules,
         load_tool_rules, replace_tool_access, resolve_role_reference,
@@ -51,18 +51,22 @@ use crate::{
     services::mcp_catalog_helpers::*,
     services::mcp_helpers::{
         authorize_user_mcp_connection, build_access_rule_dtos, complete_oauth_authorization,
-        encrypt_db_url_in_config, resolve_mcp_oauth_token, set_tool_details, to_server_dto,
+        encrypt_db_url_in_config, is_secret_preview, resolve_mcp_oauth_token, to_server_dto,
         to_tool_dto, upsert_connection,
     },
     services::mcp_plugin_helpers::SaveOrigin,
     services::mcp_service::{map_mcp_access_error, resolve_server_connected},
-    services::mcp_tools::{filter_tools_for_user, sanitize_tool_name},
+    services::mcp_tool_sync::store_offered_tools,
+    services::mcp_tools::filter_tools_for_user,
+    services::mcp_viewer::{visible_rules, visible_server_dto},
+    services::visible_departments::VisibleDepartments,
     state::SharedState,
 };
 
 #[utoipa::path(
     get,
     path = "/admin/mcp-servers",
+    summary = "List MCP servers (admin)",
     tag = "admin",
     params(
         ("status" = Option<String>, Query, description = "Filter servers by status"),
@@ -77,16 +81,9 @@ pub async fn list_mcp_servers(
     State(state): State<SharedState>,
     Query(query): Query<ListServersQuery>,
 ) -> Result<Json<PaginatedMcpServers>, AuthError> {
-    let authz = AuthorizationService::new(&state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_MCP_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            None,
-        )
-        .await?;
+    let visible =
+        VisibleDepartments::load(&state.database, claims.user_id, PERMISSION_MCP_VIEW, None)
+            .await?;
     let mut finder = mcp_servers::Entity::find().order_by_desc(mcp_servers::Column::CreatedAt);
     if let Some(enabled) = query.enabled {
         finder = finder.filter(mcp_servers::Column::Enabled.eq(enabled));
@@ -98,44 +95,15 @@ pub async fn list_mcp_servers(
         eprintln!("Db get error {}", e);
         AuthError::DbTimeout
     })?;
-    let now = Utc::now();
-    let server_ids: Vec<Uuid> = servers.iter().map(|server| server.id).collect();
-    let connections = if server_ids.is_empty() {
-        Vec::new()
-    } else {
-        mcp_connections::Entity::find()
-            .filter(mcp_connections::Column::ServerId.is_in(server_ids))
-            .filter(mcp_connections::Column::Connected.eq(true))
-            .all(&state.database)
-            .await
-            .map_err(|e| {
-                eprintln!("mcp connections lookup error: {e}");
-                AuthError::DbTimeout
-            })?
-    };
-    let mut connected_by_server: HashMap<Uuid, bool> = HashMap::new();
-    for connection in connections {
-        let not_expired = connection.expires_at.map(|exp| exp > now).unwrap_or(true);
-        if connection.connected && not_expired {
-            connected_by_server.insert(connection.server_id, true);
-        }
-    }
-
+    let sign_ins = SignIns::load(&state.database, &servers, &visible, Utc::now()).await?;
+    let settings = AuthorizationService::new(&state.database)
+        .holds_org_wide(claims.user_id, PERMISSION_MCP_ADMIN)
+        .await?;
     let dtos: Vec<_> = servers
         .into_iter()
         .map(|server| {
-            let connected = match server.transport_type {
-                mcp_servers::McpTransportType::Stdio => {
-                    server.status.as_deref() == Some("connected")
-                }
-                mcp_servers::McpTransportType::Http
-                | mcp_servers::McpTransportType::Sse
-                | mcp_servers::McpTransportType::Websocket => connected_by_server
-                    .get(&server.id)
-                    .copied()
-                    .unwrap_or(false),
-            };
-            to_server_dto(&state, server, connected)
+            let connected = sign_ins.connected(&server);
+            visible_server_dto(settings, to_server_dto(&state, server, connected))
         })
         .collect();
     let total = dtos.len() as i64;
@@ -149,10 +117,11 @@ pub async fn list_mcp_servers(
     get,
     path = "/mcp-servers",
     tag = "mcp",
-    description = "Enabled installed servers the caller may use, with only permitted enabled tools and their own connection state. Applies the same server/tool access rules as chat; explicit tool grants are preserved. No workspace roster, client secret or account token is returned. Responses are private, no-store.",
+    description = "Enabled installed servers the caller may use, with only permitted enabled tools, their own connection state and whether they switched each one on for chats (enabled_in_chat, default true). Applies the same server/tool access rules as chat; explicit tool grants are preserved. No workspace roster, client secret or account token is returned. Responses are private, no-store.",
     params(
         ("connected" = Option<bool>, Query, description = "Filter by connection status for the current user"),
-        ("transport_type" = Option<McpTransportType>, Query, description = "Filter by transport type")
+        ("transport_type" = Option<McpTransportType>, Query, description = "Filter by transport type"),
+        ("chat_tools" = Option<bool>, Query, description = "true: only the chat Tools list, i.e. connection_state connected or needs_reconnect. Never servers the user disconnected (even while the disconnect finishes), never connected, or that an admin disabled or removed. needs_reconnect is set only when the provider rejected the sign-in, never for network errors or outages.")
     ),
     responses(
         (status = 200, body = McpServerCatalogResponse)
@@ -164,6 +133,32 @@ pub async fn list_public_mcp_servers(
     Query(query): Query<ListPublicMcpServersQuery>,
 ) -> Result<Json<McpServerCatalogResponse>, AppError> {
     Ok(Json(list_catalog(&state, claims.user_id, query).await?))
+}
+
+#[utoipa::path(
+    put,
+    path = "/mcp-servers/{server_id}/chat-preference",
+    tag = "mcp",
+    description = "Switch an accessible server on or off for this user's chats. Saved per user, so it is the same on every device and in every new chat. Servers start switched on; disconnecting forgets the choice, so a new connection starts switched on again.",
+    params(("server_id" = Uuid, Path, description = "Installed MCP server UUID")),
+    request_body = McpChatPreferenceUpdate,
+    responses(
+        (status = 200, body = McpChatPreference),
+        (status = 401, description = "Sign-in required"),
+        (status = 404, description = "Disabled, removed or inaccessible server"),
+        (status = 422, description = "Invalid JSON fields"),
+        (status = 503, description = "Database unavailable")
+    )
+)]
+pub async fn update_mcp_chat_preference(
+    claims: Claims,
+    State(state): State<SharedState>,
+    Path(server_id): Path<Uuid>,
+    Json(request): Json<McpChatPreferenceUpdate>,
+) -> Result<Json<McpChatPreference>, AppError> {
+    Ok(Json(
+        set_chat_preference(&state, claims.user_id, server_id, request).await?,
+    ))
 }
 
 #[utoipa::path(
@@ -242,6 +237,7 @@ pub async fn create_mcp_server(
 #[utoipa::path(
     get,
     path = "/admin/mcp-servers/{server_id}",
+    summary = "Get an MCP server",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -256,16 +252,13 @@ pub async fn get_mcp_server(
     State(state): State<SharedState>,
     Path(server_id): Path<Uuid>,
 ) -> Result<Json<McpServer>, AuthError> {
-    let authz = AuthorizationService::new(&state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_MCP_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            Some(server_id),
-        )
-        .await?;
+    let visible = VisibleDepartments::load(
+        &state.database,
+        claims.user_id,
+        PERMISSION_MCP_VIEW,
+        Some(server_id),
+    )
+    .await?;
     let server = mcp_servers::Entity::find_by_id(server_id)
         .one(&state.database)
         .await
@@ -274,8 +267,14 @@ pub async fn get_mcp_server(
             AuthError::DbTimeout
         })?
         .ok_or(AuthError::ResourceNotFound)?;
-    let connected = resolve_server_connected(&state, &server).await?;
-    Ok(Json(to_server_dto(&state, server, connected)))
+    let connected = resolve_server_connected(&state, &server, &visible).await?;
+    let settings = AuthorizationService::new(&state.database)
+        .holds_org_wide(claims.user_id, PERMISSION_MCP_ADMIN)
+        .await?;
+    Ok(Json(visible_server_dto(
+        settings,
+        to_server_dto(&state, server, connected),
+    )))
 }
 
 #[utoipa::path(
@@ -313,6 +312,9 @@ pub async fn update_mcp_server(
         .await
         .map_err(|_| AuthError::DbUnavailable)?
         .ok_or(AuthError::ResourceNotFound)?;
+    let client_secret = req
+        .client_secret
+        .filter(|secret| !is_secret_preview(&state, &server.client_secret, secret));
     let mut active: mcp_servers::ActiveModel = server.into();
     if let Some(name) = req.name {
         active.name = Set(name);
@@ -342,7 +344,7 @@ pub async fn update_mcp_server(
     if let Some(url) = req.url {
         active.url = Set(Some(url));
     }
-    if let Some(client_secret) = req.client_secret {
+    if let Some(client_secret) = client_secret {
         let encrypted = if client_secret.is_empty() {
             None
         } else {
@@ -367,13 +369,14 @@ pub async fn update_mcp_server(
         SaveOrigin::Admin(claims.user_id),
     )
     .await?;
-    let connected = resolve_server_connected(&state, &saved).await?;
+    let connected = resolve_server_connected(&state, &saved, &VisibleDepartments::All).await?;
     Ok(Json(to_server_dto(&state, saved, connected)))
 }
 
 #[utoipa::path(
     delete,
     path = "/admin/mcp-servers/{server_id}",
+    summary = "Delete an MCP server",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -405,6 +408,7 @@ pub async fn delete_mcp_server(
 #[utoipa::path(
     post,
     path = "/admin/mcp-servers/{server_id}/test",
+    summary = "Test an MCP server's connection",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -427,6 +431,7 @@ pub async fn test_mcp_server(
 #[utoipa::path(
     post,
     path = "/admin/mcp-servers/{server_id}/sync-tools",
+    summary = "Sync an MCP server's tools",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -510,110 +515,9 @@ pub async fn sync_mcp_server_tools(
             AuthError::ServiceTemporarilyUnavailable
         })?;
 
-    let existing_tools = mcp_tools::Entity::find()
-        .filter(mcp_tools::Column::ServerId.eq(server_id))
-        .all(&state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("mcp tools lookup error: {e}");
-            AuthError::DbTimeout
-        })?;
-
-    let mut existing_by_name: HashMap<String, mcp_tools::Model> = existing_tools
-        .into_iter()
-        .map(|tool| (tool.original_name.clone(), tool))
-        .collect();
-
-    let mut tools_added = 0;
-    let mut tools_updated = 0;
-    let mut tools_removed = 0;
-
-    for tool in tools {
-        let original_name = tool.name.to_string();
-        let sanitized_name = sanitize_tool_name(tool.name.as_ref());
-        let input_schema = serde_json::to_value(&tool.input_schema).unwrap_or_else(|_| json!({}));
-        let parameters = input_schema.clone();
-
-        if let Some(existing) = existing_by_name.remove(&original_name) {
-            let inherit_from_server = existing.inherit_access_from_server;
-            let mut active: mcp_tools::ActiveModel = existing.into();
-            active.name = Set(sanitized_name);
-            active.description = Set(tool.description.as_ref().map(|d| d.to_string()));
-            active.input_schema = Set(input_schema);
-            active.parameters = Set(parameters);
-            active.enabled = Set(true);
-            set_tool_details(&mut active, &tool);
-            active.inherit_access_from_server = Set(inherit_from_server);
-            active.last_synced_at = Set(Some(Utc::now()));
-            active.updated_at = Set(Utc::now());
-            if let Err(e) = active.update(&state.database).await {
-                eprintln!("mcp tool update error: {e}");
-            } else {
-                tools_updated += 1;
-            }
-        } else {
-            let mut model = mcp_tools::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                server_id: Set(server_id),
-                server_name: Set(server.name.clone()),
-                name: Set(sanitized_name),
-                original_name: Set(original_name),
-                description: Set(tool.description.as_ref().map(|d| d.to_string())),
-                input_schema: Set(input_schema),
-                parameters: Set(parameters),
-                enabled: Set(true),
-                inherit_access_from_server: Set(true),
-                last_synced_at: Set(Some(Utc::now())),
-                created_at: Set(Utc::now()),
-                updated_at: Set(Utc::now()),
-                ..Default::default()
-            };
-            set_tool_details(&mut model, &tool);
-            if let Err(e) = model.insert(&state.database).await {
-                eprintln!("mcp tool insert error: {e}");
-            } else {
-                tools_added += 1;
-            }
-        }
-    }
-
-    for (_, tool) in existing_by_name.into_iter() {
-        if tool.enabled {
-            tools_removed += 1;
-        }
-        let mut active: mcp_tools::ActiveModel = tool.into();
-        active.enabled = Set(false);
-        active.last_synced_at = Set(Some(Utc::now()));
-        active.updated_at = Set(Utc::now());
-        if let Err(e) = active.update(&state.database).await {
-            eprintln!("mcp tool disable error: {e}");
-        }
-    }
-
-    let total_tools = mcp_tools::Entity::find()
-        .filter(mcp_tools::Column::ServerId.eq(server_id))
-        .filter(mcp_tools::Column::Enabled.eq(true))
-        .count(&state.database)
-        .await
-        .unwrap_or(0) as i32;
-
-    let mut server_active: mcp_servers::ActiveModel = server.into();
-    server_active.tool_count = Set(total_tools);
-    server_active.last_synced_at = Set(Some(Utc::now()));
-    server_active.status = Set(Some("connected".into()));
-    server_active.status_message = Set(None);
-    server_active.last_connected_at = Set(Some(Utc::now()));
-    let _ = server_active.update(&state.database).await;
-
-    Ok(Json(McpSyncResult {
-        success: true,
-        tools_added: Some(tools_added),
-        tools_updated: Some(tools_updated),
-        tools_removed: Some(tools_removed),
-        total_tools: Some(total_tools),
-        synced_at: Some(Utc::now()),
-        error: None,
-    }))
+    Ok(Json(
+        store_offered_tools(&state.database, server_id, tools).await?,
+    ))
 }
 
 #[utoipa::path(
@@ -773,6 +677,7 @@ pub async fn update_mcp_server_access(
 #[utoipa::path(
     get,
     path = "/admin/mcp-servers/{server_id}/tools/access",
+    summary = "Get access rules for an MCP server's tools",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -786,16 +691,13 @@ pub async fn get_mcp_server_tools_access(
     State(state): State<SharedState>,
     Path(server_id): Path<Uuid>,
 ) -> Result<Json<Vec<McpToolAccess>>, AuthError> {
-    let authz = AuthorizationService::new(&state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_MCP_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            Some(server_id),
-        )
-        .await?;
+    let visible = VisibleDepartments::load(
+        &state.database,
+        claims.user_id,
+        PERMISSION_MCP_VIEW,
+        Some(server_id),
+    )
+    .await?;
     let tools = mcp_tools::Entity::find()
         .filter(mcp_tools::Column::ServerId.eq(server_id))
         .all(&state.database)
@@ -804,17 +706,24 @@ pub async fn get_mcp_server_tools_access(
             eprintln!("Db get error {}", e);
             AuthError::DbTimeout
         })?;
+    let rules = mcp_access_policies::Entity::find()
+        .filter(mcp_access_policies::Column::TargetType.eq(McpAccessTarget::Tool))
+        .filter(mcp_access_policies::Column::ToolId.is_in(tools.iter().map(|tool| tool.id)))
+        .all(&state.database)
+        .await
+        .map_err(|e| {
+            eprintln!("Db get error {}", e);
+            AuthError::DbTimeout
+        })?;
+    let mut rules_by_tool: HashMap<Uuid, Vec<mcp_access_policies::Model>> = HashMap::new();
+    for rule in visible_rules(&state.database, &visible, rules).await? {
+        if let Some(tool_id) = rule.tool_id {
+            rules_by_tool.entry(tool_id).or_default().push(rule);
+        }
+    }
     let mut result = Vec::new();
     for tool in tools {
-        let rules = mcp_access_policies::Entity::find()
-            .filter(mcp_access_policies::Column::TargetType.eq(McpAccessTarget::Tool))
-            .filter(mcp_access_policies::Column::ToolId.eq(tool.id))
-            .all(&state.database)
-            .await
-            .map_err(|e| {
-                eprintln!("Db get error {}", e);
-                AuthError::DbTimeout
-            })?;
+        let rules = rules_by_tool.remove(&tool.id).unwrap_or_default();
         let rule_dtos = build_access_rule_dtos(&state.database, rules)
             .await
             .map_err(|_| AuthError::DbTimeout)?;
@@ -832,6 +741,7 @@ pub async fn get_mcp_server_tools_access(
 #[utoipa::path(
     put,
     path = "/admin/mcp-servers/{server_id}/tools/access",
+    summary = "Update access rules for an MCP server's tools",
     tag = "admin",
     request_body = BulkToolAccessUpdate,
     params(
@@ -902,6 +812,7 @@ pub async fn update_mcp_server_tools_access(
 #[utoipa::path(
     get,
     path = "/admin/mcp-tools/{tool_id}/access",
+    summary = "Get an MCP tool's access rules",
     tag = "admin",
     params(
         ("tool_id" = Uuid, Path, description = "MCP tool id")
@@ -915,16 +826,13 @@ pub async fn get_mcp_tool_access(
     State(state): State<SharedState>,
     Path(tool_id): Path<Uuid>,
 ) -> Result<Json<McpToolAccess>, AuthError> {
-    let authz = AuthorizationService::new(&state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_MCP_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            Some(tool_id),
-        )
-        .await?;
+    let visible = VisibleDepartments::load(
+        &state.database,
+        claims.user_id,
+        PERMISSION_MCP_VIEW,
+        Some(tool_id),
+    )
+    .await?;
     let tool = mcp_tools::Entity::find_by_id(tool_id)
         .one(&state.database)
         .await
@@ -939,6 +847,7 @@ pub async fn get_mcp_tool_access(
             eprintln!("Db get error {}", e);
             AuthError::DbTimeout
         })?;
+    let rules = visible_rules(&state.database, &visible, rules).await?;
     let rule_dtos = build_access_rule_dtos(&state.database, rules)
         .await
         .map_err(|_| AuthError::DbTimeout)?;
@@ -954,6 +863,7 @@ pub async fn get_mcp_tool_access(
 #[utoipa::path(
     put,
     path = "/admin/mcp-tools/{tool_id}/access",
+    summary = "Update an MCP tool's access rules",
     tag = "admin",
     request_body = McpToolAccessUpdate,
     params(
@@ -1003,6 +913,7 @@ pub async fn update_mcp_tool_access(
 #[utoipa::path(
     get,
     path = "/mcp/tools",
+    summary = "List MCP tools",
     tag = "mcp",
     params(
         ("server_id" = Option<Uuid>, Query, description = "Filter tools by server id"),
@@ -1045,6 +956,7 @@ pub async fn list_mcp_tools(
 #[utoipa::path(
     get,
     path = "/mcp/connections",
+    summary = "List your MCP connections",
     tag = "mcp",
     responses(
         (status = 200, body = McpUserConnections)
@@ -1141,6 +1053,7 @@ pub async fn save_mcp_credential(
 #[utoipa::path(
     get,
     path = "/mcp/oauth/callback",
+    summary = "Handle an MCP server's OAuth callback",
     tag = "mcp",
     params(
         ("code" = Option<String>, Query, description = "Authorization code"),
@@ -1165,6 +1078,7 @@ pub async fn mcp_oauth_callback(
 #[utoipa::path(
     post,
     path = "/mcp/connections/{server_id}/disconnect",
+    summary = "Disconnect from an MCP server",
     tag = "mcp",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -1194,6 +1108,7 @@ pub async fn disconnect_mcp_connection(
 #[utoipa::path(
     get,
     path = "/mcp/effective-access",
+    summary = "Get your effective MCP access",
     tag = "mcp",
     responses(
         (status = 200, body = McpEffectiveAccessResponse),
@@ -1211,6 +1126,7 @@ pub async fn get_mcp_effective_access(
         .map_err(map_mcp_access_error)?;
 
     let servers = mcp_servers::Entity::find()
+        .filter(mcp_servers::Column::Enabled.eq(true))
         .all(&state.database)
         .await
         .map_err(|e| {
@@ -1296,6 +1212,10 @@ pub async fn get_mcp_effective_access(
             }
         }
 
+        // A denied server still matters when one of its tools is granted on its own.
+        if server_access.permission == McpPermission::Denied && tools_out.is_empty() {
+            continue;
+        }
         servers_out.push(McpEffectiveServerAccess {
             server_id: server.id,
             server_name: server.name.clone(),

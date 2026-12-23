@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    dto::files::{Attachment, FileUploadRequest},
+    dto::files::FileUploadRequest,
     error::AppError,
     models::files::{self, FileUploadStatus},
 };
@@ -10,8 +10,7 @@ use chrono::Utc;
 use openssl::sha::sha256;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
-    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QuerySelect, Statement, TransactionTrait,
-    TryIntoModel,
+    DatabaseConnection, DbErr, EntityTrait, QueryFilter, Statement, TransactionTrait, TryIntoModel,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
@@ -356,6 +355,81 @@ async fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), AppError
     Ok(())
 }
 
+/// Rewrites a stored file under the same id, for an output revised within one reply.
+pub async fn replace_file_bytes<C>(
+    db: &C,
+    root: &Path,
+    model: files::Model,
+    bytes: &[u8],
+    content_type: &str,
+    description: Option<String>,
+) -> Result<files::Model, AppError>
+where
+    C: ConnectionTrait,
+{
+    replace_file_bytes_with(root, model, bytes, content_type, description, |active| {
+        active.update(db)
+    })
+    .await
+}
+
+// The new bytes go to a fresh path and the row moves to it; the old file is removed only after the
+// row has moved and in-flight downloads have had time to open it.
+async fn replace_file_bytes_with<F, Fut>(
+    root: &Path,
+    model: files::Model,
+    bytes: &[u8],
+    content_type: &str,
+    description: Option<String>,
+    persist: F,
+) -> Result<files::Model, AppError>
+where
+    F: FnOnce(files::ActiveModel) -> Fut,
+    Fut: Future<Output = Result<files::Model, DbErr>>,
+{
+    let old_path = contained_stored_path(root, &model).await?;
+    let parent = old_path
+        .parent()
+        .ok_or(AppError::ServiceTemporarilyUnavailable)?;
+    let name =
+        safe_file_name(&model.name).ok_or(AppError::ValidationEmptyField { field: "file_name" })?;
+    let new_path = parent.join(format!("{}-{name}", Uuid::new_v4()));
+    write_file_atomically(&new_path, bytes).await?;
+    let mut active: files::ActiveModel = model.into();
+    active.local_path = Set(new_path.to_string_lossy().into_owned());
+    active.size = Set(bytes.len() as i64);
+    active.content_type = Set(content_type.to_owned());
+    active.sha256 = Set(None);
+    if description.is_some() {
+        active.description = Set(description);
+    }
+    active.updated_at = Set(Utc::now());
+    match persist(active).await {
+        Ok(model) => {
+            retire_replaced_file(old_path);
+            Ok(model)
+        }
+        Err(error) => {
+            // As with uploads, a failed update can have committed; the row may already point at
+            // the new bytes, so neither file is removed.
+            eprintln!("file metadata update failed: {error}");
+            Err(AppError::DbTimeout)
+        }
+    }
+}
+
+// A download that read the old row may not have opened the file yet.
+const REPLACED_FILE_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn retire_replaced_file(path: PathBuf) {
+    tokio::spawn(async move {
+        tokio::time::sleep(REPLACED_FILE_GRACE).await;
+        if let Err(error) = fs::remove_file(&path).await {
+            eprintln!("replaced file cleanup failed: {error}");
+        }
+    });
+}
+
 pub async fn find_file_for_user(
     db: &DatabaseConnection,
     user_id: Uuid,
@@ -384,19 +458,17 @@ pub async fn read_file_for_user(
     Ok((model, bytes))
 }
 
-pub async fn read_attachments_for_user(
+pub async fn uploaded_files_for_user(
     db: &DatabaseConnection,
-    root: &Path,
     user_id: Uuid,
     file_ids: &[Uuid],
-) -> Result<HashMap<Uuid, Attachment>, AppError> {
-    if file_ids.is_empty() {
+) -> Result<HashMap<Uuid, files::Model>, AppError> {
+    let unique_ids = file_ids.iter().copied().collect::<HashSet<_>>();
+    if unique_ids.is_empty() {
         return Ok(HashMap::new());
     }
-
-    let unique_ids = file_ids.iter().copied().collect::<HashSet<_>>();
     let models = files::Entity::find()
-        .filter(files::Column::Id.is_in(unique_ids.iter().copied()))
+        .filter(files::Column::Id.is_in(unique_ids))
         .filter(files::Column::UserId.eq(user_id))
         .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
         .all(db)
@@ -405,94 +477,7 @@ pub async fn read_attachments_for_user(
             eprintln!("file metadata batch lookup failed: {error}");
             AppError::DbTimeout
         })?;
-    if models.len() != unique_ids.len() {
-        return Err(AppError::ResourceNotFound);
-    }
-
-    let mut attachments = HashMap::with_capacity(models.len());
-    for model in models {
-        let bytes = read_model_bytes(root, &model).await?;
-        attachments.insert(
-            model.id,
-            Attachment {
-                file: Some(bytes),
-                name: model.name,
-                content_type: model.content_type,
-            },
-        );
-    }
-    Ok(attachments)
-}
-
-pub async fn stored_attachments_size(
-    db: &DatabaseConnection,
-    user_id: Uuid,
-    file_ids: &[Uuid],
-) -> Result<u64, AppError> {
-    if file_ids.is_empty() {
-        return Ok(0);
-    }
-    let unique_ids = file_ids.iter().copied().collect::<HashSet<_>>();
-    let sizes = files::Entity::find()
-        .select_only()
-        .column(files::Column::Size)
-        .filter(files::Column::Id.is_in(unique_ids.iter().copied()))
-        .filter(files::Column::UserId.eq(user_id))
-        .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
-        .into_tuple::<i64>()
-        .all(db)
-        .await
-        .map_err(|error| {
-            eprintln!("file size batch lookup failed: {error}");
-            AppError::DbTimeout
-        })?;
-    if sizes.len() != unique_ids.len() {
-        return Err(AppError::ResourceNotFound);
-    }
-    Ok(sizes.into_iter().map(|size| size.max(0) as u64).sum())
-}
-
-pub struct StoredAttachment {
-    pub size: i64,
-    pub content_type: String,
-    pub name: String,
-}
-
-pub async fn stored_attachments(
-    db: &DatabaseConnection,
-    user_id: Uuid,
-    file_ids: &[Uuid],
-) -> Result<Vec<StoredAttachment>, AppError> {
-    if file_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let unique_ids = file_ids.iter().copied().collect::<HashSet<_>>();
-    let rows = files::Entity::find()
-        .select_only()
-        .column(files::Column::Size)
-        .column(files::Column::ContentType)
-        .column(files::Column::Name)
-        .filter(files::Column::Id.is_in(unique_ids.iter().copied()))
-        .filter(files::Column::UserId.eq(user_id))
-        .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
-        .into_tuple::<(i64, String, String)>()
-        .all(db)
-        .await
-        .map_err(|error| {
-            eprintln!("file attachment lookup failed: {error}");
-            AppError::DbTimeout
-        })?;
-    if rows.len() != unique_ids.len() {
-        return Err(AppError::ResourceNotFound);
-    }
-    Ok(rows
-        .into_iter()
-        .map(|(size, content_type, name)| StoredAttachment {
-            size,
-            content_type,
-            name,
-        })
-        .collect())
+    Ok(models.into_iter().map(|model| (model.id, model)).collect())
 }
 
 pub async fn read_model_bytes(root: &Path, model: &files::Model) -> Result<Vec<u8>, AppError> {
@@ -539,8 +524,8 @@ mod tests {
     use super::{
         FileWrite, MAX_FILE_NAME_BYTES, StorageCategory, UPLOAD_LOCK_SQL,
         ensure_upload_within_limit, is_within_root, link_or_write_file, new_file_path,
-        prepare_storage_root, read_model_bytes, safe_file_name, sha256_hex, store_file_bytes_with,
-        write_file_atomically,
+        prepare_storage_root, read_model_bytes, replace_file_bytes_with, safe_file_name,
+        sha256_hex, store_file_bytes_with, write_file_atomically,
     };
     use crate::models::files::{ActiveModel, FileUploadStatus, Model};
     use chrono::Utc;
@@ -799,6 +784,62 @@ mod tests {
         assert!(result.is_err());
         assert!(!expected.exists());
         fs::remove_dir_all(root).await.expect("root cleanup");
+    }
+
+    #[tokio::test]
+    async fn replacement_never_leaves_the_row_without_its_bytes() {
+        let root = std::env::temp_dir().join(format!("grengin-replace-test-{}", Uuid::new_v4()));
+        let write = |bytes: &'static [u8]| FileWrite {
+            id: Uuid::new_v4(),
+            category: StorageCategory::File,
+            name: "report.pdf",
+            content_type: "application/pdf",
+            bytes,
+            content_sha256: None,
+            description: None,
+            metadata: None,
+        };
+        let original =
+            store_file_bytes_with(&root, Uuid::new_v4(), write(b"good"), None, |a| async {
+                Ok(model_from_active(a))
+            })
+            .await
+            .expect("original");
+        let dir = Path::new(&original.local_path)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        // The update may have committed before the error reached us: both versions must survive.
+        let uncertain = replace_file_bytes_with(
+            &root,
+            original.clone(),
+            b"maybe",
+            "application/pdf",
+            None,
+            |_| async { Err(sea_orm::DbErr::Custom("connection reset".into())) },
+        )
+        .await;
+        assert!(uncertain.is_err());
+        assert_eq!(fs::read(&original.local_path).await.unwrap(), b"good");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        let replaced = replace_file_bytes_with(
+            &root,
+            original.clone(),
+            b"better",
+            "application/pdf",
+            None,
+            |a| async { Ok(model_from_active(a)) },
+        )
+        .await
+        .expect("replacement");
+        assert_eq!(replaced.id, original.id);
+        assert_eq!(replaced.size, 6);
+        assert_eq!(fs::read(&replaced.local_path).await.unwrap(), b"better");
+        // A download that read the old row a moment ago still finds the old bytes.
+        assert_eq!(fs::read(&original.local_path).await.unwrap(), b"good");
+        let _ = fs::remove_dir_all(&root).await;
     }
 
     #[tokio::test]

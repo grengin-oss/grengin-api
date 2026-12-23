@@ -37,6 +37,8 @@ use crate::{
             AccessRuleChange, delete_server_rule, insert_server_rule, resolve_role_reference,
         },
         mcp_helpers::build_access_rule_dtos,
+        mcp_viewer::visible_rules,
+        visible_departments::VisibleDepartments,
     },
     state::SharedState,
 };
@@ -44,6 +46,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/mcp-servers/{server_id}/access",
+    summary = "Get an MCP server's access rules",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id")
@@ -61,16 +64,13 @@ pub async fn get_mcp_server_access(
     State(app_state): State<SharedState>,
     Path(server_id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<McpServerAccess>), AuthError> {
-    let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_MCP_VIEW,
-            None,
-            PermissionScopeMode::RequireOrgWide,
-            Some(server_id),
-        )
-        .await?;
+    let visible = VisibleDepartments::load(
+        &app_state.database,
+        claims.user_id,
+        PERMISSION_MCP_VIEW,
+        Some(server_id),
+    )
+    .await?;
 
     let server = mcp_servers::Entity::find_by_id(server_id)
         .one(&app_state.database)
@@ -91,6 +91,7 @@ pub async fn get_mcp_server_access(
             AuthError::DbTimeout
         })?;
 
+    let rules = visible_rules(&app_state.database, &visible, rules).await?;
     let rule_dtos = build_access_rule_dtos(&app_state.database, rules)
         .await
         .map_err(|_| AuthError::DbTimeout)?;
@@ -108,6 +109,7 @@ pub async fn get_mcp_server_access(
 #[utoipa::path(
     put,
     path = "/admin/mcp-servers/{server_id}/access",
+    summary = "Update an MCP server's access rules",
     tag = "admin",
     request_body = McpServerAccessUpdate,
     params(
@@ -140,6 +142,7 @@ pub async fn update_mcp_server_access(
 #[utoipa::path(
     put,
     path = "/admin/mcp-servers/{server_id}/access/default",
+    summary = "Set an MCP server's default access",
     tag = "admin",
     request_body = McpAccessDefault,
     params(
@@ -232,6 +235,7 @@ pub async fn update_mcp_server_default(
 #[utoipa::path(
     post,
     path = "/admin/mcp-servers/{server_id}/access/rules",
+    summary = "Create an MCP server access rule",
     tag = "admin",
     request_body = McpAccessRuleInput,
     params(
@@ -447,6 +451,7 @@ pub async fn create_mcp_access_rule(
 #[utoipa::path(
     delete,
     path = "/admin/mcp-servers/{server_id}/access/rules/{rule_id}",
+    summary = "Delete an MCP server access rule",
     tag = "admin",
     params(
         ("server_id" = Uuid, Path, description = "MCP server id"),

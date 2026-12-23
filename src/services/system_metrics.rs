@@ -236,6 +236,19 @@ pub fn disk_space(_mount_point: &str) -> Option<(u64, u64)> {
     None
 }
 
+/// Memory this process may use: the container's limit, or the machine's memory if that is lower.
+pub fn memory_limit_bytes() -> Option<u64> {
+    let machine = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .map(|text| parse_meminfo(&text).total)
+        .filter(|&total| total > 0);
+    collect_container_metrics()
+        .memory_limit_bytes
+        .into_iter()
+        .chain(machine)
+        .min()
+}
+
 pub fn collect_container_metrics() -> ContainerMetrics {
     let inside_container = is_inside_container();
     let cgroup_v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();

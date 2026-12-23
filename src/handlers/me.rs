@@ -35,7 +35,8 @@ use crate::{
         common::SortRule,
         me::{
             AdministeredDepartmentUsersQuery, EffectivePermissionsResponse,
-            MeDepartmentUsersResponse, MetadataResponse, UpdateMetadataRequest,
+            MeDepartmentUsersResponse, MetadataResponse, OwnUsage, OwnUsageQuery,
+            UpdateMetadataRequest,
         },
     },
     models::{departments, user_role_assignments, users, users::UserStatus},
@@ -52,6 +53,7 @@ use crate::{
             needs_effective_permissions_refresh, scope_condition,
             should_refresh_administered_departments, update_guide_page_count,
         },
+        own_usage,
     },
     state::SharedState,
 };
@@ -59,6 +61,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/me/permissions",
+    summary = "Get your permissions",
     tag = "me",
     responses(
         (status = 200, content_type = "application/json", body = EffectivePermissionsResponse),
@@ -147,7 +150,34 @@ pub async fn get_my_permissions(
 
 #[utoipa::path(
     get,
+    path = "/me/usage",
+    tag = "me",
+    description = "What the caller's own model use cost, from the same ledger that team budgets count. total_requests is the number of charged model requests, including background ones such as chat titles and file indexing. Each charge counts on the UTC day it was made, so a reply that runs past midnight can put cost and tokens on a day without adding a request to it. Deleting a chat doesn't lower these numbers, and requests that cost nothing don't appear. Defaults to the last 30 days; a range covers at most 366 days. by_day lists only days with charges.",
+    params(
+        ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
+        ("end_date" = Option<String>, Query, description = "End date (YYYY-MM-DD)"),
+    ),
+    responses(
+        (status = 200, body = OwnUsage),
+        (status = 400, content_type = "application/json", body = Error),
+        (status = 401, content_type = "application/json", body = Error),
+        (status = 503, content_type = "application/json", body = Error)
+    )
+)]
+pub async fn get_my_usage(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+    Query(query): Query<OwnUsageQuery>,
+) -> Result<Json<OwnUsage>, AuthError> {
+    own_usage::load(&app_state.database, claims.user_id, query)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
     path = "/me/analytics/administered-departments",
+    summary = "Get analytics for the departments you administer",
     tag = "me",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -172,6 +202,7 @@ pub async fn get_my_administered_department_analytics(
     State(app_state): State<SharedState>,
     Query(query): Query<DepartmentAnalyticsQuery>,
 ) -> Result<(StatusCode, Json<DepartmentAnalytics>), AuthError> {
+    analytics::ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(
@@ -201,6 +232,7 @@ pub async fn get_my_administered_department_analytics(
 #[utoipa::path(
     get,
     path = "/me/analytics/administered-departments/users",
+    summary = "Get user analytics for the departments you administer",
     tag = "me",
     params(
         ("start_date" = Option<String>, Query, description = "Start date (YYYY-MM-DD)"),
@@ -213,6 +245,7 @@ pub async fn get_my_administered_department_analytics(
         ("status" = Option<UserStatus>, Query, description = "Account status"),
         ("role_id" = Option<Uuid>, Query, description = "Filter by RBAC role id"),
         ("department_id" = Option<Uuid>, Query, description = "Filter by department (must be within scope)"),
+        ("live" = Option<bool>, Query, description = "Bypass cache and fetch live data"),
     ),
     responses(
         (status = 200, body = UserAnalytics),
@@ -226,6 +259,7 @@ pub async fn get_my_administered_department_user_analytics(
     State(app_state): State<SharedState>,
     Query(query): Query<ScopedUserAnalyticsQuery>,
 ) -> Result<(StatusCode, Json<UserAnalytics>), AuthError> {
+    analytics::ensure_supported_period(query.start_date, query.end_date)?;
     let authz = AuthorizationService::new(&app_state.database);
     authz
         .ensure_permission(
@@ -263,6 +297,7 @@ pub async fn get_my_administered_department_user_analytics(
 #[utoipa::path(
     get,
     path = "/me/administered-departments",
+    summary = "List the departments you administer",
     tag = "me",
     params(
         ("parent_id" = Option<String>, Query, description = "Filter by parent department id (use \"root\" for scope roots)"),
@@ -433,13 +468,8 @@ pub async fn get_my_administered_departments_list(
     for d in rows {
         let member_count = *direct_map.get(&d.id).unwrap_or(&0) as i32;
         let child_count = *child_map.get(&d.id).unwrap_or(&0) as i32;
-        let (budget_distributed, budget_available, budget_used) = department_budget_snapshot(
-            &app_state.database,
-            d.id,
-            d.budget_allocated,
-            d.budget_period,
-        )
-        .await?;
+        let (budget_distributed, budget_available, budget_used) =
+            department_budget_snapshot(&app_state.database, d.id).await?;
         let admin_ids = admin_map.get(&d.id).cloned().unwrap_or_default();
 
         departments.push(Department {
@@ -491,6 +521,7 @@ pub async fn get_my_administered_departments_list(
 #[utoipa::path(
     get,
     path = "/me/administered-departments/tree",
+    summary = "Get the tree of departments you administer",
     tag = "me",
     params(
         ("root_id" = Option<Uuid>, Query, description = "Start from this department (default: scope roots)"),
@@ -689,6 +720,7 @@ pub async fn get_my_administered_departments_tree(
 #[utoipa::path(
     get,
     path = "/me/administered-departments/users",
+    summary = "List members of the departments you administer",
     tag = "me",
     params(
         ("department_id" = Option<Uuid>, Query, description = "Department id (must be within scope). If omitted, lists users across all administered departments."),
@@ -903,6 +935,7 @@ pub async fn get_my_administered_department_members(
 #[utoipa::path(
     get,
     path = "/me/metadata",
+    summary = "Get your metadata",
     tag = "me",
     responses(
         (status = 200, body = MetadataResponse),
@@ -922,6 +955,7 @@ pub async fn get_my_metadata(
 #[utoipa::path(
     put,
     path = "/me/metadata",
+    summary = "Update your metadata",
     tag = "me",
     request_body = UpdateMetadataRequest,
     responses(

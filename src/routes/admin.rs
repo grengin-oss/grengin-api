@@ -8,8 +8,9 @@ use crate::{
             get_ai_engines_by_key, update_ai_engines_by_key, validate_ai_engines_by_key,
         },
         admin_ai_plugins::{
-            create_ai_engine, delete_ai_engine, get_ai_engine_plugin_schema, get_grengin_catalog,
-            get_grengin_status, test_ai_engine_connection, validate_ai_engine_plugin,
+            create_ai_engine, delete_ai_engine, get_ai_engine_balance, get_ai_engine_plugin_schema,
+            get_grengin_catalog, get_grengin_status, test_ai_engine_connection,
+            validate_ai_engine_plugin,
         },
         admin_analytics::{
             get_analytics_overview, get_department_analytics, get_timeseries_analytics,
@@ -36,13 +37,15 @@ use crate::{
         },
         admin_reconfigure::{get_reconfigure_available, reconfigure_domain, update_binaries},
         admin_roles::{
-            assign_role_to_user, create_role, delete_role, get_permissions, get_role_by_id,
-            list_roles, list_user_role_assignments, remove_role_from_user, update_role,
+            apply_user_role_batch, assign_role_to_user, create_role, delete_role, get_permissions,
+            get_role_by_id, list_roles, list_user_role_assignments, remove_role_from_user,
+            update_role,
         },
         admin_sso_provider::{
-            create_sso_provider, delete_sso_provider_by_id, get_sso_provider_by_id,
-            get_sso_providers, quick_setup_grengin_proxy, update_sso_provider_by_id,
-            validate_grengin_proxy_setup, validate_sso_provider_by_id,
+            create_sso_provider, delete_sso_provider_by_id, get_sso_callback_url,
+            get_sso_provider_by_id, get_sso_provider_catalog, get_sso_providers,
+            quick_setup_grengin_proxy, update_sso_provider_by_id, validate_grengin_proxy_setup,
+            validate_sso_provider_by_id,
         },
         admin_system::get_system_metrics,
         admin_users::{
@@ -97,6 +100,10 @@ pub fn admin_routes() -> Router<SharedState> {
                 .delete(delete_ai_engine),
         )
         .route(
+            "/admin/ai-engines/{engine_key}/balance",
+            get(get_ai_engine_balance),
+        )
+        .route(
             "/admin/ai-engines/{engine_key}/test",
             post(test_ai_engine_connection),
         )
@@ -115,6 +122,14 @@ pub fn admin_routes() -> Router<SharedState> {
         .route(
             "/admin/sso-providers",
             get(get_sso_providers).post(create_sso_provider),
+        )
+        .route(
+            "/admin/sso-providers/catalog",
+            get(get_sso_provider_catalog),
+        )
+        .route(
+            "/admin/sso-providers/callback-url",
+            get(get_sso_callback_url),
         )
         .route(
             "/admin/sso-providers/{provider_id}/validate",
@@ -184,6 +199,10 @@ pub fn admin_routes() -> Router<SharedState> {
         .route(
             "/admin/users/{user_id}/roles",
             get(list_user_role_assignments).post(assign_role_to_user),
+        )
+        .route(
+            "/admin/users/{user_id}/roles/batch",
+            post(apply_user_role_batch),
         )
         .route(
             "/admin/users/{user_id}/roles/{assignment_id}",

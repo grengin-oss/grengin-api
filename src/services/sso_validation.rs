@@ -8,8 +8,9 @@ use crate::{
         error::AuthError,
         oauth2_identity::{OAuth2AdapterError, OAuth2IdentityAdapter},
         provider_config::{
-            OidcProviderConfiguration, build_discovered_oidc_client, normalize_provider_slug,
-            validate_issuer_url_for_provider, validate_redirect_url_for_provider,
+            OidcProviderConfiguration, build_discovered_oidc_client, normalize_issuer_url,
+            normalize_provider_slug, validate_issuer_url_for_provider,
+            validate_redirect_url_for_provider,
         },
         sso_provider::is_editable,
         sso_proxy::sso_proxy_jwks_url,
@@ -85,7 +86,7 @@ fn normalize_secret_for_compare(value: &str) -> String {
     }
 }
 
-fn resolve_redirect_url(
+pub fn resolve_redirect_url(
     provider: &str,
     requested_redirect_url: Option<&String>,
     frontend_hosted_url: Option<&String>,
@@ -121,6 +122,26 @@ fn resolve_redirect_url(
     Ok(redirect_url)
 }
 
+// Where sign-in returns when nothing more specific is known: the workspace address in REDIRECT_URL.
+pub fn workspace_redirect_url(provider: &str) -> String {
+    let origin =
+        std::env::var("REDIRECT_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
+    format!("{}/auth/{provider}/callback", origin.trim_end_matches('/'))
+}
+
+pub fn new_provider_redirect_url(
+    provider: &str,
+    requested_redirect_url: Option<&String>,
+    frontend_hosted_url: Option<&String>,
+) -> Result<String, AuthError> {
+    resolve_redirect_url(
+        provider,
+        requested_redirect_url,
+        frontend_hosted_url,
+        &workspace_redirect_url(provider),
+    )
+}
+
 pub fn build_draft_config(
     app_state: &SharedState,
     model: &sso_providers::Model,
@@ -152,7 +173,7 @@ pub fn build_draft_config(
         &model.redirect_url,
     )?;
     let issuer_url = issuer_url
-        .cloned()
+        .map(|issuer_url| normalize_issuer_url(issuer_url))
         .unwrap_or_else(|| model.issuer_url.clone());
     validate_issuer_url_for_provider(&provider, &issuer_url).map_err(|_| {
         AuthError::InvalidProvider {
@@ -184,10 +205,10 @@ pub fn build_draft_config(
         provider,
         tenant_id,
         client_id: client_id
-            .cloned()
+            .map(|value| value.trim().to_string())
             .unwrap_or_else(|| model.client_id.clone()),
         client_secret: client_secret
-            .cloned()
+            .map(|value| value.trim().to_string())
             .unwrap_or_else(|| decrypted_existing_secret.clone()),
         issuer_url,
         redirect_url,
@@ -195,7 +216,7 @@ pub fn build_draft_config(
     })
 }
 
-fn secret_destination_changed(
+pub fn secret_destination_changed(
     model: &sso_providers::Model,
     provider: &str,
     tenant_id: &Option<String>,
@@ -640,6 +661,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             bootstrapped_at: None,
+            client_secret_expires_at: None,
         }
     }
 
@@ -788,6 +810,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             bootstrapped_at: None,
+            client_secret_expires_at: None,
         };
         let same = OidcProviderConfiguration::default();
         assert!(!secret_destination_changed(

@@ -16,8 +16,9 @@ use crate::{
         error::{AuthError, Error},
     },
     dto::admin_ai::{
-        AIEngineConnectionTest, AIEngineCreate, AIEngineDetail, AIEnginePluginValidationRequest,
-        AIEnginePluginValidationResponse, GrenginCatalog, GrenginStatus, PluginModel,
+        AIEngineBalance, AIEngineConnectionTest, AIEngineCreate, AIEngineDetail,
+        AIEnginePluginValidationRequest, AIEnginePluginValidationResponse, GrenginCatalog,
+        GrenginStatus, PluginModel,
     },
     models::ai_engines,
     services::{
@@ -29,6 +30,7 @@ use crate::{
             catalog as grengin_catalog, delete_engine as delete_grengin_engine,
             status as grengin_status,
         },
+        provider_balance::engine_balance,
         provider_runtime::{compile_provider, parse_manifest, unregister_provider},
     },
     state::SharedState,
@@ -37,6 +39,7 @@ use crate::{
 #[utoipa::path(
     get,
     path = "/admin/ai-engines/plugin-schema",
+    summary = "Get the JSON schema for engine plugins",
     tag = "admin",
     responses(
         (status = 200, body = Object),
@@ -59,6 +62,7 @@ pub async fn get_ai_engine_plugin_schema(
 #[utoipa::path(
     post,
     path = "/admin/ai-engines/plugin-validate",
+    summary = "Validate an engine plugin",
     tag = "admin",
     request_body = AIEnginePluginValidationRequest,
     responses(
@@ -155,6 +159,7 @@ pub async fn create_ai_engine(
 #[utoipa::path(
     delete,
     path = "/admin/ai-engines/{engine_key}",
+    summary = "Delete an AI engine",
     tag = "admin",
     params(("engine_key" = String, Path, description = "Custom AI engine key")),
     responses(
@@ -172,6 +177,7 @@ pub async fn delete_ai_engine(
 ) -> Result<StatusCode, AuthError> {
     ensure_manage(&claims, &state).await?;
     let engine = find_engine(&state, &engine_key).await?;
+    let _change = state.engine_changes.write().await;
     if GrenginEngine::is_catalog(&engine) {
         delete_grengin_engine(&state, engine.id).await?;
     } else {
@@ -192,6 +198,7 @@ pub async fn delete_ai_engine(
 #[utoipa::path(
     post,
     path = "/admin/ai-engines/{engine_key}/test",
+    summary = "Test an AI engine's connection",
     tag = "admin",
     params(("engine_key" = String, Path, description = "AI engine key")),
     responses(
@@ -259,5 +266,37 @@ pub async fn get_grengin_catalog(
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(grengin_catalog(&state).await?),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/ai-engines/{engine_key}/balance",
+    tag = "admin",
+    description = "Available balance or credit of the AI engine's provider account, as the provider reports it. Supported for Grengin and for engines whose provider plugin declares the optional balance operation; other engines return status unsupported without any outbound call to the provider. Provider failures return status unavailable, not an error. Results are reused for up to 30 seconds and refreshed when the engine changes.",
+    params(("engine_key" = String, Path, description = "AI engine key")),
+    responses(
+        (status = 200, body = AIEngineBalance),
+        (status = 401, body = Error),
+        (status = 403, body = Error),
+        (status = 404, body = Error)
+    )
+)]
+pub async fn get_ai_engine_balance(
+    claims: Claims,
+    State(state): State<SharedState>,
+    Path(engine_key): Path<String>,
+) -> Result<
+    (
+        [(header::HeaderName, &'static str); 1],
+        Json<AIEngineBalance>,
+    ),
+    AuthError,
+> {
+    ensure_view(&claims, &state).await?;
+    let engine = find_engine(&state, &engine_key).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(engine_balance(&state, &engine).await),
     ))
 }

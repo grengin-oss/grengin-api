@@ -4,12 +4,13 @@
 use crate::services::grengin_engine::GrenginEngine;
 use std::collections::{HashMap, HashSet};
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use uuid::Uuid;
 
 use crate::{
+    auth::error::AuthError,
     dto::admin_department::DepartmentModelKey,
-    models::{department_allowed_models, departments},
+    models::{department_allowed_models, departments, users},
 };
 
 #[derive(Debug)]
@@ -18,8 +19,8 @@ struct DepartmentParentRow {
     retention_days: Option<i32>,
 }
 
-pub async fn load_allowed_models_map(
-    db: &sea_orm::DatabaseConnection,
+pub async fn load_allowed_models_map<C: ConnectionTrait>(
+    db: &C,
     department_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Vec<DepartmentModelKey>>, sea_orm::DbErr> {
     if department_ids.is_empty() {
@@ -44,8 +45,8 @@ pub async fn load_allowed_models_map(
     Ok(map)
 }
 
-pub async fn load_allowed_models(
-    db: &sea_orm::DatabaseConnection,
+pub async fn load_allowed_models<C: ConnectionTrait>(
+    db: &C,
     department_id: Uuid,
 ) -> Result<Vec<DepartmentModelKey>, sea_orm::DbErr> {
     let rows = department_allowed_models::Entity::find()
@@ -64,8 +65,8 @@ pub async fn load_allowed_models(
         .collect())
 }
 
-pub async fn effective_allowed_models(
-    db: &sea_orm::DatabaseConnection,
+pub async fn effective_allowed_models<C: ConnectionTrait>(
+    db: &C,
     department_id: Uuid,
 ) -> Result<Option<Vec<DepartmentModelKey>>, sea_orm::DbErr> {
     let mut current = Some(department_id);
@@ -98,8 +99,34 @@ pub async fn effective_allowed_models(
     Ok(effective)
 }
 
-pub async fn validate_allowed_models_subset(
+// None means every model is allowed. Callers must pass a failed lookup on rather than read it as
+// "no limit".
+pub async fn allowed_model_keys_for_user(
     db: &sea_orm::DatabaseConnection,
+    user_id: Uuid,
+) -> Result<Option<HashSet<(String, String)>>, sea_orm::DbErr> {
+    let department_id = users::Entity::find_by_id(user_id)
+        .select_only()
+        .column(users::Column::DepartmentId)
+        .into_tuple::<Option<Uuid>>()
+        .one(db)
+        .await?
+        .flatten();
+    let Some(department_id) = department_id else {
+        return Ok(None);
+    };
+    Ok(effective_allowed_models(db, department_id)
+        .await?
+        .map(|models| {
+            models
+                .iter()
+                .map(|model| model_policy_key(&model.provider, &model.model))
+                .collect()
+        }))
+}
+
+pub async fn validate_allowed_models_subset<C: ConnectionTrait>(
+    db: &C,
     department_id: Option<Uuid>,
     requested: &[DepartmentModelKey],
 ) -> Result<(), String> {
@@ -128,21 +155,37 @@ pub async fn validate_allowed_models_subset(
     Ok(())
 }
 
-pub async fn validate_retention_days(
-    db: &sea_orm::DatabaseConnection,
+pub fn ensure_retention_days_positive(retention_days: Option<i32>) -> Result<(), AuthError> {
+    if retention_days.is_some_and(|days| days <= 0) {
+        return Err(AuthError::InvalidRequest {
+            field: "retention_days",
+        });
+    }
+    Ok(())
+}
+
+// A parent without a limit of its own passes on the limit of the department above it.
+pub async fn validate_retention_days<C: ConnectionTrait>(
+    db: &C,
     parent_id: Option<Uuid>,
     retention_days: Option<i32>,
 ) -> Result<(), String> {
-    let Some(parent_id) = parent_id else {
+    let Some(days) = retention_days else {
         return Ok(());
     };
-    let parent = load_parent_row(db, parent_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let (Some(parent_days), Some(child_days)) = (parent.retention_days, retention_days) {
-        if child_days > parent_days {
-            return Err("retention_days must be <= parent retention_days".to_string());
+    let mut current = parent_id;
+    let mut visited = HashSet::new();
+    while let Some(department_id) = current {
+        if !visited.insert(department_id) || visited.len() > 10 {
+            return Err("invalid department ancestry".to_string());
         }
+        let ancestor = load_parent_row(db, department_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if ancestor.retention_days.is_some_and(|limit| days > limit) {
+            return Err("retention_days must be <= every parent's retention_days".to_string());
+        }
+        current = ancestor.parent_id;
     }
     Ok(())
 }
@@ -176,8 +219,8 @@ pub async fn check_model_allowed(
         .any(|m| model_policy_key(&m.provider, &m.model) == key))
 }
 
-async fn load_parent_row(
-    db: &sea_orm::DatabaseConnection,
+async fn load_parent_row<C: ConnectionTrait>(
+    db: &C,
     department_id: Uuid,
 ) -> Result<DepartmentParentRow, sea_orm::DbErr> {
     let row = departments::Entity::find_by_id(department_id)
@@ -203,7 +246,7 @@ async fn load_parent_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{ConnectionTrait, Database};
+    use sea_orm::Database;
 
     #[tokio::test]
     #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]

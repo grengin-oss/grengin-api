@@ -166,12 +166,35 @@ pub fn visible_condition(user: Uuid) -> Condition {
         .add(Expr::col(notifications::Column::ShareId).in_subquery(live))
 }
 
-pub async fn event_is_visible(state: &SharedState, event: &NotificationEvent, user: Uuid) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Send,
+    Skip,
+    Close,
+}
+
+// A stream outlives the sign-in that opened it, so each event asks again whether the person may
+// still receive it. A failed lookup only skips the event: clients don't reopen a closed stream.
+pub async fn delivery(state: &SharedState, event: &NotificationEvent, user: Uuid) -> Delivery {
     if event.user_id != user {
-        return false;
+        return Delivery::Skip;
+    }
+    let status = users::Entity::find_by_id(user)
+        .select_only()
+        .column(users::Column::Status)
+        .into_tuple::<UserStatus>()
+        .one(&state.database)
+        .await;
+    match status {
+        Ok(Some(UserStatus::Active)) => {}
+        Ok(_) => return Delivery::Close,
+        Err(error) => {
+            eprintln!("notification recipient check failed: {error}");
+            return Delivery::Skip;
+        }
     }
     if event.notification.kind != "chat.shared" {
-        return true;
+        return Delivery::Send;
     }
     match notifications::Entity::find_by_id(event.notification.id)
         .filter(notifications::Column::UserId.eq(user))
@@ -179,10 +202,11 @@ pub async fn event_is_visible(state: &SharedState, event: &NotificationEvent, us
         .one(&state.database)
         .await
     {
-        Ok(row) => row.is_some(),
+        Ok(Some(_)) => Delivery::Send,
+        Ok(None) => Delivery::Skip,
         Err(error) => {
             eprintln!("sharing notification visibility check failed: {error}");
-            false
+            Delivery::Skip
         }
     }
 }

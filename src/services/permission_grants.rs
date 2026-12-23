@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QuerySelect,
-    RelationTrait, sea_query::Expr,
+    ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
+    sea_query::Expr,
 };
 use uuid::Uuid;
 
@@ -43,6 +43,7 @@ struct PermissionGrant {
     scope: GrantScope,
 }
 
+#[derive(Debug, Clone)]
 pub struct RoleAssignmentRow {
     pub role_name: String,
     pub scope_department_id: Option<Uuid>,
@@ -60,7 +61,7 @@ pub struct PermissionAssignmentRow {
 // snapshot answers many scope questions; a scoped "Super Admin" assignment does not count as Super Admin.
 #[derive(Debug, Clone)]
 pub struct PermissionGrants {
-    super_admin: bool,
+    roles: Vec<RoleAssignmentRow>,
     grants: Vec<PermissionGrant>,
 }
 
@@ -69,9 +70,6 @@ impl PermissionGrants {
         roles: &[RoleAssignmentRow],
         permissions: Vec<PermissionAssignmentRow>,
     ) -> Self {
-        let super_admin = roles
-            .iter()
-            .any(|row| row.role_name == ROLE_SUPER_ADMIN && row.scope_department_id.is_none());
         let grants = permissions
             .into_iter()
             .filter_map(|row| {
@@ -88,12 +86,12 @@ impl PermissionGrants {
             })
             .collect();
         Self {
-            super_admin,
+            roles: roles.to_vec(),
             grants,
         }
     }
 
-    pub async fn load(db: &DatabaseConnection, user_id: Uuid) -> Result<Self, AuthError> {
+    pub async fn load<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<Self, AuthError> {
         let roles = user_role_assignments::Entity::find()
             .select_only()
             .column_as(roles::Column::Name, "role_name")
@@ -163,7 +161,19 @@ impl PermissionGrants {
     }
 
     pub fn is_super_admin(&self) -> bool {
-        self.super_admin
+        self.has_org_wide_role(ROLE_SUPER_ADMIN)
+    }
+
+    pub fn has_org_wide_role(&self, name: &str) -> bool {
+        self.roles
+            .iter()
+            .any(|row| row.role_name == name && row.scope_department_id.is_none())
+    }
+
+    pub fn has_only_roles(&self, names: &[&str]) -> bool {
+        self.roles
+            .iter()
+            .all(|row| names.contains(&row.role_name.as_str()))
     }
 
     pub fn holds(&self, permission: &str, target: DepartmentScope<'_>) -> bool {
@@ -202,8 +212,8 @@ impl PermissionGrants {
     }
 }
 
-pub async fn load_department_paths(
-    db: &DatabaseConnection,
+pub async fn load_department_paths<C: ConnectionTrait>(
+    db: &C,
     department_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, String>, AuthError> {
     if department_ids.is_empty() {
@@ -225,8 +235,8 @@ pub async fn load_department_paths(
     Ok(rows.into_iter().collect())
 }
 
-pub async fn load_department_path(
-    db: &DatabaseConnection,
+pub async fn load_department_path<C: ConnectionTrait>(
+    db: &C,
     department_id: Option<Uuid>,
 ) -> Result<Option<String>, AuthError> {
     let Some(department_id) = department_id else {
@@ -239,8 +249,8 @@ pub async fn load_department_path(
         .ok_or(AuthError::ResourceNotFound)
 }
 
-pub async fn load_user_department_paths(
-    db: &DatabaseConnection,
+pub async fn load_user_department_paths<C: ConnectionTrait>(
+    db: &C,
     user_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Option<String>>, AuthError> {
     if user_ids.is_empty() {

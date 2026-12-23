@@ -1,13 +1,13 @@
 [package]
 name = "grengin-api"
-version = "1.0.3"
+version = "1.0.4"
 publish = false
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/grengin-oss/grengin-api"
 
 [workspace]
-members = [".", "llm-plugin", "connector-plugin", "migration"]
+members = [".", "llm-plugin", "connector-plugin", "js-sandbox", "migration"]
 
 [dependencies]
 anyhow = "1.0.100"
@@ -38,6 +38,7 @@ futures-util = "0.3.31"
 hyper-util = { version = "0.1.19", features = ["client-proxy-system"] }
 llm-plugin = { path = "llm-plugin" }
 connector-plugin = { path = "connector-plugin" }
+js-sandbox = { path = "js-sandbox" }
 utoipa = { version = "5.4.0", features = ["axum_extras", "chrono", "uuid"] }
 url = "2.5"
 aes-gcm = "0.10.3"

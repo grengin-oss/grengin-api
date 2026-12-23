@@ -33,6 +33,7 @@ use uuid::Uuid;
 #[utoipa::path(
     post,
     path = "/files",
+    summary = "Upload a file",
     tag = "files",
     request_body = FileUploadRequest,
     responses(
@@ -73,6 +74,7 @@ pub async fn upload_file(
 #[utoipa::path(
     get,
     path = "/files/{file_id}/download",
+    summary = "Download a file",
     tag = "files",
     responses(
         (status = 200, description = "file binary with content_type"),
@@ -99,6 +101,7 @@ pub async fn download_file(
 #[utoipa::path(
     get,
     path = "/files/{file_id}",
+    summary = "Get a file's details",
     tag = "files",
     responses(
         (status = 200, body = FileResponse),
@@ -140,6 +143,7 @@ pub async fn get_file_by_id(
 #[utoipa::path(
     delete,
     path = "/files/{file_id}",
+    summary = "Delete a file",
     tag = "files",
     responses(
         (status = 200, description = "Deleted successfully"),
@@ -179,6 +183,7 @@ pub async fn delete_file_by_id(
 #[utoipa::path(
     get,
     path = "/files",
+    summary = "List your files",
     tag = "files",
 
     params(
@@ -242,7 +247,7 @@ pub async fn get_files(
         };
     }
     let paginator = select.paginate(&app_state.database, limit);
-    response.total = paginator.num_pages().await.map_err(|e| {
+    response.total = paginator.num_items().await.map_err(|e| {
         eprintln!("db get one error: {e}");
         AppError::DbTimeout
     })?;
