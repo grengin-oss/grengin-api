@@ -309,7 +309,10 @@ async fn fetch_providers(
         if let Some(plugin_url) = stub.plugin_url.clone() {
             plugin_url_by_key.insert(stub.provider.key.clone(), plugin_url);
         }
-        if let Some(balance) = provider_value.pointer("/plugin/balance") {
+        if let Some(balance) = provider_value
+            .pointer("/plugin/balance")
+            .filter(|balance| !balance.is_null())
+        {
             plugin_balance_by_key.insert(stub.provider.key.clone(), balance.clone());
         }
         stubs.push(stub);
