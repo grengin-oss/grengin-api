@@ -36,7 +36,7 @@ use crate::{
             content_type_to_ext,
         },
         builtin_tools::{
-            BuiltinRun, ReplyFiles, add_builtin_tools, builtin_prompt_tokens, code_run_summary,
+            BuiltinRun, ReplyRuns, add_builtin_tools, builtin_prompt_tokens, code_run_summary,
             drop_skills_that_break_web_search, execute as execute_builtin, mark_code_call,
         },
         chat_attachments::{
@@ -1286,7 +1286,7 @@ pub async fn handle_chat_stream(
        let mut tool_round: usize = 0;
        let max_tool_rounds: usize = 3;
        let mut tool_limit_reached = false;
-       let mut reply_files = ReplyFiles::default();
+       let mut reply_runs = ReplyRuns::default();
        let mut pending_mcp_tool_calls: Vec<ToolCall> = Vec::new();
        // tool_id → tool_name for every tool_call SSE emitted to the client (non-artifact).
        // Used to flush unresolved calls as failed results when the stream ends early.
@@ -2266,7 +2266,7 @@ pub async fn handle_chat_stream(
                                    let exec_start = Instant::now();
                                    let Some(run) = crate::services::mcp_execution::cancellable_tool_call(
                                        &cancel_handle,
-                                       execute_builtin(&app_state, claims.user_id, builtin, &args_for_call, &mut reply_files),
+                                       execute_builtin(&app_state, claims.user_id, builtin, &args_for_call, &mut reply_runs),
                                    ).await else {
                                        break;
                                    };
