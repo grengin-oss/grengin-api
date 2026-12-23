@@ -19,12 +19,18 @@ use tokio::{
     sync::Semaphore,
 };
 
-use crate::services::{npm_cdn, system_metrics::memory_limit_bytes};
+use crate::services::{
+    child_limits::{ChildLimits, child_permits},
+    npm_cdn,
+};
 
 pub const WALL_LIMIT: Duration = Duration::from_secs(60);
-const ADDRESS_SPACE_BYTES: u64 = 1024 * 1024 * 1024;
 const CPU_SECONDS: u64 = 35;
-const OPEN_FILES: u64 = 16;
+const CHILD_LIMITS: ChildLimits = ChildLimits {
+    address_space_bytes: 1024 * 1024 * 1024,
+    cpu_seconds: CPU_SECONDS,
+    open_files: 16,
+};
 const MAX_MODULES: usize = 200;
 // Failed downloads are counted too, or a loop of caught imports could send requests for a minute.
 const MAX_FAILED_MODULES: usize = 10;
@@ -88,12 +94,7 @@ enum Failure {
 
 fn permits() -> &'static Semaphore {
     static PERMITS: OnceLock<Semaphore> = OnceLock::new();
-    PERMITS.get_or_init(|| Semaphore::new(concurrent_runs(memory_limit_bytes())))
-}
-
-fn concurrent_runs(memory: Option<u64>) -> usize {
-    let runs = memory.map_or(MAX_CONCURRENT_RUNS, |bytes| bytes / MEMORY_PER_RUN);
-    usize::try_from(runs.clamp(1, MAX_CONCURRENT_RUNS)).unwrap_or(1)
+    PERMITS.get_or_init(|| child_permits(MEMORY_PER_RUN, MAX_CONCURRENT_RUNS))
 }
 
 /// Runs `code` in a fresh `--js-sandbox` child of this binary.
@@ -191,10 +192,7 @@ async fn drive(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // SAFETY: only async-signal-safe setrlimit calls run between fork and exec.
-    unsafe {
-        command.pre_exec(apply_limits);
-    }
+    CHILD_LIMITS.apply_to(&mut command);
     let mut child = command
         .spawn()
         .map_err(|e| Failure::Unavailable(format!("sandbox did not start: {e}")))?;
@@ -342,44 +340,6 @@ fn classify_exit(status: Option<ExitStatus>, stderr: &str) -> Failure {
     Failure::Crashed(format!("the sandbox {how} before reporting"))
 }
 
-fn apply_limits() -> std::io::Result<()> {
-    prefer_child_for_oom_kill();
-    for (resource, value) in [
-        (libc::RLIMIT_AS, ADDRESS_SPACE_BYTES),
-        (libc::RLIMIT_CPU, CPU_SECONDS),
-        (libc::RLIMIT_FSIZE, 0),
-        (libc::RLIMIT_NOFILE, OPEN_FILES),
-        (libc::RLIMIT_CORE, 0),
-    ] {
-        // At the hard CPU limit the kernel sends SIGKILL; the soft one's SIGXCPU says why it ended.
-        let limit = libc::rlimit {
-            rlim_cur: value,
-            rlim_max: value + libc::rlim_t::from(resource == libc::RLIMIT_CPU),
-        };
-        // SAFETY: setrlimit only reads the struct passed by reference.
-        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-// The child shares the API container's memory cap; when that cap is hit, the kernel must kill
-// the run, not the API. Best effort: a refused write leaves the default score.
-fn prefer_child_for_oom_kill() {
-    // SAFETY: open, write and close are async-signal-safe and touch only this process's own file.
-    unsafe {
-        let fd = libc::open(
-            c"/proc/self/oom_score_adj".as_ptr(),
-            libc::O_WRONLY | libc::O_CLOEXEC,
-        );
-        if fd >= 0 {
-            libc::write(fd, b"1000".as_ptr().cast(), 4);
-            libc::close(fd);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,16 +378,6 @@ mod tests {
             classify_exit(Some(ExitStatus::from_raw(LOCKDOWN_FAILED << 8)), ""),
             Failure::Unavailable(_)
         ));
-    }
-
-    #[test]
-    fn small_servers_run_fewer_scripts_at_once() {
-        const MIB: u64 = 1024 * 1024;
-        assert_eq!(concurrent_runs(Some(256 * MIB)), 1);
-        assert_eq!(concurrent_runs(Some(512 * MIB)), 1);
-        assert_eq!(concurrent_runs(Some(1024 * MIB)), 2);
-        assert_eq!(concurrent_runs(Some(u64::MAX)), 4);
-        assert_eq!(concurrent_runs(None), 4);
     }
 
     // Spawns the real API binary; the VM test script sets GRENGIN_TEST_API_EXE.

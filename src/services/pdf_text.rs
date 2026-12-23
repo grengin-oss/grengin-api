@@ -4,19 +4,31 @@
 use std::{
     io::{Read, Write},
     process::{ExitStatus, Stdio},
+    sync::OnceLock,
     time::Duration,
 };
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
+    sync::Semaphore,
 };
+
+use crate::services::child_limits::{ChildLimits, child_permits};
 
 const CHILD_FLAG: &str = "--extract-pdf-text";
 const BEGIN: &[u8] = b"\x01PDF-TEXT-BEGIN\n";
 const END: &[u8] = b"\n\x01PDF-TEXT-END\n";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
+// A compressed page can unpack to gigabytes. Valid files up to the upload limit parse in 256 MiB.
+const MAX_CHILD_MEMORY: u64 = 384 * 1024 * 1024;
+const MAX_CONCURRENT_CHILDREN: u64 = 4;
+const CHILD_LIMITS: ChildLimits = ChildLimits {
+    address_space_bytes: MAX_CHILD_MEMORY,
+    cpu_seconds: TIMEOUT.as_secs(),
+    open_files: 16,
+};
 
 #[derive(Debug)]
 pub enum PdfTextFailure {
@@ -36,13 +48,6 @@ pub fn is_child_invocation() -> bool {
 // pdf-extract recurses through page parents and form XObjects without cycle checks, so a crafted
 // file overflows the stack and aborts the process; that can't be caught, so it only runs here.
 pub fn child_main() -> ! {
-    let no_core = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // A crafted file crashes this child on purpose; a core file per upload would fill the disk.
-    // SAFETY: setrlimit only reads the struct passed to it.
-    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) };
     let mut bytes = Vec::new();
     if std::io::stdin().read_to_end(&mut bytes).is_err() {
         std::process::exit(2);
@@ -59,14 +64,24 @@ pub fn child_main() -> ! {
     std::process::exit(if written.is_ok() { 0 } else { 2 })
 }
 
-pub async fn extract(bytes: Vec<u8>) -> Result<String, PdfTextFailure> {
+fn permits() -> &'static Semaphore {
+    static PERMITS: OnceLock<Semaphore> = OnceLock::new();
+    PERMITS.get_or_init(|| child_permits(MAX_CHILD_MEMORY, MAX_CONCURRENT_CHILDREN))
+}
+
+pub async fn extract(bytes: &[u8]) -> Result<String, PdfTextFailure> {
     let program = std::env::current_exe().map_err(PdfTextFailure::Io)?;
     let mut command = Command::new(program);
     command.arg(CHILD_FLAG).env_clear();
     run(command, bytes).await
 }
 
-async fn run(mut command: Command, bytes: Vec<u8>) -> Result<String, PdfTextFailure> {
+async fn run(mut command: Command, bytes: &[u8]) -> Result<String, PdfTextFailure> {
+    let _permit = permits()
+        .acquire()
+        .await
+        .map_err(|e| PdfTextFailure::Io(std::io::Error::other(e)))?;
+    CHILD_LIMITS.apply_to(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -82,7 +97,7 @@ async fn run(mut command: Command, bytes: Vec<u8>) -> Result<String, PdfTextFail
     let exchange = async {
         let write = async move {
             // A child that dies early closes its stdin; its exit status reports why.
-            let _ = stdin.write_all(&bytes).await;
+            let _ = stdin.write_all(bytes).await;
         };
         let mut output = Vec::new();
         let mut limited = stdout.take(MAX_OUTPUT_BYTES);
@@ -117,6 +132,10 @@ fn framed_text(output: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use flate2::{Compression, write::ZlibEncoder};
+
     use super::*;
 
     const CHILD_ENV: &str = "GRENGIN_PDF_TEXT_TEST_CHILD";
@@ -161,19 +180,20 @@ mod tests {
             offsets.push(out.len());
             out.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).bytes());
         }
+        finish_pdf(&mut out, &offsets);
+        out
+    }
+
+    fn finish_pdf(out: &mut Vec<u8>, offsets: &[usize]) {
         let xref = out.len();
-        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        let size = offsets.len() + 1;
+        out.extend(format!("xref\n0 {size}\n0000000000 65535 f \n").bytes());
         for offset in offsets {
             out.extend(format!("{offset:010} 00000 n \n").bytes());
         }
         out.extend(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .bytes(),
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
         );
-        out
     }
 
     fn one_page(pages: &str, page: &str, extra: &[String]) -> Vec<u8> {
@@ -195,7 +215,7 @@ mod tests {
             PAGE,
             &[],
         );
-        let text = run(test_command(), file).await.expect("text");
+        let text = run(test_command(), &file).await.expect("text");
         assert!(text.contains("Hello world"), "{text:?}");
     }
 
@@ -206,7 +226,7 @@ mod tests {
             PAGE,
             &[],
         );
-        let failure = run(test_command(), file).await.expect_err("refused");
+        let failure = run(test_command(), &file).await.expect_err("refused");
         assert!(matches!(failure, PdfTextFailure::Exited(_)), "{failure:?}");
     }
 
@@ -225,7 +245,7 @@ mod tests {
             FONT.to_string(),
         ];
         objects.push(form);
-        let failure = run(test_command(), pdf(&objects))
+        let failure = run(test_command(), &pdf(&objects))
             .await
             .expect_err("refused");
         assert!(matches!(failure, PdfTextFailure::Exited(_)), "{failure:?}");
@@ -234,13 +254,50 @@ mod tests {
     #[tokio::test]
     async fn a_page_without_a_media_box_only_ends_the_child() {
         let file = one_page("<< /Type /Pages /Kids [3 0 R] /Count 1 >>", PAGE, &[]);
-        let failure = run(test_command(), file).await.expect_err("refused");
+        let failure = run(test_command(), &file).await.expect_err("refused");
         assert!(matches!(failure, PdfTextFailure::Exited(_)), "{failure:?}");
     }
 
     #[tokio::test]
+    async fn a_page_that_unpacks_to_gigabytes_only_ends_the_child() {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(b"BT /F1 12 Tf ").expect("compress");
+        let shown = b"(aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) Tj ".repeat(32 * 1024);
+        for _ in 0..120 {
+            encoder.write_all(&shown).expect("compress");
+        }
+        let packed = encoder.finish().expect("compress");
+        let mut file = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        let head = format!(
+            "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            packed.len()
+        );
+        let objects: [&[u8]; 5] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+            PAGE.as_bytes(),
+            &[head.as_bytes(), &packed, b"\nendstream"].concat(),
+            FONT.as_bytes(),
+        ];
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(file.len());
+            file.extend(format!("{} 0 obj\n", index + 1).bytes());
+            file.extend_from_slice(object);
+            file.extend_from_slice(b"\nendobj\n");
+        }
+        finish_pdf(&mut file, &offsets);
+        let failure = run(test_command(), &file).await.expect_err("refused");
+        let PdfTextFailure::Exited(status) = failure else {
+            panic!("{failure:?}");
+        };
+        // A refused allocation aborts; without the cap the page is read to its end.
+        assert_eq!(status.signal(), Some(libc::SIGABRT), "{status:?}");
+    }
+
+    #[tokio::test]
     async fn bytes_that_are_not_a_pdf_are_refused() {
-        let failure = run(test_command(), b"not a pdf".to_vec())
+        let failure = run(test_command(), b"not a pdf")
             .await
             .expect_err("refused");
         assert!(matches!(failure, PdfTextFailure::Exited(_)), "{failure:?}");
