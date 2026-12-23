@@ -3,7 +3,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 
@@ -68,6 +68,9 @@ fn store(
     max_bytes: u64,
     max_files: usize,
 ) -> std::io::Result<()> {
+    // Making room and writing are one step, or runs that store together each see room for themselves.
+    static STORING: Mutex<()> = Mutex::new(());
+    let _storing = STORING.lock().unwrap_or_else(PoisonError::into_inner);
     std::fs::create_dir_all(dir)?;
     make_room(dir, source.len() as u64, max_bytes, max_files)?;
     let partial = path.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
@@ -182,6 +185,25 @@ mod tests {
         assert_eq!(kept(100, 100), ["a.js", "b.js", "c.js"]);
         assert_eq!(kept(8, 100), ["b.js", "c.js"]);
         assert_eq!(kept(100, 1), ["c.js"]);
+    }
+
+    #[test]
+    fn stores_that_overlap_stay_within_the_cache_limit() {
+        let dir = std::env::temp_dir().join(format!("js-cache-test-{}", uuid::Uuid::new_v4()));
+        let source = "x".repeat(1024 * 1024);
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for index in 0..16 {
+                let (dir, source, start) = (&dir, &source, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    store(dir, &dir.join(format!("{index}.js")), source, 3 << 20, 100).unwrap();
+                });
+            }
+        });
+        let kept = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept, 3);
     }
 
     #[tokio::test]
