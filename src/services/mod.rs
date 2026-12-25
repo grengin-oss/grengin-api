@@ -85,6 +85,7 @@ pub mod mcp_tools;
 pub mod mcp_viewer;
 pub mod me_helpers;
 pub mod me_skills_helpers;
+pub mod memory_budget;
 pub mod message_branches;
 pub mod message_helpers;
 pub mod model_picker;

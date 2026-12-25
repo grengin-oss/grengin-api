@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use std::time::Duration;
+
 use base64::prelude::*;
 use chrono::Utc;
 use sea_orm::{
@@ -20,9 +22,11 @@ use crate::{
         projects,
     },
     services::{
-        document_text::{self, DocumentKind, DocumentTextFailure},
+        child_limits::ChildSlot,
+        document_text::{self, DocumentKind},
         file_storage::{FileWrite, StorageCategory, store_file_bytes},
         llm_usage_gate::{TokenCounts, UsagePurpose, UsageSubject, authorize_usage},
+        memory_budget::{self, Reservation},
         provider_chat::{generate_provider_response, provider_error_class},
         provider_resolver::resolve_provider,
         rag::{format_pgvector, generate_embeddings},
@@ -119,23 +123,66 @@ fn extract_csv_text(bytes: &[u8]) -> String {
     lines.join("\n")
 }
 
-// None when the file has no readable text; only a full queue is an error.
-async fn extract_document_text(
-    kind: DocumentKind,
-    bytes: &[u8],
-) -> Result<Option<String>, SourceFailure> {
-    match document_text::extract(kind, bytes).await {
-        Ok(text) => Ok(Some(text.trim().to_string())),
-        Err(DocumentTextFailure::Busy) => Err(SourceFailure::Busy),
-        Err(failure) => {
-            eprintln!("{kind:?} text extraction failed: {failure:?}");
-            Ok(None)
+// A file sent to a model exists as bytes, base64 and a request body.
+const COPIES_OF_A_FILE: u64 = 4;
+const QUEUE_LIMIT: Duration = Duration::from_secs(60);
+
+struct Admission {
+    _contents: Reservation<'static>,
+    reader: Option<ChildSlot<'static>>,
+}
+
+// Files wait here, before they are loaded, so a queue of them takes no memory.
+async fn admit(file: &files::Model) -> Result<Admission, SourceFailure> {
+    let bytes = u64::try_from(file.size).unwrap_or_default();
+    let admitted = async {
+        let contents = memory_budget::file_contents()
+            .reserve(bytes.saturating_mul(COPIES_OF_A_FILE))
+            .await;
+        let reader = match may_be_document(&file.content_type) {
+            true => Some(document_text::slot().await),
+            false => None,
+        };
+        Admission {
+            _contents: contents,
+            reader,
         }
+    };
+    tokio::time::timeout(QUEUE_LIMIT, admitted)
+        .await
+        .map_err(|_| SourceFailure::Busy)
+}
+
+fn document_kind(mime: &str) -> Option<DocumentKind> {
+    match mime {
+        "application/pdf" => Some(DocumentKind::Pdf),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.ms-excel"
+        | "application/vnd.ms-excel.sheet.macroEnabled.12"
+        | "application/vnd.oasis.opendocument.spreadsheet" => Some(DocumentKind::Spreadsheet),
+        _ => None,
     }
 }
 
+fn is_undeclared(mime: &str) -> bool {
+    mime.is_empty() || mime == "application/octet-stream"
+}
+
+// An undeclared type is only known once the file is loaded.
+fn may_be_document(declared: &str) -> bool {
+    is_undeclared(declared) || document_kind(declared).is_some()
+}
+
+async fn read_document(kind: DocumentKind, bytes: &[u8], reader: &ChildSlot<'_>) -> Option<String> {
+    document_text::extract(kind, bytes, reader)
+        .await
+        .map(|text| text.trim().to_string())
+        .inspect_err(|failure| eprintln!("{kind:?} text extraction failed: {failure:?}"))
+        .ok()
+}
+
 fn effective_mime(bytes: &[u8], declared: &str) -> String {
-    if declared == "application/octet-stream" || declared.is_empty() {
+    if is_undeclared(declared) {
         if let Some(m) = crate::utils::mime::detect_mime(bytes) {
             return m.to_string();
         }
@@ -176,6 +223,7 @@ async fn extract_text_via_llm(
     )
     .await?;
     let data = BASE64_STANDARD.encode(&bytes);
+    drop(bytes);
     let prompt_text = if content_type.starts_with("image/") {
         "Describe the content of this image in detail. If it contains text, extract all the text verbatim. If it's a diagram or chart, describe what it shows."
     } else {
@@ -252,27 +300,30 @@ async fn extract_text_from_file(
     user_id: Uuid,
     bytes: Vec<u8>,
     content_type: &str,
-) -> Result<String, SourceFailure> {
+    reader: &mut Option<ChildSlot<'static>>,
+) -> Result<String, AppError> {
     let mime = effective_mime(&bytes, content_type);
+    if let (Some(kind), Some(slot)) = (document_kind(&mime), reader.as_ref()) {
+        let text = read_document(kind, &bytes, slot).await;
+        return match kind {
+            DocumentKind::Spreadsheet => Ok(text.unwrap_or_default()),
+            // Below 50 chars is likely a scan-only PDF with no extractable text
+            DocumentKind::Pdf => match text.filter(|text| text.len() >= 50) {
+                Some(text) => Ok(text),
+                None => {
+                    // The model can take minutes; other files and code runs use the slot meanwhile.
+                    *reader = None;
+                    extract_text_via_llm(app_state, user_id, bytes, &mime).await
+                }
+            },
+        };
+    }
     let text = match mime.as_str() {
         "text/html" | "application/xhtml+xml" => extract_html_text(&bytes),
         "text/plain" | "text/markdown" | "text/x-markdown" => {
             String::from_utf8_lossy(&bytes).to_string()
         }
         "text/csv" | "application/csv" => extract_csv_text(&bytes),
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        | "application/vnd.ms-excel"
-        | "application/vnd.ms-excel.sheet.macroEnabled.12"
-        | "application/vnd.oasis.opendocument.spreadsheet" => {
-            extract_document_text(DocumentKind::Spreadsheet, &bytes)
-                .await?
-                .unwrap_or_default()
-        }
-        "application/pdf" => match extract_document_text(DocumentKind::Pdf, &bytes).await? {
-            // Below 50 chars is likely a scan-only PDF with no extractable text
-            Some(text) if text.len() >= 50 => text,
-            _ => extract_text_via_llm(app_state, user_id, bytes, "application/pdf").await?,
-        },
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
         | "application/msword"
@@ -545,6 +596,18 @@ impl From<AppError> for SourceFailure {
     }
 }
 
+async fn uploaded_file(
+    db: &DatabaseConnection,
+    file_id: Uuid,
+) -> Result<files::Model, SourceFailure> {
+    files::Entity::find_by_id(file_id)
+        .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
+        .one(db)
+        .await
+        .map_err(|_| AppError::DbTimeout)?
+        .ok_or(SourceFailure::Deleted)
+}
+
 pub async fn process_project_source(
     app_state: SharedState,
     user_id: Uuid,
@@ -564,25 +627,29 @@ pub async fn process_project_source(
     }
 
     let result: Result<(), SourceFailure> = async {
-        let file = files::Entity::find_by_id(file_id)
-            .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
-            .one(db)
-            .await
-            .map_err(|_| AppError::DbTimeout)?
-            .ok_or(SourceFailure::Deleted)?;
-
+        let mut admission = admit(&uploaded_file(db, file_id).await?).await?;
+        // Read again: it can be deleted while it waits.
+        let file = uploaded_file(db, file_id).await?;
         let bytes = crate::services::file_storage::read_model_bytes(
             &app_state.settings.file_storage_root,
             &file,
         )
         .await?;
-        let text = extract_text_from_file(&app_state, user_id, bytes, &file.content_type).await?;
-
+        let text = extract_text_from_file(
+            &app_state,
+            user_id,
+            bytes,
+            &file.content_type,
+            &mut admission.reader,
+        )
+        .await?;
         let chunks = chunk_text(&text);
         if chunks.is_empty() {
             return Err(SourceFailure::NoText);
         }
-        if store_chunks(db, source_id, project_id, file_id, &chunks).await? {
+        let stored = store_chunks(db, source_id, project_id, file_id, &chunks).await?;
+        drop((text, chunks, admission));
+        if stored {
             embed_source_chunks(&app_state, user_id, source_id).await;
         }
         Ok(())
@@ -683,6 +750,21 @@ pub async fn write_artifact_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_files_that_may_need_the_reader_wait_for_it() {
+        for declared in [
+            "",
+            "application/octet-stream",
+            "application/pdf",
+            "application/vnd.ms-excel",
+        ] {
+            assert!(may_be_document(declared), "{declared}");
+        }
+        for declared in ["text/csv", "image/png", "application/msword"] {
+            assert!(!may_be_document(declared), "{declared}");
+        }
+    }
 
     #[test]
     fn chunks_overlap_and_never_split_a_character() {

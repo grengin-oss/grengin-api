@@ -4,7 +4,6 @@
 use std::{
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
-    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -16,11 +15,10 @@ use js_sandbox::{
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::Semaphore,
 };
 
 use crate::services::{
-    child_limits::{ChildLimits, child_permits},
+    child_limits::{ChildLimits, ChildSlots},
     npm_cdn,
 };
 
@@ -36,9 +34,7 @@ const MAX_MODULES: usize = 200;
 const MAX_FAILED_MODULES: usize = 10;
 const MAX_MODULE_BYTES: usize = 40 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CONCURRENT_RUNS: u64 = 4;
-// One run at its limits, with the copies of its files on both sides of the pipe.
-const MEMORY_PER_RUN: u64 = 512 * 1024 * 1024;
+static SLOTS: ChildSlots = ChildSlots::new(4);
 const QUEUE_LIMIT: Duration = Duration::from_secs(30);
 const STDERR_BYTES: u64 = 16 * 1024;
 
@@ -92,11 +88,6 @@ enum Failure {
     CpuLimit,
 }
 
-fn permits() -> &'static Semaphore {
-    static PERMITS: OnceLock<Semaphore> = OnceLock::new();
-    PERMITS.get_or_init(|| child_permits(MEMORY_PER_RUN, MAX_CONCURRENT_RUNS))
-}
-
 /// Runs `code` in a fresh `--js-sandbox` child of this binary.
 pub async fn run(code: &str, cache_dir: &Path) -> SandboxRun {
     match std::env::current_exe() {
@@ -113,12 +104,12 @@ pub async fn run(code: &str, cache_dir: &Path) -> SandboxRun {
 
 pub async fn run_with(exe: &Path, code: &str, cache_dir: &Path) -> SandboxRun {
     let queued = Instant::now();
-    let Ok(Ok(_permit)) = tokio::time::timeout(QUEUE_LIMIT, permits().acquire()).await else {
+    let Ok(_slot) = tokio::time::timeout(QUEUE_LIMIT, SLOTS.acquire()).await else {
         return finished(
             queued,
             Vec::new(),
             Err(Failure::Unavailable(
-                "too many code runs are in progress; try again in a moment".into(),
+                "the server is busy with other code runs or files; try again in a moment".into(),
             )),
         );
     };

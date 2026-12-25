@@ -5,31 +5,27 @@ use std::{
     ffi::OsStr,
     io::{Read, Write},
     process::{ExitStatus, Stdio},
-    sync::OnceLock,
     time::Duration,
 };
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::Semaphore,
 };
 
 use crate::services::{
-    child_limits::{ChildLimits, child_permits},
+    child_limits::{ChildLimits, ChildSlot, ChildSlots},
     spreadsheet_text::spreadsheet_text,
 };
 
 const BEGIN: &[u8] = b"\x01DOCUMENT-TEXT-BEGIN\n";
 const END: &[u8] = b"\n\x01DOCUMENT-TEXT-END\n";
 const TIMEOUT: Duration = Duration::from_secs(60);
-// Uploads wait in memory for a free child, so they do not wait without end.
-const QUEUE_LIMIT: Duration = Duration::from_secs(60);
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 // A compressed page or sheet can unpack to gigabytes. Valid files up to the default upload limit
 // parse in under 270 MiB.
 const MAX_CHILD_MEMORY: u64 = 384 * 1024 * 1024;
-const MAX_CONCURRENT_CHILDREN: u64 = 4;
+static SLOTS: ChildSlots = ChildSlots::new(4);
 const CHILD_LIMITS: ChildLimits = ChildLimits {
     address_space_bytes: MAX_CHILD_MEMORY,
     cpu_seconds: TIMEOUT.as_secs(),
@@ -66,7 +62,6 @@ impl DocumentKind {
 
 #[derive(Debug)]
 pub enum DocumentTextFailure {
-    Busy,
     Io(std::io::Error),
     TimedOut,
     TooLarge,
@@ -98,12 +93,16 @@ pub fn child_main(kind: DocumentKind) -> ! {
     std::process::exit(if written.is_ok() { 0 } else { 2 })
 }
 
-fn permits() -> &'static Semaphore {
-    static PERMITS: OnceLock<Semaphore> = OnceLock::new();
-    PERMITS.get_or_init(|| child_permits(MAX_CHILD_MEMORY, MAX_CONCURRENT_CHILDREN))
+// Taken before the file is loaded, so that waiting files take no memory.
+pub async fn slot() -> ChildSlot<'static> {
+    SLOTS.acquire().await
 }
 
-pub async fn extract(kind: DocumentKind, bytes: &[u8]) -> Result<String, DocumentTextFailure> {
+pub async fn extract(
+    kind: DocumentKind,
+    bytes: &[u8],
+    _slot: &ChildSlot<'_>,
+) -> Result<String, DocumentTextFailure> {
     let program = std::env::current_exe().map_err(DocumentTextFailure::Io)?;
     let mut command = Command::new(program);
     command.arg(kind.child_flag()).env_clear();
@@ -111,9 +110,6 @@ pub async fn extract(kind: DocumentKind, bytes: &[u8]) -> Result<String, Documen
 }
 
 async fn run(mut command: Command, bytes: &[u8]) -> Result<String, DocumentTextFailure> {
-    let Ok(Ok(_permit)) = tokio::time::timeout(QUEUE_LIMIT, permits().acquire()).await else {
-        return Err(DocumentTextFailure::Busy);
-    };
     CHILD_LIMITS.apply_to(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
@@ -149,10 +145,10 @@ async fn run(mut command: Command, bytes: &[u8]) -> Result<String, DocumentTextF
     if !status.success() {
         return Err(DocumentTextFailure::Exited(status));
     }
-    framed_text(&output).ok_or(DocumentTextFailure::Unframed)
+    framed_text(output).ok_or(DocumentTextFailure::Unframed)
 }
 
-fn framed_text(output: &[u8]) -> Option<String> {
+fn framed_text(mut output: Vec<u8>) -> Option<String> {
     let start = output
         .windows(BEGIN.len())
         .position(|window| window == BEGIN)?
@@ -160,7 +156,16 @@ fn framed_text(output: &[u8]) -> Option<String> {
     let end = output
         .windows(END.len())
         .rposition(|window| window == END)?;
-    (end >= start).then(|| String::from_utf8_lossy(&output[start..end]).into_owned())
+    if end < start {
+        return None;
+    }
+    // Cut in place: the text can be tens of megabytes.
+    output.truncate(end);
+    output.drain(..start);
+    Some(
+        String::from_utf8(output)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+    )
 }
 
 #[cfg(test)]
@@ -381,13 +386,13 @@ pub(crate) mod tests {
         output.extend_from_slice(b"page text");
         output.extend_from_slice(END);
         output.extend_from_slice(b"test result: ok\n");
-        assert_eq!(framed_text(&output).as_deref(), Some("page text"));
+        assert_eq!(framed_text(output).as_deref(), Some("page text"));
 
         let mut empty = BEGIN.to_vec();
         empty.extend_from_slice(END);
-        assert_eq!(framed_text(&empty).as_deref(), Some(""));
+        assert_eq!(framed_text(empty).as_deref(), Some(""));
 
-        assert_eq!(framed_text(BEGIN), None);
-        assert_eq!(framed_text(b"page text"), None);
+        assert_eq!(framed_text(BEGIN.to_vec()), None);
+        assert_eq!(framed_text(b"page text".to_vec()), None);
     }
 }

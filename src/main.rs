@@ -20,6 +20,7 @@ pub mod state;
 pub mod utils;
 
 fn main() -> Result<(), Error> {
+    services::memory_budget::return_large_buffers_when_freed();
     if let Some(kind) = services::document_text::requested_child() {
         services::document_text::child_main(kind);
     }
