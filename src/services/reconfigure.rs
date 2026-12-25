@@ -35,6 +35,12 @@ pub fn provided_reconfigure_token(headers: &HeaderMap) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+// Compared in constant time, so response times don't reveal how much of a guess was right.
+fn same_token(provided: &str, expected: &str) -> bool {
+    provided.len() == expected.len()
+        && openssl::memcmp::eq(provided.as_bytes(), expected.as_bytes())
+}
+
 fn parse_bool_env(name: &str, default: bool) -> bool {
     std::env::var(name)
         .ok()
@@ -177,20 +183,22 @@ pub fn valid_contact_email(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };
-    let label = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('-')
-            && !part.ends_with('-')
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    };
     value.len() <= 254
         && !local.is_empty()
         && !local.starts_with('-')
         && local
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
-        && domain.split('.').count() >= 2
-        && domain.split('.').all(label)
+        && is_valid_domain(domain)
+}
+
+// Also handed to a root script: a systemd unit name that can't read as an option.
+pub fn valid_service_name(value: &str) -> bool {
+    value.len() <= 128
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))
 }
 
 pub fn domain_reconfigure_script_path() -> String {
@@ -378,16 +386,13 @@ pub async fn run_script_command(
 }
 
 pub fn is_valid_domain(domain: &str) -> bool {
-    if domain.is_empty()
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || !domain.contains('.')
-    {
-        return false;
-    }
-    domain
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    let label = |part: &str| {
+        (1..=63).contains(&part.len())
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    domain.len() <= 253 && domain.contains('.') && domain.split('.').all(label)
 }
 
 pub fn normalized_ssl_mode(mode: Option<&str>) -> Option<String> {
@@ -408,7 +413,8 @@ pub fn normalized_release_version(value: Option<&str>) -> Option<String> {
         .filter(|v| !v.is_empty())
         .unwrap_or("latest");
 
-    if version.contains('/')
+    if version.starts_with(['-', '.'])
+        || version.contains("..")
         || version
             .chars()
             .any(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'))
@@ -508,7 +514,7 @@ pub async fn ensure_system_maintainer(
         let Some(provided_token) = provided_reconfigure_token(headers) else {
             return Err(AuthError::PermissionDenied);
         };
-        if provided_token != expected_token {
+        if !same_token(&provided_token, &expected_token) {
             return Err(AuthError::PermissionDenied);
         }
     }
@@ -542,6 +548,74 @@ mod tests {
             "ops\u{a0}@example.com",
         ] {
             assert!(!valid_contact_email(email), "{email}");
+        }
+    }
+
+    #[test]
+    fn a_service_name_cannot_pass_as_a_script_option() {
+        for name in ["grengin", "grengin-api.service", "grengin@blue", "api_2"] {
+            assert!(valid_service_name(name), "{name}");
+        }
+        let too_long = "a".repeat(129);
+        for name in [
+            "",
+            "-H",
+            "--now",
+            ".service",
+            "a b",
+            "a;reboot",
+            "$(id)",
+            "a\nb",
+            "../sshd",
+            "é",
+            too_long.as_str(),
+        ] {
+            assert!(!valid_service_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_domain_must_be_made_of_plain_labels() {
+        for domain in ["example.com", "chat.my-org.co.uk", "xn--bcher-kva.example"] {
+            assert!(is_valid_domain(domain), "{domain}");
+        }
+        let long_label = format!("{}.com", "a".repeat(64));
+        let long_name = format!("{}com", "abcd.".repeat(51));
+        for domain in [
+            "",
+            "localhost",
+            ".example.com",
+            "example.com.",
+            "a..example.com",
+            "-x.example.com",
+            "x-.example.com",
+            "example.com;id",
+            long_label.as_str(),
+            long_name.as_str(),
+        ] {
+            assert!(!is_valid_domain(domain), "{domain}");
+        }
+    }
+
+    #[test]
+    fn a_release_version_is_one_plain_path_segment() {
+        assert_eq!(normalized_release_version(None).as_deref(), Some("latest"));
+        for version in ["latest", "v1.0.4", "1.0.4-rc.1", "v1_2"] {
+            assert_eq!(
+                normalized_release_version(Some(version)).as_deref(),
+                Some(version)
+            );
+        }
+        for version in ["..", "v1..2", "-v", "--help", ".hidden", "a/b", "v1 2"] {
+            assert_eq!(normalized_release_version(Some(version)), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn only_the_whole_maintainer_token_matches() {
+        assert!(same_token("secret-token", "secret-token"));
+        for guess in ["", "secret", "secret-tokem", "secret-token2"] {
+            assert!(!same_token(guess, "secret-token"), "{guess}");
         }
     }
 

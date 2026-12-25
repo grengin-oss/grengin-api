@@ -633,9 +633,8 @@ be reversed.
   retry reachable.
 - **Projects:** linked-project access is rechecked for each new chat request. Revoking access
   does not retract context already sent to an in-flight provider request.
-- **MCP and system:** `api_service_name` goes unvalidated into `systemctl restart`; the update
-  script pulls the API image by tag and never verifies the downloaded `.sig`; sqlx-mcp returns
-  every row a query produces, with no row limit.
+- **MCP and system:** the update script pulls the API image by tag and never verifies the
+  downloaded `.sig`; sqlx-mcp returns every row a query produces, with no row limit.
 - **AI engines:** a whitelisted alias absent from the catalog is not listed by `GET /models`.
   Positively budgeted requests now reject it if no price is available. Admins should re-save
   stale whitelists.
