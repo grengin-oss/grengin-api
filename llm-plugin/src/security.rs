@@ -111,6 +111,11 @@ pub fn validate_destination_ip(
 ) -> Result<(), ProviderError> {
     // An IPv4-mapped IPv6 address reaches the IPv4 host, so it gets the IPv4 rules.
     let ip = ip.to_canonical();
+    if is_local_nat64(ip) {
+        return Err(ProviderError::UrlNotAllowed(format!(
+            "destination {ip} is a local NAT64 address, whose IPv4 host cannot be checked"
+        )));
+    }
     // DNS64 gives public IPv4-only hosts such addresses too, so the IPv4 host inside decides.
     if let IpAddr::V6(v6) = ip
         && let Some(v4) = translated_ipv4(v6)
@@ -152,10 +157,9 @@ pub fn validate_destination_ip(
                 || ip.is_unicast_link_local()
                 || ip.is_unspecified()
                 || ip.segments()[0..2] == [0x2001, 0x0db8]
-                // Teredo tunnels, site-local addresses and NAT64 prefixes local to one network.
+                // Teredo tunnels and site-local addresses.
                 || ip.segments()[0..2] == [0x2001, 0]
                 || ip.segments()[0] & 0xffc0 == 0xfec0
-                || ip.segments()[0..3] == [0x64, 0xff9b, 1]
         }
     };
     if blocked {
@@ -166,12 +170,16 @@ pub fn validate_destination_ip(
     Ok(())
 }
 
+// RFC 8215: each network decides where in 64:ff9b:1::/48 the IPv4 address goes, if anywhere, so
+// the host may be a metadata service even when private networks are allowed.
+fn is_local_nat64(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(ip) if ip.segments()[0..3] == [0x64, 0xff9b, 1])
+}
+
 // The IPv4 host that NAT64, 6to4 or a deprecated IPv4-compatible address leads to.
 fn translated_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     let (high, low) = match ip.segments() {
-        [0x64, 0xff9b, 0, 0, 0, 0, high, low] | [0x64, 0xff9b, 1, _, _, _, high, low] => {
-            (high, low)
-        }
+        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => (high, low),
         [0x2002, high, low, ..] => (high, low),
         [0, 0, 0, 0, 0, 0, high, low] if !ip.is_loopback() => (high, low),
         _ => return None,
@@ -286,7 +294,9 @@ mod tests {
         let check = |ip: &str, private| validate_destination_ip(ip.parse().unwrap(), private);
         for metadata in [
             "64:ff9b::169.254.169.254",
-            "64:ff9b:1::169.254.169.254",
+            // Local NAT64: the IPv4 address can be anywhere, so not even a public one is trusted.
+            "64:ff9b:1::808:808",
+            "64:ff9b:1:a9fe:a9:fe00::",
             "2002:a9fe:a9fe::1",
             "::169.254.169.254",
         ] {
@@ -295,7 +305,6 @@ mod tests {
         for private in [
             "64:ff9b::10.0.0.1",
             "64:ff9b::127.0.0.1",
-            "64:ff9b:1::8.8.8.8",
             "2002:a00:1::1",
             "::10.0.0.1",
             "2001:0:1::1",
