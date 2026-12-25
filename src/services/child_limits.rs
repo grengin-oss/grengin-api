@@ -29,10 +29,20 @@ impl ChildLimits {
             (libc::RLIMIT_NOFILE, self.open_files),
             (libc::RLIMIT_CORE, 0),
         ] {
+            let mut current = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: getrlimit only writes the struct passed by reference.
+            if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Raising a hard limit the host already lowered is refused, so its limit is kept.
             // At the hard CPU limit the kernel sends SIGKILL; the soft one's SIGXCPU says why it ended.
+            let hard = value + libc::rlim_t::from(resource == libc::RLIMIT_CPU);
             let limit = libc::rlimit {
-                rlim_cur: value,
-                rlim_max: value + libc::rlim_t::from(resource == libc::RLIMIT_CPU),
+                rlim_cur: value.min(current.rlim_max),
+                rlim_max: hard.min(current.rlim_max),
             };
             // SAFETY: setrlimit only reads the struct passed by reference.
             if unsafe { libc::setrlimit(resource, &limit) } != 0 {
@@ -75,6 +85,33 @@ fn concurrent_children(memory: Option<u64>, per_child: u64, max: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stricter_host_limit_is_kept() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "ulimit -Ht; ulimit -St; ulimit -Hn"]);
+        // SAFETY: setrlimit is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                let strict = libc::rlimit {
+                    rlim_cur: 20,
+                    rlim_max: 20,
+                };
+                match libc::setrlimit(libc::RLIMIT_CPU, &strict) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        ChildLimits {
+            address_space_bytes: 1024 * 1024 * 1024,
+            cpu_seconds: 35,
+            open_files: 16,
+        }
+        .apply_to(&mut command);
+        let output = command.output().await.expect("the child starts");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "20\n20\n16\n");
+    }
 
     #[test]
     fn children_share_the_memory_of_the_instance() {
