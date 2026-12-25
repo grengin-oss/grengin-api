@@ -534,7 +534,8 @@ pub fn sanitize_file_name(name: &str) -> Option<String> {
     while !cleaned.is_char_boundary(cut) {
         cut -= 1;
     }
-    Some(cleaned[..cut].to_owned())
+    // The parent runs this again on the result, so a cut must not leave a trailing space.
+    Some(cleaned[..cut].trim_end().to_owned())
 }
 
 pub fn mime_for(name: &str) -> &'static str {
@@ -692,6 +693,12 @@ mod tests {
         assert_eq!(
             sanitize_file_name(&"a".repeat(300)).map(|s| s.len()),
             Some(120)
+        );
+        let cut_at_a_space = sanitize_file_name(&format!("{} b", "a".repeat(119))).unwrap();
+        assert_eq!(cut_at_a_space, "a".repeat(119));
+        assert_eq!(
+            sanitize_file_name(&cut_at_a_space).as_deref(),
+            Some(cut_at_a_space.as_str())
         );
     }
 

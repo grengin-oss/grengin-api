@@ -2,36 +2,66 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    ffi::OsStr,
     io::{Read, Write},
     process::{ExitStatus, Stdio},
-    sync::OnceLock,
     time::Duration,
 };
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::Semaphore,
 };
 
-use crate::services::child_limits::{ChildLimits, child_permits};
+use crate::services::{
+    child_limits::{ChildLimits, ChildSlot, ChildSlots},
+    spreadsheet_text::spreadsheet_text,
+};
 
-const CHILD_FLAG: &str = "--extract-pdf-text";
-const BEGIN: &[u8] = b"\x01PDF-TEXT-BEGIN\n";
-const END: &[u8] = b"\n\x01PDF-TEXT-END\n";
+const BEGIN: &[u8] = b"\x01DOCUMENT-TEXT-BEGIN\n";
+const END: &[u8] = b"\n\x01DOCUMENT-TEXT-END\n";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
-// A compressed page can unpack to gigabytes. Valid files up to the upload limit parse in 256 MiB.
+// A compressed page or sheet can unpack to gigabytes. Valid files up to the default upload limit
+// parse in under 270 MiB.
 const MAX_CHILD_MEMORY: u64 = 384 * 1024 * 1024;
-const MAX_CONCURRENT_CHILDREN: u64 = 4;
+static SLOTS: ChildSlots = ChildSlots::new(4);
 const CHILD_LIMITS: ChildLimits = ChildLimits {
     address_space_bytes: MAX_CHILD_MEMORY,
     cpu_seconds: TIMEOUT.as_secs(),
     open_files: 16,
 };
 
+#[derive(Clone, Copy, Debug)]
+pub enum DocumentKind {
+    Pdf,
+    Spreadsheet,
+}
+
+impl DocumentKind {
+    const ALL: [Self; 2] = [Self::Pdf, Self::Spreadsheet];
+
+    fn child_flag(self) -> &'static str {
+        match self {
+            Self::Pdf => "--extract-pdf-text",
+            Self::Spreadsheet => "--extract-spreadsheet-text",
+        }
+    }
+
+    fn from_child_flag(flag: &OsStr) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| flag == kind.child_flag())
+    }
+
+    fn text(self, bytes: &[u8]) -> Option<String> {
+        match self {
+            Self::Pdf => pdf_extract::extract_text_from_mem(bytes).ok(),
+            Self::Spreadsheet => spreadsheet_text(bytes).ok(),
+        }
+    }
+}
+
 #[derive(Debug)]
-pub enum PdfTextFailure {
+pub enum DocumentTextFailure {
     Io(std::io::Error),
     TimedOut,
     TooLarge,
@@ -39,20 +69,19 @@ pub enum PdfTextFailure {
     Unframed,
 }
 
-pub fn is_child_invocation() -> bool {
-    std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == CHILD_FLAG)
+pub fn requested_child() -> Option<DocumentKind> {
+    DocumentKind::from_child_flag(&std::env::args_os().nth(1)?)
 }
 
 // pdf-extract recurses through page parents and form XObjects without cycle checks, so a crafted
 // file overflows the stack and aborts the process; that can't be caught, so it only runs here.
-pub fn child_main() -> ! {
+// calamine lays a sheet out as a full grid, so two far-apart cells in a 1 KB file take gigabytes.
+pub fn child_main(kind: DocumentKind) -> ! {
     let mut bytes = Vec::new();
     if std::io::stdin().read_to_end(&mut bytes).is_err() {
         std::process::exit(2);
     }
-    let Ok(text) = pdf_extract::extract_text_from_mem(&bytes) else {
+    let Some(text) = kind.text(&bytes) else {
         std::process::exit(3);
     };
     let mut out = std::io::stdout().lock();
@@ -64,23 +93,23 @@ pub fn child_main() -> ! {
     std::process::exit(if written.is_ok() { 0 } else { 2 })
 }
 
-fn permits() -> &'static Semaphore {
-    static PERMITS: OnceLock<Semaphore> = OnceLock::new();
-    PERMITS.get_or_init(|| child_permits(MAX_CHILD_MEMORY, MAX_CONCURRENT_CHILDREN))
+// Taken before the file is loaded, so that waiting files take no memory.
+pub async fn slot() -> ChildSlot<'static> {
+    SLOTS.acquire().await
 }
 
-pub async fn extract(bytes: &[u8]) -> Result<String, PdfTextFailure> {
-    let program = std::env::current_exe().map_err(PdfTextFailure::Io)?;
+pub async fn extract(
+    kind: DocumentKind,
+    bytes: &[u8],
+    _slot: &ChildSlot<'_>,
+) -> Result<String, DocumentTextFailure> {
+    let program = std::env::current_exe().map_err(DocumentTextFailure::Io)?;
     let mut command = Command::new(program);
-    command.arg(CHILD_FLAG).env_clear();
+    command.arg(kind.child_flag()).env_clear();
     run(command, bytes).await
 }
 
-async fn run(mut command: Command, bytes: &[u8]) -> Result<String, PdfTextFailure> {
-    let _permit = permits()
-        .acquire()
-        .await
-        .map_err(|e| PdfTextFailure::Io(std::io::Error::other(e)))?;
+async fn run(mut command: Command, bytes: &[u8]) -> Result<String, DocumentTextFailure> {
     CHILD_LIMITS.apply_to(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
@@ -88,9 +117,9 @@ async fn run(mut command: Command, bytes: &[u8]) -> Result<String, PdfTextFailur
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(PdfTextFailure::Io)?;
+        .map_err(DocumentTextFailure::Io)?;
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        return Err(PdfTextFailure::Io(std::io::Error::other(
+        return Err(DocumentTextFailure::Io(std::io::Error::other(
             "child pipes missing",
         )));
     };
@@ -103,23 +132,23 @@ async fn run(mut command: Command, bytes: &[u8]) -> Result<String, PdfTextFailur
         let mut limited = stdout.take(MAX_OUTPUT_BYTES);
         let read = limited.read_to_end(&mut output);
         let ((), read) = tokio::join!(write, read);
-        read.map_err(PdfTextFailure::Io)?;
+        read.map_err(DocumentTextFailure::Io)?;
         if output.len() as u64 >= MAX_OUTPUT_BYTES {
-            return Err(PdfTextFailure::TooLarge);
+            return Err(DocumentTextFailure::TooLarge);
         }
-        let status = child.wait().await.map_err(PdfTextFailure::Io)?;
+        let status = child.wait().await.map_err(DocumentTextFailure::Io)?;
         Ok((status, output))
     };
     let (status, output) = tokio::time::timeout(TIMEOUT, exchange)
         .await
-        .map_err(|_| PdfTextFailure::TimedOut)??;
+        .map_err(|_| DocumentTextFailure::TimedOut)??;
     if !status.success() {
-        return Err(PdfTextFailure::Exited(status));
+        return Err(DocumentTextFailure::Exited(status));
     }
-    framed_text(&output).ok_or(PdfTextFailure::Unframed)
+    framed_text(output).ok_or(DocumentTextFailure::Unframed)
 }
 
-fn framed_text(output: &[u8]) -> Option<String> {
+fn framed_text(mut output: Vec<u8>) -> Option<String> {
     let start = output
         .windows(BEGIN.len())
         .position(|window| window == BEGIN)?
@@ -127,18 +156,27 @@ fn framed_text(output: &[u8]) -> Option<String> {
     let end = output
         .windows(END.len())
         .rposition(|window| window == END)?;
-    (end >= start).then(|| String::from_utf8_lossy(&output[start..end]).into_owned())
+    if end < start {
+        return None;
+    }
+    // Cut in place: the text can be tens of megabytes.
+    output.truncate(end);
+    output.drain(..start);
+    Some(
+        String::from_utf8(output)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+    )
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     use flate2::{Compression, write::ZlibEncoder};
 
     use super::*;
 
-    const CHILD_ENV: &str = "GRENGIN_PDF_TEXT_TEST_CHILD";
+    const CHILD_ENV: &str = "GRENGIN_DOCUMENT_TEXT_TEST_CHILD";
     const PAGE: &str =
         "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>";
     const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
@@ -146,24 +184,42 @@ mod tests {
     #[test]
     #[ignore = "entry point of the child process the tests below start"]
     fn child_entry() {
-        if std::env::var_os(CHILD_ENV).is_some() {
-            child_main();
+        if let Some(kind) =
+            std::env::var_os(CHILD_ENV).and_then(|flag| DocumentKind::from_child_flag(&flag))
+        {
+            child_main(kind);
         }
     }
 
-    fn test_command() -> Command {
+    fn test_command(kind: DocumentKind) -> Command {
         let mut command = Command::new(std::env::current_exe().expect("test binary"));
         command
             .args([
-                "services::pdf_text::tests::child_entry",
+                "services::document_text::tests::child_entry",
                 "--exact",
                 "--ignored",
                 "--nocapture",
                 "--test-threads=1",
             ])
             .env_clear()
-            .env(CHILD_ENV, "1");
+            .env(CHILD_ENV, kind.child_flag());
         command
+    }
+
+    pub(crate) async fn read_in_child(
+        kind: DocumentKind,
+        bytes: &[u8],
+    ) -> Result<String, DocumentTextFailure> {
+        run(test_command(kind), bytes).await
+    }
+
+    #[test]
+    fn only_the_reader_flags_start_a_reader() {
+        for kind in DocumentKind::ALL {
+            let found = DocumentKind::from_child_flag(kind.child_flag().as_ref());
+            assert_eq!(found.map(DocumentKind::child_flag), Some(kind.child_flag()));
+        }
+        assert!(DocumentKind::from_child_flag("--help".as_ref()).is_none());
     }
 
     fn stream(content: &str, dictionary: &str) -> String {
@@ -215,7 +271,9 @@ mod tests {
             PAGE,
             &[],
         );
-        let text = run(test_command(), &file).await.expect("text");
+        let text = run(test_command(DocumentKind::Pdf), &file)
+            .await
+            .expect("text");
         assert!(text.contains("Hello world"), "{text:?}");
     }
 
@@ -226,8 +284,13 @@ mod tests {
             PAGE,
             &[],
         );
-        let failure = run(test_command(), &file).await.expect_err("refused");
-        assert!(matches!(failure, PdfTextFailure::Exited(_)), "{failure:?}");
+        let failure = run(test_command(DocumentKind::Pdf), &file)
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(failure, DocumentTextFailure::Exited(_)),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]
@@ -245,17 +308,25 @@ mod tests {
             FONT.to_string(),
         ];
         objects.push(form);
-        let failure = run(test_command(), &pdf(&objects))
+        let failure = run(test_command(DocumentKind::Pdf), &pdf(&objects))
             .await
             .expect_err("refused");
-        assert!(matches!(failure, PdfTextFailure::Exited(_)), "{failure:?}");
+        assert!(
+            matches!(failure, DocumentTextFailure::Exited(_)),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]
     async fn a_page_without_a_media_box_only_ends_the_child() {
         let file = one_page("<< /Type /Pages /Kids [3 0 R] /Count 1 >>", PAGE, &[]);
-        let failure = run(test_command(), &file).await.expect_err("refused");
-        assert!(matches!(failure, PdfTextFailure::Exited(_)), "{failure:?}");
+        let failure = run(test_command(DocumentKind::Pdf), &file)
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(failure, DocumentTextFailure::Exited(_)),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]
@@ -287,8 +358,10 @@ mod tests {
             file.extend_from_slice(b"\nendobj\n");
         }
         finish_pdf(&mut file, &offsets);
-        let failure = run(test_command(), &file).await.expect_err("refused");
-        let PdfTextFailure::Exited(status) = failure else {
+        let failure = run(test_command(DocumentKind::Pdf), &file)
+            .await
+            .expect_err("refused");
+        let DocumentTextFailure::Exited(status) = failure else {
             panic!("{failure:?}");
         };
         // A refused allocation aborts; without the cap the page is read to its end.
@@ -297,10 +370,13 @@ mod tests {
 
     #[tokio::test]
     async fn bytes_that_are_not_a_pdf_are_refused() {
-        let failure = run(test_command(), b"not a pdf")
+        let failure = run(test_command(DocumentKind::Pdf), b"not a pdf")
             .await
             .expect_err("refused");
-        assert!(matches!(failure, PdfTextFailure::Exited(_)), "{failure:?}");
+        assert!(
+            matches!(failure, DocumentTextFailure::Exited(_)),
+            "{failure:?}"
+        );
     }
 
     #[test]
@@ -310,13 +386,13 @@ mod tests {
         output.extend_from_slice(b"page text");
         output.extend_from_slice(END);
         output.extend_from_slice(b"test result: ok\n");
-        assert_eq!(framed_text(&output).as_deref(), Some("page text"));
+        assert_eq!(framed_text(output).as_deref(), Some("page text"));
 
         let mut empty = BEGIN.to_vec();
         empty.extend_from_slice(END);
-        assert_eq!(framed_text(&empty).as_deref(), Some(""));
+        assert_eq!(framed_text(empty).as_deref(), Some(""));
 
-        assert_eq!(framed_text(BEGIN), None);
-        assert_eq!(framed_text(b"page text"), None);
+        assert_eq!(framed_text(BEGIN.to_vec()), None);
+        assert_eq!(framed_text(b"page text".to_vec()), None);
     }
 }

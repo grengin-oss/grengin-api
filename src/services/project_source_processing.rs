@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
+use std::time::Duration;
+
 use base64::prelude::*;
 use chrono::Utc;
 use sea_orm::{
@@ -20,9 +22,11 @@ use crate::{
         projects,
     },
     services::{
+        child_limits::ChildSlot,
+        document_text::{self, DocumentKind},
         file_storage::{FileWrite, StorageCategory, store_file_bytes},
         llm_usage_gate::{TokenCounts, UsagePurpose, UsageSubject, authorize_usage},
-        pdf_text,
+        memory_budget::{self, Reservation},
         provider_chat::{generate_provider_response, provider_error_class},
         provider_resolver::resolve_provider,
         rag::{format_pgvector, generate_embeddings},
@@ -76,23 +80,25 @@ pub fn chunk_text(text: &str) -> Vec<String> {
     const CHUNK_SIZE: usize = 1200;
     const OVERLAP: usize = 150;
 
-    if text.is_empty() {
-        return vec![];
-    }
-    let chars: Vec<char> = text.chars().collect();
+    // Walked by byte position: a list of every char would take four times the text's memory.
+    let after = |start: usize, chars: usize| {
+        text[start..]
+            .char_indices()
+            .nth(chars)
+            .map_or(text.len(), |(offset, _)| start + offset)
+    };
     let mut chunks = Vec::new();
     let mut start = 0;
-    while start < chars.len() {
-        let end = (start + CHUNK_SIZE).min(chars.len());
-        let chunk: String = chars[start..end].iter().collect();
-        let chunk = chunk.trim().to_string();
+    while start < text.len() {
+        let end = after(start, CHUNK_SIZE);
+        let chunk = text[start..end].trim();
         if !chunk.is_empty() {
-            chunks.push(chunk);
+            chunks.push(chunk.to_string());
         }
-        if end == chars.len() {
+        if end == text.len() {
             break;
         }
-        start = end.saturating_sub(OVERLAP);
+        start = after(start, CHUNK_SIZE - OVERLAP);
     }
     chunks
 }
@@ -117,61 +123,66 @@ fn extract_csv_text(bytes: &[u8]) -> String {
     lines.join("\n")
 }
 
-fn extract_spreadsheet_text(bytes: &[u8]) -> Result<String, String> {
-    use calamine::{Data, Reader, open_workbook_auto_from_rs};
-    use std::io::Cursor;
+// A file sent to a model exists as bytes, base64 and a request body.
+const COPIES_OF_A_FILE: u64 = 4;
+const QUEUE_LIMIT: Duration = Duration::from_secs(60);
 
-    let cursor = Cursor::new(bytes);
-    let mut workbook = open_workbook_auto_from_rs(cursor).map_err(|e| e.to_string())?;
-    let sheet_names = workbook.sheet_names().to_vec();
-    let mut all_text = Vec::new();
-
-    for name in &sheet_names {
-        let Ok(range) = workbook.worksheet_range(name) else {
-            continue;
-        };
-        let mut sheet_lines = Vec::new();
-        for row in range.rows() {
-            let cells: Vec<String> = row
-                .iter()
-                .map(|c| match c {
-                    Data::Empty => String::new(),
-                    other => other.to_string(),
-                })
-                .collect();
-            let line = cells.join("\t");
-            if !line.trim().is_empty() {
-                sheet_lines.push(line);
-            }
-        }
-        if !sheet_lines.is_empty() {
-            all_text.push(format!("# {name}\n{}", sheet_lines.join("\n")));
-        }
-    }
-
-    Ok(all_text.join("\n\n"))
+struct Admission {
+    _contents: Reservation<'static>,
+    reader: Option<ChildSlot<'static>>,
 }
 
-async fn extract_pdf_text(bytes: &[u8]) -> Option<String> {
-    match pdf_text::extract(bytes).await {
-        Ok(text) => {
-            let trimmed = text.trim().to_string();
-            // Below 50 chars is likely a scan-only PDF with no extractable text
-            if trimmed.len() >= 50 {
-                Some(trimmed)
-            } else {
-                None
-            }
+// Files wait here, before they are loaded, so a queue of them takes no memory.
+async fn admit(file: &files::Model) -> Result<Admission, SourceFailure> {
+    let bytes = u64::try_from(file.size).unwrap_or_default();
+    let admitted = async {
+        let contents = memory_budget::file_contents()
+            .reserve(bytes.saturating_mul(COPIES_OF_A_FILE))
+            .await;
+        let reader = match may_be_document(&file.content_type) {
+            true => Some(document_text::slot().await),
+            false => None,
+        };
+        Admission {
+            _contents: contents,
+            reader,
         }
-        Err(failure) => {
-            eprintln!("pdf text extraction failed: {failure:?}");
-            None
-        }
+    };
+    tokio::time::timeout(QUEUE_LIMIT, admitted)
+        .await
+        .map_err(|_| SourceFailure::Busy)
+}
+
+fn document_kind(mime: &str) -> Option<DocumentKind> {
+    match mime {
+        "application/pdf" => Some(DocumentKind::Pdf),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.ms-excel"
+        | "application/vnd.ms-excel.sheet.macroEnabled.12"
+        | "application/vnd.oasis.opendocument.spreadsheet" => Some(DocumentKind::Spreadsheet),
+        _ => None,
     }
+}
+
+fn is_undeclared(mime: &str) -> bool {
+    mime.is_empty() || mime == "application/octet-stream"
+}
+
+// An undeclared type is only known once the file is loaded.
+fn may_be_document(declared: &str) -> bool {
+    is_undeclared(declared) || document_kind(declared).is_some()
+}
+
+async fn read_document(kind: DocumentKind, bytes: &[u8], reader: &ChildSlot<'_>) -> Option<String> {
+    document_text::extract(kind, bytes, reader)
+        .await
+        .map(|text| text.trim().to_string())
+        .inspect_err(|failure| eprintln!("{kind:?} text extraction failed: {failure:?}"))
+        .ok()
 }
 
 fn effective_mime(bytes: &[u8], declared: &str) -> String {
-    if declared == "application/octet-stream" || declared.is_empty() {
+    if is_undeclared(declared) {
         if let Some(m) = crate::utils::mime::detect_mime(bytes) {
             return m.to_string();
         }
@@ -212,6 +223,7 @@ async fn extract_text_via_llm(
     )
     .await?;
     let data = BASE64_STANDARD.encode(&bytes);
+    drop(bytes);
     let prompt_text = if content_type.starts_with("image/") {
         "Describe the content of this image in detail. If it contains text, extract all the text verbatim. If it's a diagram or chart, describe what it shows."
     } else {
@@ -288,26 +300,30 @@ async fn extract_text_from_file(
     user_id: Uuid,
     bytes: Vec<u8>,
     content_type: &str,
+    reader: &mut Option<ChildSlot<'static>>,
 ) -> Result<String, AppError> {
     let mime = effective_mime(&bytes, content_type);
+    if let (Some(kind), Some(slot)) = (document_kind(&mime), reader.as_ref()) {
+        let text = read_document(kind, &bytes, slot).await;
+        return match kind {
+            DocumentKind::Spreadsheet => Ok(text.unwrap_or_default()),
+            // Below 50 chars is likely a scan-only PDF with no extractable text
+            DocumentKind::Pdf => match text.filter(|text| text.len() >= 50) {
+                Some(text) => Ok(text),
+                None => {
+                    // The model can take minutes; other files and code runs use the slot meanwhile.
+                    *reader = None;
+                    extract_text_via_llm(app_state, user_id, bytes, &mime).await
+                }
+            },
+        };
+    }
     let text = match mime.as_str() {
         "text/html" | "application/xhtml+xml" => extract_html_text(&bytes),
         "text/plain" | "text/markdown" | "text/x-markdown" => {
             String::from_utf8_lossy(&bytes).to_string()
         }
         "text/csv" | "application/csv" => extract_csv_text(&bytes),
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        | "application/vnd.ms-excel"
-        | "application/vnd.ms-excel.sheet.macroEnabled.12"
-        | "application/vnd.oasis.opendocument.spreadsheet" => extract_spreadsheet_text(&bytes)
-            .unwrap_or_else(|e| {
-                eprintln!("spreadsheet extraction failed: {e}");
-                String::new()
-            }),
-        "application/pdf" => match extract_pdf_text(&bytes).await {
-            Some(text) => text,
-            None => extract_text_via_llm(app_state, user_id, bytes, "application/pdf").await?,
-        },
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
         | "application/msword"
@@ -557,6 +573,7 @@ pub(crate) async fn embed_pending_project_sources(app_state: &SharedState) {
 enum SourceFailure {
     NoText,
     Deleted,
+    Busy,
     Failed(AppError),
 }
 
@@ -565,6 +582,9 @@ impl SourceFailure {
         match self {
             Self::NoText => "No text could be read from this file.".to_string(),
             Self::Deleted => "This file was deleted.".to_string(),
+            Self::Busy => {
+                "The server is reading too many files right now. Try again in a moment.".to_string()
+            }
             Self::Failed(error) => format!("{error:?}"),
         }
     }
@@ -574,6 +594,18 @@ impl From<AppError> for SourceFailure {
     fn from(error: AppError) -> Self {
         Self::Failed(error)
     }
+}
+
+async fn uploaded_file(
+    db: &DatabaseConnection,
+    file_id: Uuid,
+) -> Result<files::Model, SourceFailure> {
+    files::Entity::find_by_id(file_id)
+        .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
+        .one(db)
+        .await
+        .map_err(|_| AppError::DbTimeout)?
+        .ok_or(SourceFailure::Deleted)
 }
 
 pub async fn process_project_source(
@@ -595,25 +627,29 @@ pub async fn process_project_source(
     }
 
     let result: Result<(), SourceFailure> = async {
-        let file = files::Entity::find_by_id(file_id)
-            .filter(files::Column::Status.eq(FileUploadStatus::Uploaded))
-            .one(db)
-            .await
-            .map_err(|_| AppError::DbTimeout)?
-            .ok_or(SourceFailure::Deleted)?;
-
+        let mut admission = admit(&uploaded_file(db, file_id).await?).await?;
+        // Read again: it can be deleted while it waits.
+        let file = uploaded_file(db, file_id).await?;
         let bytes = crate::services::file_storage::read_model_bytes(
             &app_state.settings.file_storage_root,
             &file,
         )
         .await?;
-        let text = extract_text_from_file(&app_state, user_id, bytes, &file.content_type).await?;
-
+        let text = extract_text_from_file(
+            &app_state,
+            user_id,
+            bytes,
+            &file.content_type,
+            &mut admission.reader,
+        )
+        .await?;
         let chunks = chunk_text(&text);
         if chunks.is_empty() {
             return Err(SourceFailure::NoText);
         }
-        if store_chunks(db, source_id, project_id, file_id, &chunks).await? {
+        let stored = store_chunks(db, source_id, project_id, file_id, &chunks).await?;
+        drop((text, chunks, admission));
+        if stored {
             embed_source_chunks(&app_state, user_id, source_id).await;
         }
         Ok(())
@@ -714,62 +750,34 @@ pub async fn write_artifact_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Write};
-    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-    const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-    const DOC: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-
-    fn xlsx(sheet_name: &str, sheet_data: &str) -> Vec<u8> {
-        let parts = [
-            (
-                "[Content_Types].xml",
-                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_string(),
-            ),
-            (
-                "_rels/.rels",
-                format!(r#"<Relationships xmlns="{RELS}"><Relationship Id="rId1" Type="{DOC}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
-            ),
-            (
-                "xl/workbook.xml",
-                format!(r#"<workbook xmlns="{MAIN}" xmlns:r="{DOC}"><sheets><sheet name="{sheet_name}" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
-            ),
-            (
-                "xl/_rels/workbook.xml.rels",
-                format!(r#"<Relationships xmlns="{RELS}"><Relationship Id="rId1" Type="{DOC}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
-            ),
-            (
-                "xl/worksheets/sheet1.xml",
-                format!(r#"<worksheet xmlns="{MAIN}"><sheetData>{sheet_data}</sheetData></worksheet>"#),
-            ),
-        ];
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        for (name, body) in parts {
-            writer.start_file(name, options).unwrap();
-            writer.write_all(body.as_bytes()).unwrap();
+    #[test]
+    fn only_files_that_may_need_the_reader_wait_for_it() {
+        for declared in [
+            "",
+            "application/octet-stream",
+            "application/pdf",
+            "application/vnd.ms-excel",
+        ] {
+            assert!(may_be_document(declared), "{declared}");
         }
-        writer.finish().unwrap().into_inner()
+        for declared in ["text/csv", "image/png", "application/msword"] {
+            assert!(!may_be_document(declared), "{declared}");
+        }
     }
 
     #[test]
-    fn spreadsheet_text_keeps_sheet_names_and_cells() {
-        let bytes = xlsx(
-            "Budget",
-            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Cost</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Laptop</t></is></c><c r="B2"><v>1200</v></c></row>"#,
-        );
-        assert_eq!(
-            extract_spreadsheet_text(&bytes).unwrap(),
-            "# Budget\nItem\tCost\nLaptop\t1200"
-        );
-    }
-
-    // Basic error handling only: it passes on calamine 0.38 too, so it does not reproduce RUSTSEC-2026-0628.
-    #[test]
-    fn a_malformed_legacy_workbook_is_an_error() {
-        let mut bytes = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-        bytes.resize(4096, 0xFF);
-        assert!(extract_spreadsheet_text(&bytes).is_err());
+    fn chunks_overlap_and_never_split_a_character() {
+        let text: String = (0..3000)
+            .map(|n| if n % 3 == 0 { 'é' } else { 'a' })
+            .collect();
+        let chars: Vec<char> = text.chars().collect();
+        let expected: Vec<String> = [(0, 1200), (1050, 2250), (2100, 3000)]
+            .map(|(start, end)| chars[start..end].iter().collect())
+            .to_vec();
+        assert_eq!(chunk_text(&text), expected);
+        assert_eq!(chunk_text(&"a".repeat(1200)).len(), 1);
+        assert_eq!(chunk_text("  \n "), Vec::<String>::new());
+        assert_eq!(chunk_text(""), Vec::<String>::new());
     }
 }

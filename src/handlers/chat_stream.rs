@@ -2882,7 +2882,9 @@ pub async fn handle_chat_stream(
                            None => metadata,
                        }));
                        new_llm_message.updated_at = Set(Utc::now());
-                       let _ = save_reply(&app_state.database, claims.user_id, &new_llm_message).await;
+                       if let Err(error) = save_reply(&app_state.database, claims.user_id, &new_llm_message).await {
+                           eprintln!("assistant message artifact list save error: {error}");
+                       }
                    }
                }
                let finished_event = ChatStream {

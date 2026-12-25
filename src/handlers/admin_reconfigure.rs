@@ -314,7 +314,7 @@ pub async fn update_binaries(
             StatusCode::OK,
             Json(BinariesUpdateResponse {
                 success: false,
-                message: "Invalid version. Allowed chars: [A-Za-z0-9._-] and no '/'".to_string(),
+                message: "Invalid version. Allowed chars: [A-Za-z0-9._-], not starting with '.' or '-' and without '..'".to_string(),
                 version: request.version.unwrap_or_default(),
                 release_base_url: reconfigure::requested_release_base_url(
                     request.release_base_url.as_deref(),
@@ -350,6 +350,36 @@ pub async fn update_binaries(
             }),
         ));
     };
+
+    let api_service_name = request
+        .api_service_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    if api_service_name
+        .as_deref()
+        .is_some_and(|name| !reconfigure::valid_service_name(name))
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(BinariesUpdateResponse {
+                success: false,
+                message: "Invalid api_service_name. Allowed chars: [A-Za-z0-9@._-], starting with a letter or digit".to_string(),
+                version,
+                release_base_url: reconfigure::requested_release_base_url(
+                    request.release_base_url.as_deref(),
+                ),
+                arch,
+                update_installer: request.update_installer.unwrap_or(false),
+                update_api: request.update_api.unwrap_or(true),
+                update_webapp: request.update_webapp.unwrap_or(true),
+                verify_checksums: request.verify_checksums.unwrap_or(true),
+                script_path,
+                output: vec![],
+            }),
+        ));
+    }
 
     let update_installer = request.update_installer.unwrap_or(false);
     let update_api = request.update_api.unwrap_or(true);
@@ -436,12 +466,7 @@ pub async fn update_binaries(
         update_installer,
         update_api,
         update_webapp,
-        api_service_name: request
-            .api_service_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
+        api_service_name,
     }
     .script_args();
 

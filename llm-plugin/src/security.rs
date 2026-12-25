@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
@@ -111,6 +111,17 @@ pub fn validate_destination_ip(
 ) -> Result<(), ProviderError> {
     // An IPv4-mapped IPv6 address reaches the IPv4 host, so it gets the IPv4 rules.
     let ip = ip.to_canonical();
+    if is_local_nat64(ip) {
+        return Err(ProviderError::UrlNotAllowed(format!(
+            "destination {ip} is a local NAT64 address, whose IPv4 host cannot be checked"
+        )));
+    }
+    // DNS64 gives public IPv4-only hosts such addresses too, so the IPv4 host inside decides.
+    if let IpAddr::V6(v6) = ip
+        && let Some(v4) = translated_ipv4(v6)
+    {
+        validate_destination_ip(v4.into(), allow_private_network)?;
+    }
     if ip.is_unspecified() || ip.is_multicast() {
         return Err(ProviderError::UrlNotAllowed(format!(
             "destination address {ip} is not routable"
@@ -146,6 +157,9 @@ pub fn validate_destination_ip(
                 || ip.is_unicast_link_local()
                 || ip.is_unspecified()
                 || ip.segments()[0..2] == [0x2001, 0x0db8]
+                // Teredo tunnels and site-local addresses.
+                || ip.segments()[0..2] == [0x2001, 0]
+                || ip.segments()[0] & 0xffc0 == 0xfec0
         }
     };
     if blocked {
@@ -154,6 +168,23 @@ pub fn validate_destination_ip(
         )));
     }
     Ok(())
+}
+
+// RFC 8215: each network decides where in 64:ff9b:1::/48 the IPv4 address goes, if anywhere, so
+// the host may be a metadata service even when private networks are allowed.
+fn is_local_nat64(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(ip) if ip.segments()[0..3] == [0x64, 0xff9b, 1])
+}
+
+// The IPv4 host that NAT64, 6to4 or a deprecated IPv4-compatible address leads to.
+fn translated_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let (high, low) = match ip.segments() {
+        [0x64, 0xff9b, 0, 0, 0, 0, high, low] => (high, low),
+        [0x2002, high, low, ..] => (high, low),
+        [0, 0, 0, 0, 0, 0, high, low] if !ip.is_loopback() => (high, low),
+        _ => return None,
+    };
+    Some(Ipv4Addr::from_bits(u32::from(high) << 16 | u32::from(low)))
 }
 
 const AWS_IPV6_METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
@@ -256,6 +287,36 @@ mod tests {
             assert!(validate_destination_ip(private, true).is_ok(), "{private}");
         }
         assert!(validate_destination_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), false).is_ok());
+    }
+
+    #[test]
+    fn translated_addresses_get_the_rules_of_the_ipv4_host() {
+        let check = |ip: &str, private| validate_destination_ip(ip.parse().unwrap(), private);
+        for metadata in [
+            "64:ff9b::169.254.169.254",
+            // Local NAT64: the IPv4 address can be anywhere, so not even a public one is trusted.
+            "64:ff9b:1::808:808",
+            "64:ff9b:1:a9fe:a9:fe00::",
+            "2002:a9fe:a9fe::1",
+            "::169.254.169.254",
+        ] {
+            assert!(check(metadata, true).is_err(), "{metadata}");
+        }
+        for private in [
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "2002:a00:1::1",
+            "::10.0.0.1",
+            "2001:0:1::1",
+            "fec0::1",
+            "::1",
+        ] {
+            assert!(check(private, false).is_err(), "{private}");
+            assert!(check(private, true).is_ok(), "{private}");
+        }
+        for public in ["64:ff9b::8.8.8.8", "2002:808:808::1", "2606:4700::1111"] {
+            assert!(check(public, false).is_ok(), "{public}");
+        }
     }
 
     #[test]

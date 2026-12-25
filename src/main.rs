@@ -20,8 +20,9 @@ pub mod state;
 pub mod utils;
 
 fn main() -> Result<(), Error> {
-    if services::pdf_text::is_child_invocation() {
-        services::pdf_text::child_main();
+    services::memory_budget::return_large_buffers_when_freed();
+    if let Some(kind) = services::document_text::requested_child() {
+        services::document_text::child_main(kind);
     }
     // The code sandbox re-runs this binary as a one-shot child; it must start no runtime or app.
     if std::env::args_os()
