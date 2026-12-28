@@ -50,11 +50,17 @@ fn status_level(health: BudgetHealth) -> BudgetStatusLevel {
     }
 }
 
-// The budget the user's chats are charged to, or None when nothing limits them.
-async fn own_budget(
+struct LimitingBudget {
+    status: DepartmentBudgetStatus,
+    limit: Decimal,
+}
+
+// The budget the user's chats are charged to or, while a used-up budget further up pauses them,
+// that one: it is what has to be raised or reset. None when nothing limits the user.
+async fn limiting_budget(
     db: &DatabaseConnection,
     user_id: Uuid,
-) -> Result<Option<DepartmentBudgetStatus>, AuthError> {
+) -> Result<Option<LimitingBudget>, AuthError> {
     let department_id = users::Entity::find_by_id(user_id)
         .select_only()
         .column(users::Column::DepartmentId)
@@ -66,14 +72,29 @@ async fn own_budget(
     let Some(department_id) = department_id else {
         return Ok(None);
     };
-    let status = read_department_budget_status(db, department_id)
+    let mut status = read_department_budget_status(db, department_id)
         .await
         .map_err(db_error)?;
-    Ok(Some(status).filter(|status| status.allocated > Decimal::ZERO))
+    if status.allocated <= Decimal::ZERO {
+        return Ok(None);
+    }
+    // Shares handed to other teams are neither this team's to spend nor spent by it.
+    let mut limit = (status.allocated - status.distributed).max(Decimal::ZERO);
+    while let Some(above) = status.blocked_by {
+        status = read_department_budget_status(db, above)
+            .await
+            .map_err(db_error)?;
+        limit = status.allocated;
+    }
+    Ok(Some(LimitingBudget { status, limit }))
 }
 
 pub async fn load(db: &DatabaseConnection, user_id: Uuid) -> Result<MyBudgetStatus, AuthError> {
-    let Some(budget) = own_budget(db, user_id).await? else {
+    let Some(LimitingBudget {
+        status: budget,
+        limit,
+    }) = limiting_budget(db, user_id).await?
+    else {
         return Ok(MyBudgetStatus::default());
     };
     let name = departments::Entity::find_by_id(budget.owner)
@@ -84,8 +105,6 @@ pub async fn load(db: &DatabaseConnection, user_id: Uuid) -> Result<MyBudgetStat
         .await
         .map_err(db_error)?
         .ok_or(AuthError::ResourceNotFound)?;
-    // Shares handed to other teams are neither this team's to spend nor spent by it.
-    let limit = (budget.allocated - budget.distributed).max(Decimal::ZERO);
     let spent = (limit - budget.available).max(Decimal::ZERO);
     let health = BudgetHealth::classify(budget.allocated, budget.distributed, budget.available);
     let (period_start, period_end) = period_bounds(&budget.period, Utc::now());
@@ -107,16 +126,16 @@ pub async fn load(db: &DatabaseConnection, user_id: Uuid) -> Result<MyBudgetStat
     })
 }
 
-// Raising the team's own budget doesn't help while one above it is used up, so that one is asked
-// for. Whoever asks first for a given amount tells the people who can change it, once.
+// Whoever asks first for a given amount tells the people who can change it, once.
 pub async fn request_raise(
     state: &SharedState,
     user_id: Uuid,
 ) -> Result<BudgetRaiseRequestResponse, AuthError> {
-    let own = own_budget(&state.database, user_id)
+    let department_id = limiting_budget(&state.database, user_id)
         .await?
-        .ok_or(AuthError::InvalidRequest { field: "budget" })?;
-    let department_id = own.blocked_by.unwrap_or(own.owner);
+        .ok_or(AuthError::InvalidRequest { field: "budget" })?
+        .status
+        .owner;
 
     let txn = state.database.begin().await.map_err(db_error)?;
     let budget = lock_budget(&txn, department_id).await?;

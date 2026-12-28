@@ -279,7 +279,8 @@ async fn a_budget_above_that_pauses_the_team_is_the_one_to_raise() {
     w.spend(w.sales, 10).await;
     assert_amounts(
         &w.meter(w.sales).await,
-        json!({"department_name": "Sales", "limit": 80.0, "status": "on_track", "blocked": true}),
+        json!({"department_name": "Company", "limit": 100.0, "spent": 100.0, "remaining": 0.0,
+               "used_ratio": 1.0, "status": "exhausted", "blocked": true}),
     );
     let result = w.ask().await.expect("request");
     assert_eq!(result["department_id"], json!(w.company));
