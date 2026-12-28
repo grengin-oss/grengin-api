@@ -522,8 +522,8 @@ async fn spend_by_department<C: ConnectionTrait>(
         .collect())
 }
 
-async fn funds_of(
-    db: &DatabaseConnection,
+async fn funds_of<C: ConnectionTrait>(
+    db: &C,
     nodes: &HashMap<Uuid, BudgetNode>,
     id: Uuid,
     now: DateTime<Utc>,
@@ -622,15 +622,15 @@ pub async fn get_department_budget_status(
 }
 
 // The same answer without storing it, for reads that happen far more often than spending.
-pub async fn read_department_budget_status(
-    db: &DatabaseConnection,
+pub async fn read_department_budget_status<C: ConnectionTrait>(
+    db: &C,
     dept_id: Uuid,
 ) -> Result<DepartmentBudgetStatus, sea_orm::DbErr> {
     budget_status(db, dept_id, Decimal::ZERO).await
 }
 
-async fn budget_status(
-    db: &DatabaseConnection,
+async fn budget_status<C: ConnectionTrait>(
+    db: &C,
     dept_id: Uuid,
     pending: Decimal,
 ) -> Result<DepartmentBudgetStatus, sea_orm::DbErr> {

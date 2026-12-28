@@ -180,7 +180,7 @@ pub async fn get_my_usage(
     path = "/me/budget",
     summary = "Get your department budget",
     tag = "me",
-    description = "The budget the caller's chats are charged to, in USD. A department without its own budget shares the nearest one above it, so department_name may be a department above the caller's. limit is what that department keeps after funding other departments, spent + remaining = limit, and used_ratio runs from 0 to 1. status is low when 20% or less is left, as in the budget.low notification. blocked is true when chat refuses new messages. When a used-up budget further up causes that, all fields describe that budget, so its name and period_end say what to wait for, and limit is its full amount. When nothing limits the caller, only configured and blocked are returned, both false.",
+    description = "The budget the caller's chats are charged to, in USD. A department without its own budget shares the nearest one above it, so department_name may be a department above the caller's. limit is what that department keeps after funding other departments, spent + remaining = limit, and used_ratio runs from 0 to 1. status is low when 20% or less is left, as in the budget.low notification. blocked is true when chat refuses new messages. When a used-up budget further up causes that, all fields describe that budget and limit is its full amount. When several used-up budgets do, they describe the one that resets last, so chat can resume at period_end; once that one is raised, the next one is described. When nothing limits the caller, only configured and blocked are returned, both false.",
     responses(
         (status = 200, content_type = "application/json", body = MyBudgetStatus),
         (status = 401, content_type = "application/json", body = Error),
@@ -201,11 +201,12 @@ pub async fn get_my_budget(
     path = "/me/budget/raise-request",
     summary = "Ask for your department budget to be raised",
     tag = "me",
-    description = "Sends a budget.raise_requested notification to everyone who may change the budget that limits the caller. department_id says which budget that is, the same one GET /me/budget reports. Each amount is asked for once per period; after that already_requested is true until the budget is changed. notified is 0 when nobody can change it. Returns 400 when the caller has no budget.",
+    description = "Sends a budget.raise_requested notification to everyone who can save a new amount for the budget that limits the caller, which takes both departments:manage on that department and budget:allocate on the one above it, or organization-wide for a top-level department. department_id says which budget that is, the same one GET /me/budget reports. Each amount is asked for once per period; after that already_requested is true until the budget is changed. When notified is 0 and already_requested is false, nobody can change it and no request was sent. Returns 400 when the caller has no budget and 409 when their team or budget keeps changing during the request; asking again is safe.",
     responses(
         (status = 200, content_type = "application/json", body = BudgetRaiseRequestResponse),
         (status = 400, content_type = "application/json", body = Error),
         (status = 401, content_type = "application/json", body = Error),
+        (status = 409, content_type = "application/json", body = Error),
         (status = 503, content_type = "application/json", body = Error)
     )
 )]

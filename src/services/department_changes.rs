@@ -16,7 +16,7 @@ use crate::{
         budget_allocation::{blocking_budgets_losing_spending, requested_budget_allocation},
         department_access::{
             BudgetSettings, budget_change_requires_allocate, ensure_budget_change_allowed,
-            ensure_reparent_allowed,
+            ensure_budget_save_allowed, ensure_reparent_allowed,
         },
         department_helpers::{
             DepartmentAdminChanges, build_ltree_path, departments_base_select,
@@ -275,7 +275,7 @@ pub async fn check_department_update(
         },
         parent_changed,
     ) {
-        ensure_budget_change_allowed(txn, actor_id, department_id, parent_id).await?;
+        ensure_budget_save_allowed(txn, actor_id, department_id, parent_id).await?;
     }
 
     if (req.parent_id.is_some() || req.budget_allocated.is_some())

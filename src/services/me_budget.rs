@@ -4,8 +4,8 @@
 use chrono::{DateTime, Utc};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -21,14 +21,15 @@ use crate::{
             BudgetHealth, DepartmentBudgetStatus, period_bounds, read_department_budget_status,
             used_ratio,
         },
-        chat_stream_helpers::{DepartmentBudgetGate, budget_status_gate},
-        department_access::budget_allocator_ids,
+        chat_stream_helpers::{DepartmentBudgetGate, budget_status_gate, department_budget_gate},
+        department_access::budget_saver_ids,
         notifications::{NotificationDraft, announce, insert_notifications},
     },
     state::SharedState,
 };
 
 const BUDGET_RAISE_REQUESTED_KIND: &str = "budget.raise_requested";
+const RAISE_REQUEST_ATTEMPTS: usize = 3;
 
 struct RaisableBudget {
     name: String,
@@ -55,11 +56,19 @@ struct LimitingBudget {
     limit: Decimal,
 }
 
-// The budget the user's chats are charged to or, while a used-up budget further up pauses them,
-// that one: it is what has to be raised or reset. None when nothing limits the user.
-async fn limiting_budget(
-    db: &DatabaseConnection,
+impl LimitingBudget {
+    fn resets_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        period_bounds(&self.status.period, now).1
+    }
+}
+
+// The budget the user's chats are charged to or, while used-up budgets pause them, the one that
+// resets last: chat stays paused until then. Of those that reset together it is the topmost.
+// None when nothing limits the user.
+async fn limiting_budget<C: ConnectionTrait>(
+    db: &C,
     user_id: Uuid,
+    now: DateTime<Utc>,
 ) -> Result<Option<LimitingBudget>, AuthError> {
     let department_id = users::Entity::find_by_id(user_id)
         .select_only()
@@ -72,28 +81,44 @@ async fn limiting_budget(
     let Some(department_id) = department_id else {
         return Ok(None);
     };
-    let mut status = read_department_budget_status(db, department_id)
+    let own = read_department_budget_status(db, department_id)
         .await
         .map_err(db_error)?;
-    if status.allocated <= Decimal::ZERO {
+    if own.allocated <= Decimal::ZERO {
         return Ok(None);
     }
-    // Shares handed to other teams are neither this team's to spend nor spent by it.
-    let mut limit = (status.allocated - status.distributed).max(Decimal::ZERO);
-    while let Some(above) = status.blocked_by {
-        status = read_department_budget_status(db, above)
+    let mut pauses_chat =
+        department_budget_gate(own.allocated, own.available, &own.action_on_exceed)
+            == DepartmentBudgetGate::Block;
+    let mut next = own.blocked_by;
+    let mut limiting = LimitingBudget {
+        // Shares handed to other teams are neither this team's to spend nor spent by it.
+        limit: (own.allocated - own.distributed).max(Decimal::ZERO),
+        status: own,
+    };
+    while let Some(above) = next {
+        let status = read_department_budget_status(db, above)
             .await
             .map_err(db_error)?;
-        limit = status.allocated;
+        next = status.blocked_by;
+        let above = LimitingBudget {
+            limit: status.allocated,
+            status,
+        };
+        if !pauses_chat || above.resets_at(now) >= limiting.resets_at(now) {
+            limiting = above;
+        }
+        pauses_chat = true;
     }
-    Ok(Some(LimitingBudget { status, limit }))
+    Ok(Some(limiting))
 }
 
 pub async fn load(db: &DatabaseConnection, user_id: Uuid) -> Result<MyBudgetStatus, AuthError> {
+    let now = Utc::now();
     let Some(LimitingBudget {
         status: budget,
         limit,
-    }) = limiting_budget(db, user_id).await?
+    }) = limiting_budget(db, user_id, now).await?
     else {
         return Ok(MyBudgetStatus::default());
     };
@@ -107,7 +132,7 @@ pub async fn load(db: &DatabaseConnection, user_id: Uuid) -> Result<MyBudgetStat
         .ok_or(AuthError::ResourceNotFound)?;
     let spent = (limit - budget.available).max(Decimal::ZERO);
     let health = BudgetHealth::classify(budget.allocated, budget.distributed, budget.available);
-    let (period_start, period_end) = period_bounds(&budget.period, Utc::now());
+    let (period_start, period_end) = period_bounds(&budget.period, now);
     let blocked = budget_status_gate(&budget) == DepartmentBudgetGate::Block;
     Ok(MyBudgetStatus {
         configured: true,
@@ -126,19 +151,41 @@ pub async fn load(db: &DatabaseConnection, user_id: Uuid) -> Result<MyBudgetStat
     })
 }
 
-// Whoever asks first for a given amount tells the people who can change it, once.
+// While a request waits for the lock its member can change teams, or the budget can be taken away
+// or stop being the one that limits them. It then starts over with the budget that does now.
 pub async fn request_raise(
     state: &SharedState,
     user_id: Uuid,
 ) -> Result<BudgetRaiseRequestResponse, AuthError> {
-    let department_id = limiting_budget(&state.database, user_id)
-        .await?
-        .ok_or(AuthError::InvalidRequest { field: "budget" })?
-        .status
-        .owner;
+    for _ in 0..RAISE_REQUEST_ATTEMPTS {
+        let txn = state.database.begin().await.map_err(db_error)?;
+        let department_id = raisable_budget_id(&txn, user_id).await?;
+        let budget = lock_budget(&txn, department_id).await?;
+        if raisable_budget_id(&txn, user_id).await? == department_id
+            && let Some(budget) = budget
+        {
+            return notify_budget_savers(state, txn, user_id, department_id, budget).await;
+        }
+        txn.rollback().await.map_err(db_error)?;
+    }
+    Err(AuthError::DbConflict)
+}
 
-    let txn = state.database.begin().await.map_err(db_error)?;
-    let budget = lock_budget(&txn, department_id).await?;
+async fn raisable_budget_id<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<Uuid, AuthError> {
+    limiting_budget(db, user_id, Utc::now())
+        .await?
+        .map(|budget| budget.status.owner)
+        .ok_or(AuthError::InvalidRequest { field: "budget" })
+}
+
+// Whoever asks first for a given amount tells the people who can change it, once.
+async fn notify_budget_savers(
+    state: &SharedState,
+    txn: DatabaseTransaction,
+    user_id: Uuid,
+    department_id: Uuid,
+    budget: RaisableBudget,
+) -> Result<BudgetRaiseRequestResponse, AuthError> {
     let (period_start, _) = period_bounds(&budget.period, Utc::now());
     if last_requested_allocation(&txn, department_id, period_start).await? == Some(budget.allocated)
     {
@@ -148,7 +195,7 @@ pub async fn request_raise(
             already_requested: true,
         });
     }
-    let recipients = budget_allocator_ids(&txn, budget.parent_id).await?;
+    let recipients = budget_saver_ids(&txn, department_id, budget.parent_id).await?;
     let draft = NotificationDraft {
         department_id: Some(department_id),
         kind: BUDGET_RAISE_REQUESTED_KIND.to_string(),
@@ -182,7 +229,7 @@ pub async fn request_raise(
 async fn lock_budget<C: ConnectionTrait>(
     db: &C,
     department_id: Uuid,
-) -> Result<RaisableBudget, AuthError> {
+) -> Result<Option<RaisableBudget>, AuthError> {
     departments::Entity::find_by_id(department_id)
         .select_only()
         .column(departments::Column::Name)
@@ -193,14 +240,15 @@ async fn lock_budget<C: ConnectionTrait>(
         .into_tuple::<(String, Option<Uuid>, Decimal, BudgetPeriod)>()
         .one(db)
         .await
-        .map_err(db_error)?
-        .map(|(name, parent_id, allocated, period)| RaisableBudget {
-            name,
-            parent_id,
-            allocated,
-            period,
+        .map(|row| {
+            row.map(|(name, parent_id, allocated, period)| RaisableBudget {
+                name,
+                parent_id,
+                allocated,
+                period,
+            })
         })
-        .ok_or(AuthError::ResourceNotFound)
+        .map_err(db_error)
 }
 
 async fn last_requested_allocation<C: ConnectionTrait>(

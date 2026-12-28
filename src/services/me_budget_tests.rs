@@ -1,22 +1,37 @@
 // SPDX-FileCopyrightText: 2026 Perter Technology Solutions Private Limited
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
-use axum::{Json, extract::State};
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use chrono::Utc;
 use rust_decimal::Decimal;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QuerySelect, Statement,
+    TransactionTrait,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     auth::{claims::Claims, error::AuthError},
+    dto::admin_department::DepartmentUpdate,
     handlers::{
+        admin_department::update_department,
         admin_department_budgets::get_monthly_budget_summary,
         me::{get_my_budget, request_my_budget_raise},
     },
-    models::{departments, notifications},
-    services::{department_helpers::tests::security_test_settings, test_database::FreshDatabase},
+    models::{
+        departments::{self, BudgetPeriod},
+        notifications,
+    },
+    services::{
+        budget_allocation::period_bounds, department_helpers::tests::security_test_settings,
+        test_database::FreshDatabase,
+    },
     state::{AppState, SharedState},
 };
 
@@ -29,13 +44,15 @@ struct Workspace {
     sales: Uuid,
     field: Uuid,
     member: Uuid,
+    owner: Uuid,
     finance: Uuid,
 }
 
 impl Workspace {
     async fn create() -> Self {
         let fresh = FreshDatabase::create().await;
-        let [company, sales, field, member, finance] = std::array::from_fn(|_| Uuid::new_v4());
+        let [company, sales, field, member, owner, finance] =
+            std::array::from_fn(|_| Uuid::new_v4());
         let state = AppState::for_tests(
             fresh.db.clone(),
             security_test_settings("postgres://unused".into()),
@@ -47,6 +64,7 @@ impl Workspace {
             sales,
             field,
             member,
+            owner,
             finance,
         };
         w.run(&format!(
@@ -57,6 +75,7 @@ impl Workspace {
         ))
         .await;
         w.person(member, "member", "User", None).await;
+        w.person(owner, "owner", "Super Admin", None).await;
         w.person(finance, "finance", "Finance Admin", None).await;
         w
     }
@@ -113,6 +132,58 @@ impl Workspace {
         request_my_budget_raise(claims(self.member), State(self.state.clone()))
             .await
             .map(|Json(result)| serde_json::to_value(result).unwrap())
+    }
+
+    // Asks while someone else holds the Sales budget, and makes the change before letting go of it.
+    async fn ask_while_waiting(&self, change: &str) -> Result<Value, AuthError> {
+        let holder = self.fresh.db.begin().await.expect("begin");
+        holder
+            .execute_unprepared(&format!(
+                "SELECT id FROM departments WHERE id = '{}' FOR UPDATE",
+                self.sales
+            ))
+            .await
+            .expect("hold the budget");
+        let (answer, ()) = tokio::join!(self.ask(), async {
+            let someone_waits = "SELECT 1 AS waiting FROM pg_locks \
+                 WHERE NOT granted AND transactionid = pg_current_xact_id()::xid";
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while holder
+                    .query_one(Statement::from_string(DbBackend::Postgres, someone_waits))
+                    .await
+                    .expect("locks")
+                    .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the request waits for the budget");
+            holder.execute_unprepared(change).await.expect(change);
+            holder.commit().await.expect("let go of the budget");
+        });
+        answer
+    }
+
+    async fn save_budget(&self, actor: Uuid, usd: f32) -> Result<(), AuthError> {
+        update_department(
+            claims(actor),
+            State(self.state.clone()),
+            Path(self.sales),
+            Json(DepartmentUpdate {
+                name: None,
+                description: None,
+                parent_id: None,
+                admin_ids: None,
+                budget_allocated: Some(usd),
+                budget_period: None,
+                action_on_exceed: None,
+                retention_days: None,
+                allowed_models: None,
+            }),
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn summary(&self) -> Value {
@@ -266,7 +337,134 @@ async fn a_raise_request_reaches_only_people_who_can_grant_it() {
     );
     assert_eq!(
         BTreeSet::from_iter(w.asked(w.sales).await),
-        BTreeSet::from([w.finance, parent_admin])
+        BTreeSet::from([w.owner, parent_admin])
+    );
+
+    for (person, usd) in [(w.owner, 85.0), (parent_admin, 90.0)] {
+        w.save_budget(person, usd)
+            .await
+            .expect("a notified person can save the increase");
+    }
+    for person in [w.finance, own_admin, other_admin, viewer] {
+        assert!(matches!(
+            w.save_budget(person, 95.0).await,
+            Err(AuthError::PermissionDenied)
+        ));
+    }
+    w.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_request_nobody_can_grant_says_so() {
+    let w = Workspace::create().await;
+    w.run(&format!(
+        "UPDATE users SET status = 'suspended' WHERE id = '{}'",
+        w.owner
+    ))
+    .await;
+    w.spend(w.sales, 80).await;
+    for _ in 0..2 {
+        assert_eq!(
+            w.ask().await.expect("request"),
+            json!({"department_id": w.sales, "notified": 0, "already_requested": false})
+        );
+    }
+    w.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_request_that_waited_follows_the_member_to_the_new_team() {
+    let w = Workspace::create().await;
+    let other = Uuid::new_v4();
+    w.run(&format!(
+        r#"INSERT INTO departments (id, name, description, "parentId", path, depth, "budgetAllocated", "budgetPeriod", "actionOnExceed", "createdAt", "updatedAt")
+             VALUES ('{other}', 'Other', '', NULL, 'other', 0, 50, 'monthly', 'block', now(), now());"#
+    ))
+    .await;
+    w.spend(w.sales, 80).await;
+    let result = w
+        .ask_while_waiting(&format!(
+            r#"UPDATE users SET "departmentId" = '{other}' WHERE id = '{}'"#,
+            w.member
+        ))
+        .await
+        .expect("request");
+    assert_eq!(
+        result,
+        json!({"department_id": other, "notified": 1, "already_requested": false})
+    );
+    assert_eq!(w.asked(other).await, [w.owner]);
+    assert!(w.asked(w.sales).await.is_empty(), "the old team");
+    w.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn a_request_that_waited_does_not_ask_for_a_removed_budget() {
+    let w = Workspace::create().await;
+    w.spend(w.sales, 80).await;
+    let result = w
+        .ask_while_waiting(&format!(
+            r#"UPDATE departments SET "budgetAllocated" = 0 WHERE id = '{}'"#,
+            w.sales
+        ))
+        .await
+        .expect("request");
+    assert_eq!(result["department_id"], json!(w.company));
+    assert!(w.asked(w.sales).await.is_empty(), "the removed budget");
+
+    w.fund(w.sales, 80, "monthly").await;
+    let result = w
+        .ask_while_waiting(r#"UPDATE departments SET "budgetAllocated" = 0"#)
+        .await;
+    assert!(matches!(
+        result,
+        Err(AuthError::InvalidRequest { field: "budget" })
+    ));
+    assert!(w.asked(w.sales).await.is_empty(), "no budget at all");
+    w.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn chat_is_said_to_resume_only_when_every_used_up_budget_has_reset() {
+    let w = Workspace::create().await;
+    w.spend(w.sales, 100).await;
+    let ends = |period| json!(period_bounds(&period, Utc::now()).1);
+    // The last day of a longer period ends both, so the dates are compared and not the names.
+    for (company, sales, last) in [
+        ("daily", "monthly", BudgetPeriod::Monthly),
+        ("monthly", "daily", BudgetPeriod::Monthly),
+        ("yearly", "monthly", BudgetPeriod::Yearly),
+    ] {
+        w.fund(w.company, 100, company).await;
+        w.fund(w.sales, 80, sales).await;
+        let meter = w.meter(w.field).await;
+        assert_eq!(meter["period_end"], ends(last), "{company} above {sales}");
+        assert_eq!(meter["blocked"], json!(true));
+        assert_eq!(
+            w.ask().await.expect("request")["department_id"],
+            meter["department_id"]
+        );
+    }
+
+    // Once the lower budget is raised, or only warns, the one above is all there is to wait for.
+    w.fund(w.company, 100, "daily").await;
+    w.fund(w.sales, 101, "monthly").await;
+    let meter = w.meter(w.field).await;
+    assert_eq!(meter["department_name"], json!("Company"));
+    assert_eq!(meter["period_end"], ends(BudgetPeriod::Daily));
+    w.fund(w.sales, 80, "monthly").await;
+    w.run(&format!(
+        r#"UPDATE departments SET "actionOnExceed" = 'warn' WHERE id = '{}'"#,
+        w.sales
+    ))
+    .await;
+    assert_eq!(
+        w.meter(w.field).await["period_end"],
+        ends(BudgetPeriod::Daily)
     );
     w.remove().await;
 }
@@ -284,7 +482,7 @@ async fn a_budget_above_that_pauses_the_team_is_the_one_to_raise() {
     );
     let result = w.ask().await.expect("request");
     assert_eq!(result["department_id"], json!(w.company));
-    assert_eq!(w.asked(w.company).await, [w.finance]);
+    assert_eq!(w.asked(w.company).await, [w.owner]);
     assert!(w.asked(w.sales).await.is_empty());
     w.remove().await;
 }
@@ -301,7 +499,7 @@ async fn requests_repeat_only_after_the_budget_changed() {
         .filter(|result| result.as_ref().expect("request")["already_requested"] == json!(false))
         .count();
     assert_eq!(sent, 1, "requests at the same moment");
-    assert_eq!(w.asked(w.sales).await, [w.finance]);
+    assert_eq!(w.asked(w.sales).await, [w.owner]);
 
     w.fund(w.sales, 90, "yearly").await;
     w.spend(w.sales, 10).await;

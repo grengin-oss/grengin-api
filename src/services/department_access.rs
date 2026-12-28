@@ -109,6 +109,19 @@ pub fn check_budget_change(
     }
 }
 
+// Saving a budget edits the department it belongs to, so it takes the right to manage that
+// department as well.
+pub fn check_budget_save(
+    grants: &PermissionGrants,
+    department: DepartmentScope<'_>,
+    allocator: DepartmentScope<'_>,
+) -> Result<(), DepartmentChangeDenial> {
+    if !grants.holds(PERMISSION_DEPARTMENTS_MANAGE, department) {
+        return Err(DepartmentChangeDenial::DepartmentOutsideScope);
+    }
+    check_budget_change(grants, allocator)
+}
+
 pub fn budget_change_requires_allocate(
     current: &BudgetSettings,
     updated: &BudgetSettings,
@@ -315,17 +328,41 @@ pub async fn ensure_budget_change_allowed<C: ConnectionTrait>(
     finish(db, actor_id, Some(department_id), result).await
 }
 
-// Everyone the check above would let change a budget with this allocator.
-pub async fn budget_allocator_ids<C: ConnectionTrait>(
+pub async fn ensure_budget_save_allowed<C: ConnectionTrait>(
     db: &C,
+    actor_id: Uuid,
+    department_id: Uuid,
+    allocator_department_id: Option<Uuid>,
+) -> Result<(), AuthError> {
+    let grants = PermissionGrants::load(db, actor_id).await?;
+    let department_path = load_department_path(db, Some(department_id)).await?;
+    let allocator_path = load_department_path(db, allocator_department_id).await?;
+    let result = check_budget_save(
+        &grants,
+        DepartmentScope::from_path(department_path.as_deref()),
+        DepartmentScope::from_path(allocator_path.as_deref()),
+    );
+    finish(db, actor_id, Some(department_id), result).await
+}
+
+// Everyone the check above lets save this department's budget.
+pub async fn budget_saver_ids<C: ConnectionTrait>(
+    db: &C,
+    department_id: Uuid,
     allocator_department_id: Option<Uuid>,
 ) -> Result<Vec<Uuid>, AuthError> {
+    let department_path = load_department_path(db, Some(department_id)).await?;
     let allocator_path = load_department_path(db, allocator_department_id).await?;
+    let department = DepartmentScope::from_path(department_path.as_deref());
     let allocator = DepartmentScope::from_path(allocator_path.as_deref());
-    Ok(load_active_holders(db, PERMISSION_BUDGET_ALLOCATE)
-        .await?
+    let holders = load_active_holders(
+        db,
+        &[PERMISSION_DEPARTMENTS_MANAGE, PERMISSION_BUDGET_ALLOCATE],
+    )
+    .await?;
+    Ok(holders
         .into_iter()
-        .filter(|(_, grants)| check_budget_change(grants, allocator).is_ok())
+        .filter(|(_, grants)| check_budget_save(grants, department, allocator).is_ok())
         .map(|(user_id, _)| user_id)
         .collect())
 }
@@ -547,6 +584,31 @@ mod tests {
             PermissionGrants::from_rows(&[], vec![grant("departments:manage", true, None)]);
         assert_eq!(
             check_budget_change(&grants, DepartmentScope::Department("a")),
+            Err(DepartmentChangeDenial::BudgetAllocatorOutsideScope)
+        );
+    }
+
+    #[test]
+    fn saving_a_budget_needs_both_rights() {
+        let team = DepartmentScope::Department("a.b");
+        let above = DepartmentScope::Department("a");
+        let only = |permission: &str| {
+            PermissionGrants::from_rows(&[], vec![grant(permission, true, None)])
+        };
+        assert_eq!(
+            check_budget_save(&department_admin("a"), team, above),
+            Ok(())
+        );
+        assert_eq!(
+            check_budget_save(&only("budget:allocate"), team, above),
+            Err(DepartmentChangeDenial::DepartmentOutsideScope)
+        );
+        assert_eq!(
+            check_budget_save(&only("departments:manage"), team, above),
+            Err(DepartmentChangeDenial::BudgetAllocatorOutsideScope)
+        );
+        assert_eq!(
+            check_budget_save(&department_admin("a.b"), team, above),
             Err(DepartmentChangeDenial::BudgetAllocatorOutsideScope)
         );
     }
