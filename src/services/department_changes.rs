@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use rust_decimal::Decimal;
-use sea_orm::{ColumnTrait, DatabaseTransaction, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseTransaction, QueryFilter};
 use uuid::Uuid;
 
 use crate::{
@@ -15,8 +15,8 @@ use crate::{
         authorization::{AuthorizationService, PermissionScopeMode},
         budget_allocation::{blocking_budgets_losing_spending, requested_budget_allocation},
         department_access::{
-            BudgetSettings, budget_change_requires_allocate, ensure_budget_change_allowed,
-            ensure_reparent_allowed,
+            BudgetSettings, budget_change_requires_allocate, department_parent,
+            ensure_budget_change_allowed, ensure_budget_save_allowed, ensure_reparent_allowed,
         },
         department_helpers::{
             DepartmentAdminChanges, build_ltree_path, departments_base_select,
@@ -178,14 +178,62 @@ pub async fn ensure_budget_may_close(
     Ok(())
 }
 
+// Whoever may set a department's budget may do so without managing the department, but the same
+// update can then change nothing else.
+pub async fn ensure_department_update_allowed<C: ConnectionTrait>(
+    db: &C,
+    actor_id: Uuid,
+    department_id: Uuid,
+    req: &DepartmentUpdate,
+) -> Result<(), AuthError> {
+    if sets_only_budget(req)
+        && !AuthorizationService::new(db)
+            .user_has_permission(
+                actor_id,
+                PERMISSION_DEPARTMENTS_MANAGE,
+                Some(department_id),
+                PermissionScopeMode::RequireOrgWide,
+            )
+            .await?
+    {
+        let parent_id = department_parent(db, department_id).await?;
+        return ensure_budget_save_allowed(db, actor_id, department_id, parent_id).await;
+    }
+    ensure_manageable(db, actor_id, Some(department_id)).await
+}
+
+// Names every field, so a new one can't be added without deciding here who may change it.
+fn sets_only_budget(req: &DepartmentUpdate) -> bool {
+    let DepartmentUpdate {
+        name,
+        description,
+        parent_id,
+        admin_ids,
+        budget_allocated,
+        budget_period,
+        action_on_exceed,
+        retention_days,
+        allowed_models,
+    } = req;
+    let sets_budget =
+        budget_allocated.is_some() || budget_period.is_some() || action_on_exceed.is_some();
+    let sets_anything_else = name.is_some()
+        || description.is_some()
+        || parent_id.is_some()
+        || admin_ids.is_some()
+        || retention_days.is_some()
+        || allowed_models.is_some();
+    sets_budget && !sets_anything_else
+}
+
 // Rights are checked again here because a concurrent move, waited for on the hierarchy lock, can
 // have put the department outside the actor's scope.
-async fn ensure_manageable(
-    txn: &DatabaseTransaction,
+async fn ensure_manageable<C: ConnectionTrait>(
+    db: &C,
     actor_id: Uuid,
     department_id: Option<Uuid>,
 ) -> Result<(), AuthError> {
-    AuthorizationService::new(txn)
+    AuthorizationService::new(db)
         .ensure_permission(
             actor_id,
             PERMISSION_DEPARTMENTS_MANAGE,
@@ -244,7 +292,7 @@ pub async fn check_department_update(
     department_id: Uuid,
     req: &DepartmentUpdate,
 ) -> Result<DepartmentUpdatePlan, AuthError> {
-    ensure_manageable(txn, actor_id, Some(department_id)).await?;
+    ensure_department_update_allowed(txn, actor_id, department_id, req).await?;
     let dept = load_department(txn, department_id).await?;
 
     let parent_id = req.parent_id.or(dept.parent_id);
@@ -275,7 +323,7 @@ pub async fn check_department_update(
         },
         parent_changed,
     ) {
-        ensure_budget_change_allowed(txn, actor_id, department_id, parent_id).await?;
+        ensure_budget_save_allowed(txn, actor_id, department_id, parent_id).await?;
     }
 
     if (req.parent_id.is_some() || req.budget_allocated.is_some())

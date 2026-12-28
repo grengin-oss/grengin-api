@@ -24,7 +24,7 @@ use crate::{
             get_departments_tree, get_users_from_department, list_departments, move_department,
             remove_users_from_department, update_department,
         },
-        admin_department_budgets::get_department_budget,
+        admin_department_budgets::{get_department_budget, get_monthly_budget_summary},
         admin_embedding::{get_embedding_config, update_embedding_config},
         admin_mcp::{
             create_mcp_access_rule, delete_mcp_access_rule, get_mcp_server_access,
@@ -183,6 +183,10 @@ pub fn admin_routes() -> Router<SharedState> {
         .route(
             "/admin/departments/{department_id}/budget",
             get(get_department_budget),
+        )
+        .route(
+            "/admin/budgets/monthly-summary",
+            get(get_monthly_budget_summary),
         )
         .route(
             "/admin/departments/{department_id}/members",

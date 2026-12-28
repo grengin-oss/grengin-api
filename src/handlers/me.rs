@@ -34,9 +34,9 @@ use crate::{
         },
         common::SortRule,
         me::{
-            AdministeredDepartmentUsersQuery, EffectivePermissionsResponse,
-            MeDepartmentUsersResponse, MetadataResponse, OwnUsage, OwnUsageQuery,
-            UpdateMetadataRequest,
+            AdministeredDepartmentUsersQuery, BudgetRaiseRequestResponse,
+            EffectivePermissionsResponse, MeDepartmentUsersResponse, MetadataResponse,
+            MyBudgetStatus, OwnUsage, OwnUsageQuery, UpdateMetadataRequest,
         },
     },
     models::{departments, user_role_assignments, users, users::UserStatus},
@@ -47,6 +47,7 @@ use crate::{
     services::{
         analytics,
         authorization::{AuthorizationService, is_path_within_scope},
+        me_budget,
         me_helpers::{
             AdministeredScope, load_administered_department_ids,
             load_administered_department_paths, load_my_metadata,
@@ -170,6 +171,50 @@ pub async fn get_my_usage(
     Query(query): Query<OwnUsageQuery>,
 ) -> Result<Json<OwnUsage>, AuthError> {
     own_usage::load(&app_state.database, claims.user_id, query)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/me/budget",
+    summary = "Get your department budget",
+    tag = "me",
+    description = "The budget the caller's chats are charged to, in USD. A department without its own budget shares the nearest one above it, so department_name may be a department above the caller's. limit is what that department keeps after funding other departments, spent + remaining = limit, and used_ratio runs from 0 to 1. status is low when 20% or less is left, as in the budget.low notification. blocked is true when chat refuses new messages. When a used-up budget further up causes that, all fields describe that budget and limit is its full amount. When several used-up budgets do, they describe the one that resets last, so chat can resume at period_end; once that one is raised, the next one is described. When nothing limits the caller, only configured and blocked are returned, both false.",
+    responses(
+        (status = 200, content_type = "application/json", body = MyBudgetStatus),
+        (status = 401, content_type = "application/json", body = Error),
+        (status = 503, content_type = "application/json", body = Error)
+    )
+)]
+pub async fn get_my_budget(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+) -> Result<Json<MyBudgetStatus>, AuthError> {
+    me_budget::load(&app_state.database, claims.user_id)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    post,
+    path = "/me/budget/raise-request",
+    summary = "Ask for your department budget to be raised",
+    tag = "me",
+    description = "Sends a budget.raise_requested notification to everyone who can save a new amount for the budget that limits the caller, which takes departments:view on that department and budget:allocate on the one above it, or organization-wide for a top-level department. department_id says which budget that is, the same one GET /me/budget reports. Each amount is asked for once per period; after that already_requested is true until the budget is changed. When notified is 0 and already_requested is false, nobody can change it and no request was sent. Returns 400 when the caller has no budget and 409 when their team or budget keeps changing during the request; asking again is safe.",
+    responses(
+        (status = 200, content_type = "application/json", body = BudgetRaiseRequestResponse),
+        (status = 400, content_type = "application/json", body = Error),
+        (status = 401, content_type = "application/json", body = Error),
+        (status = 409, content_type = "application/json", body = Error),
+        (status = 503, content_type = "application/json", body = Error)
+    )
+)]
+pub async fn request_my_budget_raise(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+) -> Result<Json<BudgetRaiseRequestResponse>, AuthError> {
+    me_budget::request_raise(&app_state, claims.user_id)
         .await
         .map(Json)
 }
@@ -488,6 +533,7 @@ pub async fn get_my_administered_departments_list(
             budget_available,
             budget_used,
             budget_period: d.budget_period,
+            action_on_exceed: d.action_on_exceed,
             retention_days: d.retention_days,
             allowed_models: Vec::new(),
             created_at: d.created_at,
@@ -655,6 +701,7 @@ pub async fn get_my_administered_departments_tree(
                 budget_available: 0.0,
                 budget_used: 0.0,
                 budget_period: d.budget_period,
+                action_on_exceed: d.action_on_exceed,
                 retention_days: d.retention_days,
                 allowed_models: Vec::new(),
                 created_at: d.created_at,

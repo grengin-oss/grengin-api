@@ -29,6 +29,16 @@ pub struct DepartmentBudgetStatus {
     pub sub_department_budgets: Vec<SubDepartmentBudgetDto>,
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MonthlyBudgetSummaryDto {
+    pub total_allocated: f64,
+    pub total_used: f64,
+    pub used_ratio: f64,
+    pub department_count: usize,
+    pub period_start: DateTime<Utc>,
+    pub period_end: DateTime<Utc>,
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SetDepartmentBudgetRequest {
     pub budget_allocated: f32,

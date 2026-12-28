@@ -3,9 +3,12 @@
 
 use crate::{
     dto::{analytics::ModelUsage, common::SortRule},
-    models::users::UserStatus,
+    models::{
+        departments::{ActionOnExceed, BudgetPeriod},
+        users::UserStatus,
+    },
 };
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -60,6 +63,49 @@ pub struct OwnUsage {
     pub total_cost: f64,
     pub by_model: Vec<ModelUsage>,
     pub by_day: Vec<OwnUsageDay>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetStatusLevel {
+    OnTrack,
+    Low,
+    Exhausted,
+}
+
+#[derive(Debug, Default, Serialize, ToSchema)]
+pub struct MyBudgetStatus {
+    pub configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub department_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub department_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub period: Option<BudgetPeriod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub period_start: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub period_end: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<BudgetStatusLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_on_exceed: Option<ActionOnExceed>,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BudgetRaiseRequestResponse {
+    pub department_id: Uuid,
+    pub notified: usize,
+    pub already_requested: bool,
 }
 
 #[derive(Serialize, ToSchema)]

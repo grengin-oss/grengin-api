@@ -3,6 +3,7 @@
 
 use crate::{
     auth::error::AuthError,
+    dto::admin_department_budget::MonthlyBudgetSummaryDto,
     handlers::admin_department_budgets::departments_budget_select,
     models::{
         departments::{self, ActionOnExceed, BudgetPeriod},
@@ -10,7 +11,7 @@ use crate::{
     },
 };
 use chrono::{DateTime, Datelike, TimeZone, Utc, Weekday};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
     sea_query::Expr,
@@ -23,6 +24,12 @@ struct BudgetNode {
     allocated: Decimal,
     period: BudgetPeriod,
     action_on_exceed: ActionOnExceed,
+}
+
+impl BudgetNode {
+    fn is_monthly_budget(&self) -> bool {
+        self.period == BudgetPeriod::Monthly && self.allocated > Decimal::ZERO
+    }
 }
 
 async fn load_budget_nodes<C: ConnectionTrait>(
@@ -227,6 +234,62 @@ pub async fn sum_department_cost_in_range(
 ) -> Result<Decimal, sea_orm::DbErr> {
     let members = budget_spending_members(&load_budget_nodes(db).await?, dept_id);
     sum_spending_cost(db, members, start, end).await
+}
+
+// A share handed down is part of the budget above it, so only the topmost monthly budget of each
+// tree counts, together with everything spent below it, whatever period those shares run on.
+pub async fn monthly_budget_summary(
+    db: &DatabaseConnection,
+) -> Result<MonthlyBudgetSummaryDto, sea_orm::DbErr> {
+    let (period_start, period_end) = period_bounds(&BudgetPeriod::Monthly, Utc::now());
+    let nodes = load_budget_nodes(db).await?;
+    let topmost = topmost_monthly_budgets(&nodes);
+    let total_allocated: Decimal = topmost.iter().map(|id| nodes[id].allocated).sum();
+    let members = topmost
+        .iter()
+        .flat_map(|&id| descend(&nodes, id, |_| true))
+        .collect();
+    let total_used = sum_spending_cost(db, members, period_start, period_end).await?;
+    Ok(MonthlyBudgetSummaryDto {
+        total_allocated: total_allocated.to_f64().unwrap_or_default(),
+        total_used: total_used.to_f64().unwrap_or_default(),
+        used_ratio: used_ratio(total_used, total_allocated).unwrap_or_default(),
+        department_count: nodes
+            .values()
+            .filter(|node| node.is_monthly_budget())
+            .count(),
+        period_start,
+        period_end,
+    })
+}
+
+fn topmost_monthly_budgets(nodes: &HashMap<Uuid, BudgetNode>) -> Vec<Uuid> {
+    let has_monthly_above = |id: &Uuid| {
+        let mut seen = HashSet::from([*id]);
+        let mut above = nodes[id].parent;
+        while let Some(parent) = above.filter(|parent| seen.insert(*parent)) {
+            let Some(node) = nodes.get(&parent) else {
+                return false;
+            };
+            if node.is_monthly_budget() {
+                return true;
+            }
+            above = node.parent;
+        }
+        false
+    };
+    nodes
+        .iter()
+        .filter(|(id, node)| node.is_monthly_budget() && !has_monthly_above(id))
+        .map(|(&id, _)| id)
+        .collect()
+}
+
+// How much of a budget is used, from 0 to 1. None when there is nothing to spend.
+pub fn used_ratio(used: Decimal, limit: Decimal) -> Option<f64> {
+    (limit > Decimal::ZERO)
+        .then(|| (used / limit).clamp(Decimal::ZERO, Decimal::ONE).to_f64())
+        .flatten()
 }
 
 pub async fn sum_parent_cost_after_allocation<C: ConnectionTrait>(
@@ -459,8 +522,8 @@ async fn spend_by_department<C: ConnectionTrait>(
         .collect())
 }
 
-async fn funds_of(
-    db: &DatabaseConnection,
+async fn funds_of<C: ConnectionTrait>(
+    db: &C,
     nodes: &HashMap<Uuid, BudgetNode>,
     id: Uuid,
     now: DateTime<Utc>,
@@ -534,10 +597,14 @@ pub async fn refresh_all_budget_available(db: &DatabaseConnection) -> Result<(),
 }
 
 pub struct DepartmentBudgetStatus {
+    pub owner: Uuid,
+    pub period: BudgetPeriod,
     pub allocated: Decimal,
+    pub distributed: Decimal,
     pub available: Decimal,
     pub action_on_exceed: ActionOnExceed,
-    pub blocked_from_above: bool,
+    // The nearest department above whose used-up budget pauses this one.
+    pub blocked_by: Option<Uuid>,
 }
 
 // `pending` is spend that is certain but not recorded yet, such as a reply still being written.
@@ -548,6 +615,25 @@ pub async fn get_department_budget_status(
     dept_id: Uuid,
     pending: Decimal,
 ) -> Result<DepartmentBudgetStatus, sea_orm::DbErr> {
+    let mut status = budget_status(db, dept_id, pending).await?;
+    store_available(db, status.owner, status.available).await?;
+    status.available = (status.available - pending).max(Decimal::ZERO);
+    Ok(status)
+}
+
+// The same answer without storing it, for reads that happen far more often than spending.
+pub async fn read_department_budget_status<C: ConnectionTrait>(
+    db: &C,
+    dept_id: Uuid,
+) -> Result<DepartmentBudgetStatus, sea_orm::DbErr> {
+    budget_status(db, dept_id, Decimal::ZERO).await
+}
+
+async fn budget_status<C: ConnectionTrait>(
+    db: &C,
+    dept_id: Uuid,
+    pending: Decimal,
+) -> Result<DepartmentBudgetStatus, sea_orm::DbErr> {
     let nodes = load_budget_nodes(db).await?;
     let now = Utc::now();
     let owners = budget_owners(&nodes, dept_id)?;
@@ -555,9 +641,8 @@ pub async fn get_department_budget_status(
         .split_first()
         .ok_or_else(|| sea_orm::DbErr::Custom("department budget not found".into()))?;
     let funds = funds_of(db, &nodes, *owner, now).await?;
-    store_available(db, *owner, funds.available).await?;
 
-    let mut blocked_from_above = false;
+    let mut blocked_by = None;
     for id in above {
         let node = &nodes[id];
         if node.action_on_exceed != ActionOnExceed::Block {
@@ -566,16 +651,19 @@ pub async fn get_department_budget_status(
         let (start, end) = period_bounds(&node.period, now);
         let used = sum_spending_cost(db, descend(&nodes, *id, |_| true), start, end).await?;
         if used + pending >= node.allocated {
-            blocked_from_above = true;
+            blocked_by = Some(*id);
             break;
         }
     }
     let node = &nodes[owner];
     Ok(DepartmentBudgetStatus {
+        owner: *owner,
+        period: node.period,
         allocated: node.allocated,
-        available: (funds.available - pending).max(Decimal::ZERO),
+        distributed: funds.distributed,
+        available: funds.available,
         action_on_exceed: node.action_on_exceed,
-        blocked_from_above,
+        blocked_by,
     })
 }
 

@@ -3,11 +3,11 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, PaginatorTrait,
+    QueryFilter, QuerySelect, Statement,
 };
 use uuid::Uuid;
 
@@ -15,15 +15,18 @@ use crate::{
     auth::{claims::Claims, error::AuthError},
     dto::{
         admin_department::{
-            Department, DepartmentCreate, DepartmentModelKey, DepartmentMove, DepartmentUpdate,
+            Department, DepartmentCreate, DepartmentListQuery, DepartmentModelKey, DepartmentMove,
+            DepartmentTreeQuery, DepartmentUpdate,
         },
         admin_department_budget::DepartmentBudgetStatus,
     },
     handlers::{
         admin_department::{
-            create_department, delete_department, move_department, update_department,
+            create_department, delete_department, get_departments_tree, list_departments,
+            move_department, update_department,
         },
         admin_department_budgets::get_department_budget,
+        me::{get_my_administered_departments_list, get_my_administered_departments_tree},
     },
     models::{
         auth_audit_events,
@@ -143,6 +146,47 @@ impl Organization {
         )
         .await
         .expect("fund the department");
+    }
+
+    // Uses the role with this name, which is created with these permissions if there are any.
+    async fn person_with(&self, id: Uuid, role: &str, permissions: &[&str], scope: Option<Uuid>) {
+        let mut sql = String::new();
+        if !permissions.is_empty() {
+            let keys = permissions.join("', '");
+            sql.push_str(&format!(
+                r#"INSERT INTO roles (id, name, "isSystem", "createdAt", "updatedAt")
+                     VALUES (gen_random_uuid(), '{role}', false, now(), now());
+                   INSERT INTO role_permissions ("roleId", "permissionId")
+                     SELECT r.id, p.id FROM roles r, permissions p
+                     WHERE r.name = '{role}' AND p.domain || ':' || p.action IN ('{keys}');"#
+            ));
+        }
+        let scope = scope.map_or("NULL".to_string(), |scope| format!("'{scope}'"));
+        sql.push_str(&format!(
+            r#"INSERT INTO users (id, status, email, name, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                 VALUES ('{id}', 'active', '{id}@example.invalid', '{role}', true, false, now(), now(), now());
+               INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+                 SELECT gen_random_uuid(), '{id}', id, {scope}, '{id}', now(), now() FROM roles WHERE name = '{role}';"#
+        ));
+        self.fresh
+            .db
+            .execute_unprepared(&sql)
+            .await
+            .expect("person");
+    }
+
+    async fn stored(&self, id: Uuid) -> String {
+        self.fresh
+            .db
+            .query_one(Statement::from_string(
+                DbBackend::Postgres,
+                format!("SELECT row_to_json(d)::text AS row FROM departments d WHERE id = '{id}'"),
+            ))
+            .await
+            .expect("department")
+            .expect("department row")
+            .try_get("", "row")
+            .expect("row")
     }
 
     async fn relocate(
@@ -655,5 +699,189 @@ async fn funding_a_team_cannot_reopen_its_parents_used_up_share() {
         (budget.budget_distributed, budget.budget_available),
         (51.0, 0.0)
     );
+    org.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn the_right_to_set_budgets_changes_nothing_else() {
+    let org = Organization::create().await;
+    let top = org.add(org.owner, None, vec![]).await.unwrap();
+    let team = org.add(org.owner, Some(top), vec![]).await.unwrap();
+    let elsewhere = org.add(org.owner, None, vec![]).await.unwrap();
+    org.fund(top, 100.0, BudgetPeriod::Monthly).await;
+    let [finance, team_finance, blind, blind_manager] = std::array::from_fn(|_| Uuid::new_v4());
+    org.person_with(finance, "Finance Admin", &[], None).await;
+    org.person_with(
+        team_finance,
+        "Team finance",
+        &["departments:view", "budget:allocate"],
+        Some(top),
+    )
+    .await;
+    org.person_with(blind, "Blind finance", &["budget:allocate"], None)
+        .await;
+    org.person_with(
+        blind_manager,
+        "Blind manager",
+        &["departments:manage", "budget:allocate"],
+        None,
+    )
+    .await;
+
+    let budget = |usd| DepartmentUpdate {
+        budget_allocated: Some(usd),
+        budget_period: Some(BudgetPeriod::Weekly),
+        action_on_exceed: Some(ActionOnExceed::Warn),
+        ..no_change()
+    };
+    for (person, department, usd) in [
+        (finance, team, 40.0),
+        (finance, top, 120.0),
+        (team_finance, team, 50.0),
+    ] {
+        org.update(person, department, budget(usd))
+            .await
+            .expect("a budget alone");
+        assert_eq!(org.budget(department).await.budget_allocated, usd);
+    }
+
+    let before = org.stored(team).await;
+    for (what, req) in [
+        ("nothing", no_change()),
+        (
+            "name",
+            DepartmentUpdate {
+                name: Some("Mine".into()),
+                ..budget(60.0)
+            },
+        ),
+        (
+            "description",
+            DepartmentUpdate {
+                description: Some("Mine".into()),
+                ..budget(60.0)
+            },
+        ),
+        (
+            "parent",
+            DepartmentUpdate {
+                parent_id: Some(elsewhere),
+                ..budget(60.0)
+            },
+        ),
+        (
+            "admins",
+            DepartmentUpdate {
+                admin_ids: Some(vec![finance]),
+                ..budget(60.0)
+            },
+        ),
+        (
+            "retention",
+            DepartmentUpdate {
+                retention_days: Some(1),
+                ..budget(60.0)
+            },
+        ),
+        (
+            "models",
+            DepartmentUpdate {
+                allowed_models: Some(vec![]),
+                ..budget(60.0)
+            },
+        ),
+    ] {
+        assert!(
+            matches!(
+                org.update(finance, team, req).await,
+                Err(AuthError::PermissionDenied)
+            ),
+            "{what}"
+        );
+    }
+    for (what, person, department) in [
+        ("the top of its own scope", team_finance, top),
+        ("another tree", team_finance, elsewhere),
+        ("a department it can't see", blind, team),
+        ("one it manages but can't see", blind_manager, team),
+        ("no rights", org.member, team),
+    ] {
+        assert!(
+            matches!(
+                org.update(person, department, budget(60.0)).await,
+                Err(AuthError::PermissionDenied)
+            ),
+            "{what}"
+        );
+    }
+    let renamed = DepartmentUpdate {
+        name: Some("Renamed".into()),
+        ..budget(60.0)
+    };
+    assert!(matches!(
+        org.update(blind_manager, team, renamed).await,
+        Err(AuthError::PermissionDenied)
+    ));
+    assert!(org.add(finance, Some(top), vec![]).await.is_err());
+    assert!(org.relocate(finance, team, elsewhere).await.is_err());
+    assert!(org.delete(finance, team).await.is_err());
+    assert_eq!(org.stored(team).await, before);
+    org.remove().await;
+}
+
+// An editor that isn't told would save its own default and could stop a budget from blocking.
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn every_department_answer_says_what_happens_when_the_budget_is_used_up() {
+    let org = Organization::create().await;
+    let team = org.add(org.owner, None, vec![org.manager]).await.unwrap();
+    for action in [ActionOnExceed::Block, ActionOnExceed::Warn] {
+        let set = DepartmentUpdate {
+            budget_allocated: Some(10.0),
+            action_on_exceed: Some(action),
+            ..no_change()
+        };
+        let saved = org.update(org.owner, team, set).await.expect("save");
+        assert_eq!(saved.action_on_exceed, action);
+
+        for actor in [org.owner, org.manager] {
+            let all = || DepartmentListQuery {
+                parent_id: None,
+                include_children: true,
+                search: None,
+                sort: None,
+                ascending: None,
+            };
+            let whole = || DepartmentTreeQuery {
+                root_id: None,
+                max_depth: None,
+            };
+            let state = || State(org.state.clone());
+            let mut said = Vec::new();
+            if actor == org.owner {
+                let (_, Json(list)) = list_departments(claims(actor), state(), Query(all()))
+                    .await
+                    .expect("list");
+                let (_, Json(tree)) = get_departments_tree(claims(actor), state(), Query(whole()))
+                    .await
+                    .expect("tree");
+                said.extend(list.departments.iter().map(|d| d.action_on_exceed));
+                said.extend(tree.tree.iter().map(|d| d.action_on_exceed));
+            } else {
+                let (_, Json(list)) =
+                    get_my_administered_departments_list(claims(actor), state(), Query(all()))
+                        .await
+                        .expect("own list");
+                let (_, Json(tree)) =
+                    get_my_administered_departments_tree(claims(actor), state(), Query(whole()))
+                        .await
+                        .expect("own tree");
+                said.extend(list.departments.iter().map(|d| d.action_on_exceed));
+                said.extend(tree.tree.iter().map(|d| d.action_on_exceed));
+            }
+            assert_eq!(said, [action, action]);
+        }
+    }
     org.remove().await;
 }

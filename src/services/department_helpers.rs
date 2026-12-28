@@ -903,6 +903,7 @@ pub fn departments_tree_select() -> sea_orm::Select<departments::Entity> {
         .expr_as(Expr::cust("path::text"), "path")
         .column(departments::Column::BudgetAllocated)
         .column(departments::Column::BudgetPeriod)
+        .column(departments::Column::ActionOnExceed)
         .column(departments::Column::RetentionDays)
         .column(departments::Column::CreatedAt)
         .column(departments::Column::UpdatedAt)

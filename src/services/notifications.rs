@@ -244,11 +244,15 @@ pub async fn deliver(
     draft: NotificationDraft,
 ) -> Result<usize, AppError> {
     let events = insert_notifications(&state.database, recipients, &draft).await?;
-    let delivered = events.len();
+    Ok(announce(state, events))
+}
+
+pub fn announce(state: &SharedState, events: Vec<NotificationEvent>) -> usize {
+    let announced = events.len();
     for event in events {
         let _ = state.notification_hub.send(event);
     }
-    Ok(delivered)
+    announced
 }
 
 pub async fn insert_notifications<C: ConnectionTrait>(

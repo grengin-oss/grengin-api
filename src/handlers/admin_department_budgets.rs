@@ -7,12 +7,14 @@ use crate::{
         error::{AuthError, Error},
         permissions::PERMISSION_BUDGET_VIEW,
     },
-    dto::admin_department_budget::{DepartmentBudgetStatus, SubDepartmentBudgetDto},
+    dto::admin_department_budget::{
+        DepartmentBudgetStatus, MonthlyBudgetSummaryDto, SubDepartmentBudgetDto,
+    },
     models::departments::{self, ActionOnExceed, BudgetPeriod},
     services::{
         authorization::{AuthorizationService, PermissionScopeMode},
         budget_allocation::{
-            department_funds, period_bounds, sum_department_cost_in_range,
+            self, department_funds, period_bounds, sum_department_cost_in_range,
             sum_department_cost_total,
         },
     },
@@ -176,4 +178,41 @@ pub async fn get_department_budget(
             sub_department_budgets,
         }),
     ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/budgets/monthly-summary",
+    summary = "Monthly department-budget totals for the Overview card",
+    tag = "admin",
+    description = "Totals in USD for departments with a monthly budget. A share handed to a department below is part of the budget above it and is counted once. department_count is the number of departments with a monthly budget; 0 means there are none.",
+    responses(
+        (status = 200, content_type = "application/json", body = MonthlyBudgetSummaryDto, description = "Monthly budget totals and usage"),
+        (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token (code=6103)"),
+        (status = 403, content_type = "application/json", body = Error, description = "Forbidden - budget view permission required"),
+        (status = 503, content_type = "application/json", body = Error, description = "DB timeout/unavailable (code=5001/5000)")
+    )
+)]
+pub async fn get_monthly_budget_summary(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+) -> Result<(StatusCode, Json<MonthlyBudgetSummaryDto>), AuthError> {
+    let authz = AuthorizationService::new(&app_state.database);
+    authz
+        .ensure_permission(
+            claims.user_id,
+            PERMISSION_BUDGET_VIEW,
+            None,
+            PermissionScopeMode::RequireOrgWide,
+            None,
+        )
+        .await?;
+
+    budget_allocation::monthly_budget_summary(&app_state.database)
+        .await
+        .map(|summary| (StatusCode::OK, Json(summary)))
+        .map_err(|e| {
+            eprintln!("monthly budget summary error: {e}");
+            AuthError::DbTimeout
+        })
 }

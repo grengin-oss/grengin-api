@@ -4,17 +4,20 @@
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
-    sea_query::Expr,
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QuerySelect,
+    RelationTrait, sea_query::Expr,
 };
 use uuid::Uuid;
 
 use crate::{
     auth::{
         error::AuthError,
-        permissions::{ROLE_SUPER_ADMIN, permission_key},
+        permissions::{ROLE_SUPER_ADMIN, permission_key, split_permission_key},
     },
-    models::{departments, permissions, role_permissions, roles, user_role_assignments, users},
+    models::{
+        departments, permissions, role_permissions, roles, user_role_assignments,
+        users::{self, UserStatus},
+    },
     services::authorization::is_path_within_scope,
 };
 
@@ -210,6 +213,77 @@ impl PermissionGrants {
         missing.dedup();
         missing
     }
+}
+
+// Active people who hold any of these permissions, with where they hold each of them.
+pub async fn load_active_holders<C: ConnectionTrait>(
+    db: &C,
+    permissions: &[&str],
+) -> Result<HashMap<Uuid, PermissionGrants>, AuthError> {
+    let any_of_them = permissions
+        .iter()
+        .filter_map(|permission| split_permission_key(permission))
+        .fold(Condition::any(), |any, (domain, action)| {
+            any.add(
+                permissions::Column::Domain
+                    .eq(domain)
+                    .and(permissions::Column::Action.eq(action)),
+            )
+        });
+    if any_of_them.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = user_role_assignments::Entity::find()
+        .select_only()
+        .column(user_role_assignments::Column::UserId)
+        .column_as(permissions::Column::Domain, "domain")
+        .column_as(permissions::Column::Action, "action")
+        .column_as(permissions::Column::IsScopeable, "is_scopeable")
+        .column(user_role_assignments::Column::ScopeDepartmentId)
+        .column_as(Expr::cust("departments.path::text"), "scope_path")
+        .join(
+            JoinType::InnerJoin,
+            user_role_assignments::Relation::Users.def(),
+        )
+        .join(
+            JoinType::InnerJoin,
+            user_role_assignments::Relation::Roles.def(),
+        )
+        .join(JoinType::InnerJoin, roles::Relation::RolePermissions.def())
+        .join(
+            JoinType::InnerJoin,
+            role_permissions::Relation::Permissions.def(),
+        )
+        .join(
+            JoinType::LeftJoin,
+            user_role_assignments::Relation::ScopeDepartments.def(),
+        )
+        .filter(users::Column::Status.eq(UserStatus::Active))
+        .filter(any_of_them)
+        .into_tuple::<(Uuid, String, String, bool, Option<Uuid>, Option<String>)>()
+        .all(db)
+        .await
+        .map_err(|e| {
+            eprintln!("permission holders lookup error: {e}");
+            AuthError::DbTimeout
+        })?;
+    let mut assignments: HashMap<Uuid, Vec<PermissionAssignmentRow>> = HashMap::new();
+    for (user_id, domain, action, is_scopeable, scope_department_id, scope_path) in rows {
+        assignments
+            .entry(user_id)
+            .or_default()
+            .push(PermissionAssignmentRow {
+                domain,
+                action,
+                is_scopeable,
+                scope_department_id,
+                scope_path,
+            });
+    }
+    Ok(assignments
+        .into_iter()
+        .map(|(user_id, rows)| (user_id, PermissionGrants::from_rows(&[], rows)))
+        .collect())
 }
 
 pub async fn load_department_paths<C: ConnectionTrait>(
