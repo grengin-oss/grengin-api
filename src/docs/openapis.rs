@@ -15,7 +15,9 @@ use crate::dto::admin_department::{
     Department, DepartmentCreate, DepartmentListQuery, DepartmentMembersResponse, DepartmentMove,
     DepartmentTree, DepartmentTreeNode, DepartmentTreeQuery, DepartmentsListResponse,
 };
-use crate::dto::admin_department_budget::{DepartmentBudgetStatus, SubDepartmentBudgetDto};
+use crate::dto::admin_department_budget::{
+    DepartmentBudgetStatus, MonthlyBudgetSummaryDto, SubDepartmentBudgetDto,
+};
 use crate::dto::admin_embedding::{EmbeddingConfigResponse, EmbeddingConfigUpdateRequest};
 use crate::dto::admin_mcp::{McpAccessDefault, McpServerAccess};
 use crate::dto::admin_reconfigure_dto::{
@@ -68,9 +70,12 @@ use crate::dto::mcp::{
     McpTool, McpToolAccess, McpToolAccessUpdate, McpToolExecution, McpToolSummary, McpTools,
     McpUserConnection, McpUserConnections, PaginatedMcpServers, PaginatedMcpToolExecutions,
 };
+use crate::dto::me::BudgetRaiseRequestResponse;
+use crate::dto::me::BudgetStatusLevel;
 use crate::dto::me::EffectivePermissionsResponse;
 use crate::dto::me::MeDepartmentUsersResponse;
 use crate::dto::me::MetadataResponse;
+use crate::dto::me::MyBudgetStatus;
 use crate::dto::me::UpdateMetadataRequest;
 use crate::dto::models::{
     GlobalAttachments, ModelInfo, PriceTierInfo, PricingTier, ProviderInfo, SpecialtyInfo,
@@ -285,6 +290,8 @@ use utoipa::OpenApi;
         mcp::get_mcp_effective_access,
         me::get_my_permissions,
         me::get_my_usage,
+        me::get_my_budget,
+        me::request_my_budget_raise,
         notifications::list_my_notifications,
         notifications::mark_notification_read,
         notifications::stream_my_notifications,
@@ -296,6 +303,7 @@ use utoipa::OpenApi;
         me::get_my_metadata,
         me::update_my_metadata,
         admin_department_budgets::get_department_budget,
+        admin_department_budgets::get_monthly_budget_summary,
         projects::list_projects,
         projects::create_project,
         projects::get_project,
@@ -451,6 +459,7 @@ use utoipa::OpenApi;
             DepartmentMove,
             SubDepartmentBudgetDto,
             DepartmentBudgetStatus,
+            MonthlyBudgetSummaryDto,
             PermissionDto,
             PermissionsResponse,
             RoleDto,
@@ -513,6 +522,9 @@ use utoipa::OpenApi;
             EffectivePermissionsResponse,
             MetadataResponse,
             UpdateMetadataRequest,
+            MyBudgetStatus,
+            BudgetStatusLevel,
+            BudgetRaiseRequestResponse,
             McpEffectiveAccessResponse,
             McpEffectiveServerAccess,
             McpEffectiveToolAccess,

@@ -83,6 +83,7 @@ pub mod mcp_service;
 pub mod mcp_tool_sync;
 pub mod mcp_tools;
 pub mod mcp_viewer;
+pub mod me_budget;
 pub mod me_helpers;
 pub mod me_skills_helpers;
 pub mod memory_budget;

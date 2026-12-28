@@ -34,9 +34,9 @@ use crate::{
         },
         common::SortRule,
         me::{
-            AdministeredDepartmentUsersQuery, EffectivePermissionsResponse,
-            MeDepartmentUsersResponse, MetadataResponse, OwnUsage, OwnUsageQuery,
-            UpdateMetadataRequest,
+            AdministeredDepartmentUsersQuery, BudgetRaiseRequestResponse,
+            EffectivePermissionsResponse, MeDepartmentUsersResponse, MetadataResponse,
+            MyBudgetStatus, OwnUsage, OwnUsageQuery, UpdateMetadataRequest,
         },
     },
     models::{departments, user_role_assignments, users, users::UserStatus},
@@ -47,6 +47,7 @@ use crate::{
     services::{
         analytics,
         authorization::{AuthorizationService, is_path_within_scope},
+        me_budget,
         me_helpers::{
             AdministeredScope, load_administered_department_ids,
             load_administered_department_paths, load_my_metadata,
@@ -170,6 +171,47 @@ pub async fn get_my_usage(
     Query(query): Query<OwnUsageQuery>,
 ) -> Result<Json<OwnUsage>, AuthError> {
     own_usage::load(&app_state.database, claims.user_id, query)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    get,
+    path = "/me/budget",
+    summary = "Get your department budget",
+    tag = "me",
+    responses(
+        (status = 200, content_type = "application/json", body = MyBudgetStatus),
+        (status = 401, content_type = "application/json", body = Error),
+        (status = 503, content_type = "application/json", body = Error)
+    )
+)]
+pub async fn get_my_budget(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+) -> Result<Json<MyBudgetStatus>, AuthError> {
+    me_budget::load(&app_state.database, claims.user_id)
+        .await
+        .map(Json)
+}
+
+#[utoipa::path(
+    post,
+    path = "/me/budget/raise-request",
+    summary = "Ask for your department budget to be raised",
+    tag = "me",
+    responses(
+        (status = 200, content_type = "application/json", body = BudgetRaiseRequestResponse),
+        (status = 400, content_type = "application/json", body = Error),
+        (status = 401, content_type = "application/json", body = Error),
+        (status = 503, content_type = "application/json", body = Error)
+    )
+)]
+pub async fn request_my_budget_raise(
+    claims: Claims,
+    State(app_state): State<SharedState>,
+) -> Result<Json<BudgetRaiseRequestResponse>, AuthError> {
+    me_budget::request_raise(&app_state, claims.user_id)
         .await
         .map(Json)
 }

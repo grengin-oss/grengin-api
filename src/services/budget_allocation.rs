@@ -229,6 +229,59 @@ pub async fn sum_department_cost_in_range(
     sum_spending_cost(db, members, start, end).await
 }
 
+/// Monthly department-budget totals for the Control Hub Overview card. Counts only departments that
+/// run a *monthly* budget (`budget_period = monthly`, `budget_allocated > 0`).
+pub struct MonthlyBudgetSummary {
+    pub total_allocated: Decimal,
+    pub total_used: Decimal,
+    pub department_count: u32,
+    pub period_start: DateTime<Utc>,
+    pub period_end: DateTime<Utc>,
+}
+
+/// Sum the allocation and this-month spend of every department on a monthly budget.
+///
+/// The spending-member set of one budget owner stops wherever a descendant takes its own budget, so
+/// the sets of distinct monthly owners are disjoint. Their union therefore sums spend exactly once —
+/// a parent and a funded child on the same monthly budget are never double-counted.
+pub async fn monthly_budget_summary(
+    db: &DatabaseConnection,
+) -> Result<MonthlyBudgetSummary, sea_orm::DbErr> {
+    let (period_start, period_end) = period_bounds(&BudgetPeriod::Monthly, Utc::now());
+
+    let owners: Vec<(Uuid, Decimal)> = departments::Entity::find()
+        .select_only()
+        .column(departments::Column::Id)
+        .column(departments::Column::BudgetAllocated)
+        .filter(departments::Column::BudgetPeriod.eq(BudgetPeriod::Monthly))
+        .filter(departments::Column::BudgetAllocated.gt(Decimal::ZERO))
+        .into_tuple::<(Uuid, Decimal)>()
+        .all(db)
+        .await?;
+
+    let total_allocated: Decimal = owners.iter().map(|(_, allocated)| *allocated).sum();
+    let department_count = owners.len() as u32;
+
+    let total_used = if owners.is_empty() {
+        Decimal::ZERO
+    } else {
+        let nodes = load_budget_nodes(db).await?;
+        let mut members: HashSet<Uuid> = HashSet::new();
+        for (id, _) in &owners {
+            members.extend(budget_spending_members(&nodes, *id));
+        }
+        sum_spending_cost(db, members, period_start, period_end).await?
+    };
+
+    Ok(MonthlyBudgetSummary {
+        total_allocated,
+        total_used,
+        department_count,
+        period_start,
+        period_end,
+    })
+}
+
 pub async fn sum_parent_cost_after_allocation<C: ConnectionTrait>(
     db: &C,
     parent: Uuid,
