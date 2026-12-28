@@ -28,7 +28,8 @@ use crate::{
         auth_audit::{build_audit_payload, record_auth_event},
         authorization::AuthorizationService,
         permission_grants::{
-            DepartmentScope, PermissionGrants, load_department_path, load_user_department_paths,
+            DepartmentScope, PermissionGrants, load_active_holders, load_department_path,
+            load_user_department_paths,
         },
     },
 };
@@ -312,6 +313,21 @@ pub async fn ensure_budget_change_allowed<C: ConnectionTrait>(
         DepartmentScope::from_path(allocator_path.as_deref()),
     );
     finish(db, actor_id, Some(department_id), result).await
+}
+
+// Everyone the check above would let change a budget with this allocator.
+pub async fn budget_allocator_ids<C: ConnectionTrait>(
+    db: &C,
+    allocator_department_id: Option<Uuid>,
+) -> Result<Vec<Uuid>, AuthError> {
+    let allocator_path = load_department_path(db, allocator_department_id).await?;
+    let allocator = DepartmentScope::from_path(allocator_path.as_deref());
+    Ok(load_active_holders(db, PERMISSION_BUDGET_ALLOCATE)
+        .await?
+        .into_iter()
+        .filter(|(_, grants)| check_budget_change(grants, allocator).is_ok())
+        .map(|(user_id, _)| user_id)
+        .collect())
 }
 
 async fn finish<C: ConnectionTrait>(

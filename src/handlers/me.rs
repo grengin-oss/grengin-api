@@ -180,6 +180,7 @@ pub async fn get_my_usage(
     path = "/me/budget",
     summary = "Get your department budget",
     tag = "me",
+    description = "The budget the caller's chats are charged to, in USD. A department without its own budget shares the nearest one above it, so department_name may be a department above the caller's. limit is what that department keeps after funding other departments, spent + remaining = limit, and used_ratio runs from 0 to 1. status is low when 20% or less is left, as in the budget.low notification. blocked is true when chat refuses new messages; that can also come from a used-up budget further up, while status is still on_track. When nothing limits the caller, only configured and blocked are returned, both false.",
     responses(
         (status = 200, content_type = "application/json", body = MyBudgetStatus),
         (status = 401, content_type = "application/json", body = Error),
@@ -200,6 +201,7 @@ pub async fn get_my_budget(
     path = "/me/budget/raise-request",
     summary = "Ask for your department budget to be raised",
     tag = "me",
+    description = "Sends a budget.raise_requested notification to everyone who may change the budget that limits the caller. department_id says which budget that is: the caller's, or the one further up that is used up and pauses them. Each amount is asked for once per period; after that already_requested is true until the budget is changed. notified is 0 when nobody can change it. Returns 400 when the caller has no budget.",
     responses(
         (status = 200, content_type = "application/json", body = BudgetRaiseRequestResponse),
         (status = 400, content_type = "application/json", body = Error),

@@ -26,7 +26,8 @@ use crate::{
     },
     services::{
         budget_allocation::{
-            BudgetHealth, get_department_budget_status, refresh_department_budget_available,
+            BudgetHealth, DepartmentBudgetStatus, get_department_budget_status,
+            refresh_department_budget_available,
         },
         notifications::emit_budget_alerts,
     },
@@ -117,12 +118,19 @@ pub async fn department_budget_status(
             eprintln!("get department budget status error: {e}");
             AppError::DbTimeout
         })?;
-    let gate = if status.blocked_from_above {
+    Ok((
+        budget_status_gate(&status),
+        status.available,
+        status.allocated > Decimal::ZERO,
+    ))
+}
+
+pub fn budget_status_gate(status: &DepartmentBudgetStatus) -> DepartmentBudgetGate {
+    if status.blocked_by.is_some() {
         DepartmentBudgetGate::Block
     } else {
         department_budget_gate(status.allocated, status.available, &status.action_on_exceed)
-    };
-    Ok((gate, status.available, status.allocated > Decimal::ZERO))
+    }
 }
 
 // `price_per_image` is given only for an image request, which is the one kind charged by it.

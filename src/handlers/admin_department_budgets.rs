@@ -27,7 +27,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use migration::Expr;
-use rust_decimal::{Decimal, prelude::ToPrimitive};
+use rust_decimal::Decimal;
 use sea_orm::{ColumnTrait, EntityTrait, FromQueryResult, QueryFilter, QuerySelect};
 use uuid::Uuid;
 
@@ -185,6 +185,7 @@ pub async fn get_department_budget(
     path = "/admin/budgets/monthly-summary",
     summary = "Monthly department-budget totals for the Overview card",
     tag = "admin",
+    description = "Totals in USD for departments with a monthly budget. A share handed to a department below is part of the budget above it and is counted once. department_count is the number of departments with a monthly budget; 0 means there are none.",
     responses(
         (status = 200, content_type = "application/json", body = MonthlyBudgetSummaryDto, description = "Monthly budget totals and usage"),
         (status = 401, content_type = "application/json", body = Error, description = "Invalid/expired token (code=6103)"),
@@ -207,30 +208,11 @@ pub async fn get_monthly_budget_summary(
         )
         .await?;
 
-    let summary = budget_allocation::monthly_budget_summary(&app_state.database)
+    budget_allocation::monthly_budget_summary(&app_state.database)
         .await
+        .map(|summary| (StatusCode::OK, Json(summary)))
         .map_err(|e| {
             eprintln!("monthly budget summary error: {e}");
             AuthError::DbTimeout
-        })?;
-
-    let total_allocated = summary.total_allocated.to_f32().unwrap_or(0.0);
-    let total_used = summary.total_used.to_f32().unwrap_or(0.0);
-    let used_ratio = if total_allocated > 0.0 {
-        (total_used / total_allocated).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    Ok((
-        StatusCode::OK,
-        Json(MonthlyBudgetSummaryDto {
-            total_allocated,
-            total_used,
-            used_ratio,
-            department_count: summary.department_count,
-            period_start: summary.period_start,
-            period_end: summary.period_end,
-        }),
-    ))
+        })
 }

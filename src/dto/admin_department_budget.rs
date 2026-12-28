@@ -29,15 +29,12 @@ pub struct DepartmentBudgetStatus {
     pub sub_department_budgets: Vec<SubDepartmentBudgetDto>,
 }
 
-/// Control Hub Overview "department budget" card: monthly budgets only. Amounts are USD; unknown
-/// totals are `0.0` with `department_count = 0`, so the card can tell "no monthly budgets" from a
-/// real zero spend. `used_ratio` is `total_used / total_allocated`, clamped to 0.0–1.0.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MonthlyBudgetSummaryDto {
-    pub total_allocated: f32,
-    pub total_used: f32,
-    pub used_ratio: f32,
-    pub department_count: u32,
+    pub total_allocated: f64,
+    pub total_used: f64,
+    pub used_ratio: f64,
+    pub department_count: usize,
     pub period_start: DateTime<Utc>,
     pub period_end: DateTime<Utc>,
 }
