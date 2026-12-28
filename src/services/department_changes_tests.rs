@@ -3,7 +3,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, PaginatorTrait,
@@ -15,15 +15,18 @@ use crate::{
     auth::{claims::Claims, error::AuthError},
     dto::{
         admin_department::{
-            Department, DepartmentCreate, DepartmentModelKey, DepartmentMove, DepartmentUpdate,
+            Department, DepartmentCreate, DepartmentListQuery, DepartmentModelKey, DepartmentMove,
+            DepartmentTreeQuery, DepartmentUpdate,
         },
         admin_department_budget::DepartmentBudgetStatus,
     },
     handlers::{
         admin_department::{
-            create_department, delete_department, move_department, update_department,
+            create_department, delete_department, get_departments_tree, list_departments,
+            move_department, update_department,
         },
         admin_department_budgets::get_department_budget,
+        me::{get_my_administered_departments_list, get_my_administered_departments_tree},
     },
     models::{
         auth_audit_events,
@@ -824,5 +827,61 @@ async fn the_right_to_set_budgets_changes_nothing_else() {
     assert!(org.relocate(finance, team, elsewhere).await.is_err());
     assert!(org.delete(finance, team).await.is_err());
     assert_eq!(org.stored(team).await, before);
+    org.remove().await;
+}
+
+// An editor that isn't told would save its own default and could stop a budget from blocking.
+#[tokio::test]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn every_department_answer_says_what_happens_when_the_budget_is_used_up() {
+    let org = Organization::create().await;
+    let team = org.add(org.owner, None, vec![org.manager]).await.unwrap();
+    for action in [ActionOnExceed::Block, ActionOnExceed::Warn] {
+        let set = DepartmentUpdate {
+            budget_allocated: Some(10.0),
+            action_on_exceed: Some(action),
+            ..no_change()
+        };
+        let saved = org.update(org.owner, team, set).await.expect("save");
+        assert_eq!(saved.action_on_exceed, action);
+
+        for actor in [org.owner, org.manager] {
+            let all = || DepartmentListQuery {
+                parent_id: None,
+                include_children: true,
+                search: None,
+                sort: None,
+                ascending: None,
+            };
+            let whole = || DepartmentTreeQuery {
+                root_id: None,
+                max_depth: None,
+            };
+            let state = || State(org.state.clone());
+            let mut said = Vec::new();
+            if actor == org.owner {
+                let (_, Json(list)) = list_departments(claims(actor), state(), Query(all()))
+                    .await
+                    .expect("list");
+                let (_, Json(tree)) = get_departments_tree(claims(actor), state(), Query(whole()))
+                    .await
+                    .expect("tree");
+                said.extend(list.departments.iter().map(|d| d.action_on_exceed));
+                said.extend(tree.tree.iter().map(|d| d.action_on_exceed));
+            } else {
+                let (_, Json(list)) =
+                    get_my_administered_departments_list(claims(actor), state(), Query(all()))
+                        .await
+                        .expect("own list");
+                let (_, Json(tree)) =
+                    get_my_administered_departments_tree(claims(actor), state(), Query(whole()))
+                        .await
+                        .expect("own tree");
+                said.extend(list.departments.iter().map(|d| d.action_on_exceed));
+                said.extend(tree.tree.iter().map(|d| d.action_on_exceed));
+            }
+            assert_eq!(said, [action, action]);
+        }
+    }
     org.remove().await;
 }

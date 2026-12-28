@@ -83,6 +83,7 @@ pub struct Department {
     pub budget_available: f64,
     pub budget_used: f64,
     pub budget_period: BudgetPeriod,
+    pub action_on_exceed: ActionOnExceed,
     pub retention_days: Option<i32>,
     #[serde(default)]
     pub allowed_models: Vec<DepartmentModelKey>,
@@ -107,6 +108,7 @@ pub struct DepartmentTreeNode {
     pub budget_available: f64,
     pub budget_used: f64,
     pub budget_period: BudgetPeriod,
+    pub action_on_exceed: ActionOnExceed,
     pub retention_days: Option<i32>,
     #[serde(default)]
     pub allowed_models: Vec<DepartmentModelKey>,
@@ -205,6 +207,8 @@ pub struct DepartmentTreeRow {
     pub budget_allocated: Decimal,
     #[sea_orm(from_alias = "budgetPeriod")]
     pub budget_period: BudgetPeriod,
+    #[sea_orm(from_alias = "actionOnExceed")]
+    pub action_on_exceed: ActionOnExceed,
     #[sea_orm(from_alias = "retentionDays")]
     pub retention_days: Option<i32>,
     #[sea_orm(from_alias = "createdAt")]
