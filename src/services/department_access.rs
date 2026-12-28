@@ -116,10 +116,7 @@ pub fn check_budget_save(
     department: DepartmentScope<'_>,
     allocator: DepartmentScope<'_>,
 ) -> Result<(), DepartmentChangeDenial> {
-    let can_see = [PERMISSION_DEPARTMENTS_VIEW, PERMISSION_DEPARTMENTS_MANAGE]
-        .iter()
-        .any(|permission| grants.holds(permission, department));
-    if !can_see {
+    if !grants.holds(PERMISSION_DEPARTMENTS_VIEW, department) {
         return Err(DepartmentChangeDenial::DepartmentOutsideScope);
     }
     check_budget_change(grants, allocator)
@@ -360,11 +357,7 @@ pub async fn budget_saver_ids<C: ConnectionTrait>(
     let allocator = DepartmentScope::from_path(allocator_path.as_deref());
     let holders = load_active_holders(
         db,
-        &[
-            PERMISSION_DEPARTMENTS_VIEW,
-            PERMISSION_DEPARTMENTS_MANAGE,
-            PERMISSION_BUDGET_ALLOCATE,
-        ],
+        &[PERMISSION_DEPARTMENTS_VIEW, PERMISSION_BUDGET_ALLOCATE],
     )
     .await?;
     Ok(holders
@@ -410,6 +403,7 @@ mod tests {
         PermissionGrants::from_rows(
             &[],
             vec![
+                grant("departments:view", true, Some(scope)),
                 grant("departments:manage", true, Some(scope)),
                 grant("budget:allocate", true, Some(scope)),
             ],
@@ -420,6 +414,7 @@ mod tests {
         PermissionGrants::from_rows(
             &[],
             vec![
+                grant("departments:view", true, None),
                 grant("departments:manage", true, None),
                 grant("budget:allocate", true, None),
             ],
@@ -599,27 +594,39 @@ mod tests {
     fn saving_a_budget_needs_the_right_to_set_it_and_to_see_the_department() {
         let team = DepartmentScope::Department("a.b");
         let above = DepartmentScope::Department("a");
-        let only = |permission: &str| {
-            PermissionGrants::from_rows(&[], vec![grant(permission, true, None)])
+        let holding = |permissions: &[&str]| {
+            let rows = permissions
+                .iter()
+                .map(|key| grant(key, true, None))
+                .collect();
+            PermissionGrants::from_rows(&[], rows)
         };
-        let finance = PermissionGrants::from_rows(
-            &[],
-            vec![
-                grant("departments:view", true, None),
-                grant("budget:allocate", true, None),
-            ],
+        assert_eq!(
+            check_budget_save(
+                &holding(&["departments:view", "budget:allocate"]),
+                team,
+                above
+            ),
+            Ok(())
         );
-        assert_eq!(check_budget_save(&finance, team, above), Ok(()));
         assert_eq!(
             check_budget_save(&department_admin("a"), team, above),
             Ok(())
         );
         assert_eq!(
-            check_budget_save(&only("budget:allocate"), team, above),
+            check_budget_save(
+                &holding(&["departments:manage", "budget:allocate"]),
+                team,
+                above
+            ),
             Err(DepartmentChangeDenial::DepartmentOutsideScope)
         );
         assert_eq!(
-            check_budget_save(&only("departments:manage"), team, above),
+            check_budget_save(
+                &holding(&["departments:view", "departments:manage"]),
+                team,
+                above
+            ),
             Err(DepartmentChangeDenial::BudgetAllocatorOutsideScope)
         );
         assert_eq!(

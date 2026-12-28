@@ -733,7 +733,7 @@ pub async fn get_department_by_id(
 #[utoipa::path(
     put, path = "/admin/departments/{department_id}",
     summary = "Update a department",
-    description = "Needs departments:manage on the department. A new budget also needs budget:allocate on the department above it, or organization-wide for a top-level department. An update that sends only budget_allocated, budget_period or action_on_exceed needs just departments:view on the department instead of departments:manage. Returns 403 without these rights.",
+    description = "Needs departments:manage on the department. A new budget also needs departments:view on the department and budget:allocate on the one above it, or organization-wide for a top-level department. An update that sends only budget_allocated, budget_period or action_on_exceed needs just these two and not departments:manage. Returns 403 without these rights.",
     tag = "admin", params( ("department_id" = Uuid, Path, description = "Department id") ),
     request_body = DepartmentUpdate,
     responses(

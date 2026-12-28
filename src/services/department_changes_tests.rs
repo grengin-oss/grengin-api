@@ -707,7 +707,7 @@ async fn the_right_to_set_budgets_changes_nothing_else() {
     let team = org.add(org.owner, Some(top), vec![]).await.unwrap();
     let elsewhere = org.add(org.owner, None, vec![]).await.unwrap();
     org.fund(top, 100.0, BudgetPeriod::Monthly).await;
-    let [finance, team_finance, blind] = std::array::from_fn(|_| Uuid::new_v4());
+    let [finance, team_finance, blind, blind_manager] = std::array::from_fn(|_| Uuid::new_v4());
     org.person_with(finance, "Finance Admin", &[], None).await;
     org.person_with(
         team_finance,
@@ -718,6 +718,13 @@ async fn the_right_to_set_budgets_changes_nothing_else() {
     .await;
     org.person_with(blind, "Blind finance", &["budget:allocate"], None)
         .await;
+    org.person_with(
+        blind_manager,
+        "Blind manager",
+        &["departments:manage", "budget:allocate"],
+        None,
+    )
+    .await;
 
     let budget = |usd| DepartmentUpdate {
         budget_allocated: Some(usd),
@@ -794,6 +801,7 @@ async fn the_right_to_set_budgets_changes_nothing_else() {
         ("the top of its own scope", team_finance, top),
         ("another tree", team_finance, elsewhere),
         ("a department it can't see", blind, team),
+        ("one it manages but can't see", blind_manager, team),
         ("no rights", org.member, team),
     ] {
         assert!(
@@ -804,6 +812,14 @@ async fn the_right_to_set_budgets_changes_nothing_else() {
             "{what}"
         );
     }
+    let renamed = DepartmentUpdate {
+        name: Some("Renamed".into()),
+        ..budget(60.0)
+    };
+    assert!(matches!(
+        org.update(blind_manager, team, renamed).await,
+        Err(AuthError::PermissionDenied)
+    ));
     assert!(org.add(finance, Some(top), vec![]).await.is_err());
     assert!(org.relocate(finance, team, elsewhere).await.is_err());
     assert!(org.delete(finance, team).await.is_err());

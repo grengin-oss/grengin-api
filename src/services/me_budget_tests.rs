@@ -215,6 +215,17 @@ impl Workspace {
         asked
     }
 
+    async fn allocated(&self, department: Uuid) -> Decimal {
+        departments::Entity::find_by_id(department)
+            .select_only()
+            .column(departments::Column::BudgetAllocated)
+            .into_tuple()
+            .one(&self.fresh.db)
+            .await
+            .expect("department")
+            .expect("department row")
+    }
+
     async fn cached_available(&self, department: Uuid) -> Decimal {
         departments::Entity::find_by_id(department)
             .select_only()
@@ -316,8 +327,14 @@ async fn reading_the_meter_changes_nothing() {
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
 async fn a_raise_request_reaches_only_people_who_can_grant_it() {
     let w = Workspace::create().await;
-    let [own_admin, parent_admin, other_admin, suspended, viewer] =
-        std::array::from_fn(|_| Uuid::new_v4());
+    let [
+        own_admin,
+        parent_admin,
+        other_admin,
+        suspended,
+        viewer,
+        blind,
+    ] = std::array::from_fn(|_| Uuid::new_v4());
     let other = Uuid::new_v4();
     w.run(&format!(
         r#"INSERT INTO departments (id, name, description, "parentId", path, depth, "budgetAllocated", "budgetPeriod", "actionOnExceed", "createdAt", "updatedAt")
@@ -333,6 +350,16 @@ async fn a_raise_request_reaches_only_people_who_can_grant_it() {
     w.person(suspended, "suspended", "Finance Admin", None)
         .await;
     w.person(viewer, "viewer", "Observer", None).await;
+    w.run(
+        r#"INSERT INTO roles (id, name, "isSystem", "createdAt", "updatedAt")
+             VALUES (gen_random_uuid(), 'Blind manager', false, now(), now());
+           INSERT INTO role_permissions ("roleId", "permissionId")
+             SELECT r.id, p.id FROM roles r, permissions p
+             WHERE r.name = 'Blind manager'
+               AND p.domain || ':' || p.action IN ('departments:manage', 'budget:allocate');"#,
+    )
+    .await;
+    w.person(blind, "blind", "Blind manager", None).await;
     w.run(&format!(
         "UPDATE users SET status = 'suspended' WHERE id = '{suspended}'"
     ))
@@ -354,11 +381,12 @@ async fn a_raise_request_reaches_only_people_who_can_grant_it() {
             .await
             .expect("a notified person can save the increase");
     }
-    for person in [own_admin, other_admin, viewer] {
+    for person in [own_admin, other_admin, viewer, blind] {
         assert!(matches!(
             w.save_budget(person, 95.0).await,
             Err(AuthError::PermissionDenied)
         ));
+        assert_eq!(w.allocated(w.sales).await, Decimal::from(92), "not saved");
     }
     w.remove().await;
 }
