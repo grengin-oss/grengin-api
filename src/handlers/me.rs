@@ -201,7 +201,7 @@ pub async fn get_my_budget(
     path = "/me/budget/raise-request",
     summary = "Ask for your department budget to be raised",
     tag = "me",
-    description = "Sends a budget.raise_requested notification to everyone who can save a new amount for the budget that limits the caller, which takes both departments:manage on that department and budget:allocate on the one above it, or organization-wide for a top-level department. department_id says which budget that is, the same one GET /me/budget reports. Each amount is asked for once per period; after that already_requested is true until the budget is changed. When notified is 0 and already_requested is false, nobody can change it and no request was sent. Returns 400 when the caller has no budget and 409 when their team or budget keeps changing during the request; asking again is safe.",
+    description = "Sends a budget.raise_requested notification to everyone who can save a new amount for the budget that limits the caller, which takes budget:allocate on the department above it, or organization-wide for a top-level department. department_id says which budget that is, the same one GET /me/budget reports. Each amount is asked for once per period; after that already_requested is true until the budget is changed. When notified is 0 and already_requested is false, nobody can change it and no request was sent. Returns 400 when the caller has no budget and 409 when their team or budget keeps changing during the request; asking again is safe.",
     responses(
         (status = 200, content_type = "application/json", body = BudgetRaiseRequestResponse),
         (status = 400, content_type = "application/json", body = Error),

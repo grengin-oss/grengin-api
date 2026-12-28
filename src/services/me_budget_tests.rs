@@ -194,8 +194,15 @@ impl Workspace {
         serde_json::to_value(summary).unwrap()
     }
 
+    // The people who can save any budget here, in the order `asked` lists them.
+    fn approvers(&self) -> Vec<Uuid> {
+        let mut approvers = vec![self.owner, self.finance];
+        approvers.sort_unstable();
+        approvers
+    }
+
     async fn asked(&self, department: Uuid) -> Vec<Uuid> {
-        notifications::Entity::find()
+        let mut asked: Vec<Uuid> = notifications::Entity::find()
             .select_only()
             .column(notifications::Column::UserId)
             .filter(notifications::Column::Kind.eq("budget.raise_requested"))
@@ -203,7 +210,9 @@ impl Workspace {
             .into_tuple()
             .all(&self.fresh.db)
             .await
-            .expect("notifications")
+            .expect("notifications");
+        asked.sort_unstable();
+        asked
     }
 
     async fn cached_available(&self, department: Uuid) -> Decimal {
@@ -333,19 +342,19 @@ async fn a_raise_request_reaches_only_people_who_can_grant_it() {
     let result = w.ask().await.expect("request");
     assert_eq!(
         result,
-        json!({"department_id": w.sales, "notified": 2, "already_requested": false})
+        json!({"department_id": w.sales, "notified": 3, "already_requested": false})
     );
     assert_eq!(
         BTreeSet::from_iter(w.asked(w.sales).await),
-        BTreeSet::from([w.owner, parent_admin])
+        BTreeSet::from([w.owner, w.finance, parent_admin])
     );
 
-    for (person, usd) in [(w.owner, 85.0), (parent_admin, 90.0)] {
+    for (person, usd) in [(w.owner, 85.0), (parent_admin, 90.0), (w.finance, 92.0)] {
         w.save_budget(person, usd)
             .await
             .expect("a notified person can save the increase");
     }
-    for person in [w.finance, own_admin, other_admin, viewer] {
+    for person in [own_admin, other_admin, viewer] {
         assert!(matches!(
             w.save_budget(person, 95.0).await,
             Err(AuthError::PermissionDenied)
@@ -359,8 +368,8 @@ async fn a_raise_request_reaches_only_people_who_can_grant_it() {
 async fn a_request_nobody_can_grant_says_so() {
     let w = Workspace::create().await;
     w.run(&format!(
-        "UPDATE users SET status = 'suspended' WHERE id = '{}'",
-        w.owner
+        "UPDATE users SET status = 'suspended' WHERE id IN ('{}', '{}')",
+        w.owner, w.finance
     ))
     .await;
     w.spend(w.sales, 80).await;
@@ -393,9 +402,9 @@ async fn a_request_that_waited_follows_the_member_to_the_new_team() {
         .expect("request");
     assert_eq!(
         result,
-        json!({"department_id": other, "notified": 1, "already_requested": false})
+        json!({"department_id": other, "notified": 2, "already_requested": false})
     );
-    assert_eq!(w.asked(other).await, [w.owner]);
+    assert_eq!(w.asked(other).await, w.approvers());
     assert!(w.asked(w.sales).await.is_empty(), "the old team");
     w.remove().await;
 }
@@ -482,7 +491,7 @@ async fn a_budget_above_that_pauses_the_team_is_the_one_to_raise() {
     );
     let result = w.ask().await.expect("request");
     assert_eq!(result["department_id"], json!(w.company));
-    assert_eq!(w.asked(w.company).await, [w.owner]);
+    assert_eq!(w.asked(w.company).await, w.approvers());
     assert!(w.asked(w.sales).await.is_empty());
     w.remove().await;
 }
@@ -499,7 +508,7 @@ async fn requests_repeat_only_after_the_budget_changed() {
         .filter(|result| result.as_ref().expect("request")["already_requested"] == json!(false))
         .count();
     assert_eq!(sent, 1, "requests at the same moment");
-    assert_eq!(w.asked(w.sales).await, [w.owner]);
+    assert_eq!(w.asked(w.sales).await, w.approvers());
 
     w.fund(w.sales, 90, "yearly").await;
     w.spend(w.sales, 10).await;
@@ -512,7 +521,7 @@ async fn requests_repeat_only_after_the_budget_changed() {
         w.ask().await.expect("request")["already_requested"],
         json!(true)
     );
-    assert_eq!(w.asked(w.sales).await.len(), 2);
+    assert_eq!(w.asked(w.sales).await.len(), 4);
     w.remove().await;
 }
 

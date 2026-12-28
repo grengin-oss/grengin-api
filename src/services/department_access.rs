@@ -15,8 +15,8 @@ use crate::{
     auth::{
         error::AuthError,
         permissions::{
-            PERMISSION_BUDGET_ALLOCATE, PERMISSION_DEPARTMENTS_MANAGE, PERMISSION_USERS_MANAGE,
-            ROLE_USER,
+            PERMISSION_BUDGET_ALLOCATE, PERMISSION_DEPARTMENTS_MANAGE, PERMISSION_DEPARTMENTS_VIEW,
+            PERMISSION_USERS_MANAGE, ROLE_USER,
         },
     },
     dto::admin_department::DepartmentChangeDeniedPayload,
@@ -109,14 +109,17 @@ pub fn check_budget_change(
     }
 }
 
-// Saving a budget edits the department it belongs to, so it takes the right to manage that
+// Saving a budget answers with the department it belongs to, so it takes the right to see that
 // department as well.
 pub fn check_budget_save(
     grants: &PermissionGrants,
     department: DepartmentScope<'_>,
     allocator: DepartmentScope<'_>,
 ) -> Result<(), DepartmentChangeDenial> {
-    if !grants.holds(PERMISSION_DEPARTMENTS_MANAGE, department) {
+    let can_see = [PERMISSION_DEPARTMENTS_VIEW, PERMISSION_DEPARTMENTS_MANAGE]
+        .iter()
+        .any(|permission| grants.holds(permission, department));
+    if !can_see {
         return Err(DepartmentChangeDenial::DepartmentOutsideScope);
     }
     check_budget_change(grants, allocator)
@@ -357,7 +360,11 @@ pub async fn budget_saver_ids<C: ConnectionTrait>(
     let allocator = DepartmentScope::from_path(allocator_path.as_deref());
     let holders = load_active_holders(
         db,
-        &[PERMISSION_DEPARTMENTS_MANAGE, PERMISSION_BUDGET_ALLOCATE],
+        &[
+            PERMISSION_DEPARTMENTS_VIEW,
+            PERMISSION_DEPARTMENTS_MANAGE,
+            PERMISSION_BUDGET_ALLOCATE,
+        ],
     )
     .await?;
     Ok(holders
@@ -589,12 +596,20 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_budget_needs_both_rights() {
+    fn saving_a_budget_needs_the_right_to_set_it_and_to_see_the_department() {
         let team = DepartmentScope::Department("a.b");
         let above = DepartmentScope::Department("a");
         let only = |permission: &str| {
             PermissionGrants::from_rows(&[], vec![grant(permission, true, None)])
         };
+        let finance = PermissionGrants::from_rows(
+            &[],
+            vec![
+                grant("departments:view", true, None),
+                grant("budget:allocate", true, None),
+            ],
+        );
+        assert_eq!(check_budget_save(&finance, team, above), Ok(()));
         assert_eq!(
             check_budget_save(&department_admin("a"), team, above),
             Ok(())

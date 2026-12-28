@@ -29,7 +29,8 @@ use crate::{
         budget_allocation::refresh_all_budget_available,
         department_access::{ensure_members_manageable, removed_members_join_parent},
         department_changes::{
-            check_department_move, check_department_update, check_new_department, settle_checks,
+            check_department_move, check_department_update, check_new_department,
+            ensure_department_update_allowed, settle_checks,
         },
         department_helpers::{
             delete_department_with_scoped_assignments, department_budget_snapshot,
@@ -732,11 +733,13 @@ pub async fn get_department_by_id(
 #[utoipa::path(
     put, path = "/admin/departments/{department_id}",
     summary = "Update a department",
+    description = "Needs departments:manage on the department. A new budget also needs budget:allocate on the department above it, or organization-wide for a top-level department. An update that sends only budget_allocated, budget_period or action_on_exceed needs just departments:view on the department instead of departments:manage. Returns 403 without these rights.",
     tag = "admin", params( ("department_id" = Uuid, Path, description = "Department id") ),
     request_body = DepartmentUpdate,
     responses(
         (status = 200, body = Department),
         (status = 401, content_type = "application/json", body = Error),
+        (status = 403, content_type = "application/json", body = Error),
         (status = 404, content_type = "application/json", body = Error),
         (status = 503, content_type = "application/json", body = Error), 
     )
@@ -748,14 +751,7 @@ pub async fn update_department(
     Json(req): Json<DepartmentUpdate>,
 ) -> Result<(StatusCode, Json<Department>), AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
-    authz
-        .ensure_permission(
-            claims.user_id,
-            PERMISSION_DEPARTMENTS_MANAGE,
-            Some(department_id),
-            PermissionScopeMode::RequireOrgWide,
-            Some(department_id),
-        )
+    ensure_department_update_allowed(&app_state.database, claims.user_id, department_id, &req)
         .await?;
 
     // Updates of one department queue on this lock before reading it, so each one reads, checks
