@@ -18,20 +18,22 @@ use crate::{
         error::AuthError,
         permissions::{PERMISSION_AI_PLATFORM_MANAGE, PERMISSION_AI_PLATFORM_VIEW},
     },
-    dto::admin_ai::{
-        AIEngineConnectionTest, AIEngineCreate, AIEngineDetail, AIEngineModels,
-        AIEnginePluginValidationResponse, AIEngineUpdate, AIEngineValidation, ModelDiscovery,
-        ModelDiscoveryStatus,
+    dto::{
+        admin_ai::{
+            AIEngineConnectionTest, AIEngineCreate, AIEngineDetail, AIEngineModels,
+            AIEnginePluginValidationResponse, AIEngineUpdate, AIEngineValidation, ModelDiscovery,
+            ModelDiscoveryStatus,
+        },
+        models::ModelInfo,
     },
     models::ai_engines::{self, ApiKeyStatus},
     services::{
         ai_engine_defaults::{GatewayStarter, catalog_starter_models, enabled_after_key},
         ai_engine_helpers::save_engine_if_unchanged,
         authorization::{AuthorizationService, PermissionScopeMode},
+        engine_models::EngineModelView,
         provider_chat::provider_error_class,
-        provider_models::{
-            ai_model_from_info, is_chat_selectable_model, merge_declared_models, to_model_info,
-        },
+        provider_models::{merge_declared_models, to_model_info},
         provider_runtime::{
             ProviderLoadError, build_provider, compile_engine, parse_manifest, parse_plugin_config,
             provider_plugin_version,
@@ -282,8 +284,8 @@ pub async fn test_engine_connection(
     if engine.plugin_config.is_some() {
         let probe = probe_custom_models(&engine, provider.as_ref()).await;
         let api_key_status = match probe.key_status.clone() {
-            Some(status) => update_validation(state, engine, status).await?,
-            None => engine.api_key_status,
+            Some(status) => update_validation(state, engine.clone(), status).await?,
+            None => engine.api_key_status.clone(),
         };
         return Ok(AIEngineConnectionTest {
             api_key_status: Some(api_key_status),
@@ -296,7 +298,7 @@ pub async fn test_engine_connection(
             .to_string(),
             models_available: probe.live_count,
             error_class: probe.error_class.clone(),
-            model_results: Some(probe.into_models()),
+            model_results: Some(probe.describe(&engine, &EngineModelView::load(state, None).await)),
         });
     }
     // A provider with no model-listing operation cannot be probed, so a compiled
@@ -334,18 +336,18 @@ pub async fn test_engine_connection(
 pub async fn discover_custom_engine_models(
     state: &SharedState,
     engine: &ai_engines::Model,
-) -> AIEngineModels {
+) -> (Vec<ModelInfo>, ModelDiscovery) {
     match build_provider(state, engine).await {
         Ok(provider) => probe_custom_models(engine, provider.as_ref())
             .await
-            .into_models(),
-        Err(error) => AIEngineModels {
-            models: Vec::new(),
-            discovery: Some(ModelDiscovery {
+            .into_listing(),
+        Err(error) => (
+            Vec::new(),
+            ModelDiscovery {
                 status: ModelDiscoveryStatus::Failed,
                 error_class: Some(load_error_class(&error).to_string()),
-            }),
-        },
+            },
+        ),
     }
 }
 
@@ -542,7 +544,7 @@ fn replacement_outcome(
 }
 
 struct ModelProbe {
-    models: Vec<crate::dto::admin_ai::AiModel>,
+    models: Vec<ModelInfo>,
     status: ModelDiscoveryStatus,
     error_class: Option<String>,
     live_count: Option<usize>,
@@ -551,14 +553,19 @@ struct ModelProbe {
 }
 
 impl ModelProbe {
-    fn into_models(self) -> AIEngineModels {
-        AIEngineModels {
-            models: self.models,
-            discovery: Some(ModelDiscovery {
+    fn into_listing(self) -> (Vec<ModelInfo>, ModelDiscovery) {
+        (
+            self.models,
+            ModelDiscovery {
                 status: self.status,
                 error_class: self.error_class,
-            }),
-        }
+            },
+        )
+    }
+
+    fn describe(self, engine: &ai_engines::Model, view: &EngineModelView) -> AIEngineModels {
+        let (models, discovery) = self.into_listing();
+        view.describe(engine, models, Some(discovery))
     }
 }
 
@@ -601,14 +608,6 @@ async fn probe_custom_models(
     let models = models
         .into_iter()
         .map(|model| to_model_info(&engine.engine_key, model))
-        .filter(is_chat_selectable_model)
-        .map(|model| {
-            let allowed = engine
-                .whitelist_models
-                .iter()
-                .any(|id| id == &model.key || id == &model.name);
-            ai_model_from_info(model, allowed)
-        })
         .collect();
     ModelProbe {
         models,
@@ -1324,10 +1323,11 @@ mod tests {
         row.whitelist_models = vec!["manual".into()];
         let provider =
             compile_engine(cfg.clone(), &row.engine_key, Some("synthetic".into()), None).unwrap();
+        let view = EngineModelView::built_in(Vec::new(), None);
         let first = probe_custom_models(&row, provider.as_ref()).await;
         assert_eq!(first.live_count, Some(2));
         assert_eq!(first.key_status, Some(ApiKeyStatus::Valid));
-        let first = first.into_models();
+        let first = first.describe(&row, &view);
         assert_eq!(first.discovery.unwrap().status, ModelDiscoveryStatus::Live);
         assert_eq!(
             first
@@ -1346,7 +1346,7 @@ mod tests {
             Some(ApiKeyStatus::NotValidated),
             "an outage says nothing about the key"
         );
-        let failed = failed.into_models();
+        let failed = failed.describe(&row, &view);
         let failure = failed.discovery.unwrap();
         assert_eq!(failure.status, ModelDiscoveryStatus::Failed);
         assert_eq!(failure.error_class.as_deref(), Some("http_status"));
@@ -1398,7 +1398,7 @@ mod tests {
         let configured = probe_custom_models(&row, static_only.as_ref()).await;
         assert_eq!(configured.live_count, None);
         assert_eq!(configured.key_status, None);
-        let configured = configured.into_models();
+        let configured = configured.describe(&row, &view);
         assert_eq!(
             configured.discovery.unwrap().status,
             ModelDiscoveryStatus::ConfiguredOnly

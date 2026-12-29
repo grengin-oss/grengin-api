@@ -9,8 +9,11 @@ use crate::{
         error::{AuthError, Error},
         permissions::{PERMISSION_AI_PLATFORM_MANAGE, PERMISSION_AI_PLATFORM_VIEW},
     },
-    dto::admin_ai::{
-        AIEngineDetail, AIEngineModels, AIEngineUpdate, AIEngineValidation, AIEnginesQuery,
+    dto::{
+        admin_ai::{
+            AIEngineDetail, AIEngineModels, AIEngineUpdate, AIEngineValidation, AIEnginesQuery,
+        },
+        models::ModelsQuery,
     },
     models::ai_engines::{self, ApiKeyStatus},
     services::ai_engine_helpers::{
@@ -21,15 +24,15 @@ use crate::{
         ai_engine_defaults::{catalog_starter_models, enabled_after_key},
         ai_plugin::{
             apply_base_url_override, apply_grengin_update, check_replacement_connection,
-            compile_key, discover_custom_engine_models, ensure_key_follows_destination,
-            ensure_plugin_config_fits, key_status_after_listing, require_enable_preconditions,
-            validate_custom_engine, validate_grengin_connection, validation_outcome,
+            compile_key, ensure_key_follows_destination, ensure_plugin_config_fits,
+            key_status_after_listing, require_enable_preconditions, validate_custom_engine,
+            validate_grengin_connection, validation_outcome,
         },
         authorization::{AuthorizationService, PermissionScopeMode},
+        engine_models::engine_models,
         grengin_consent::set_enabled as set_grengin_enabled,
         provider_balance::engine_balances,
         provider_manifests,
-        provider_models::{ai_model_from_info, is_chat_selectable_model, to_model_info},
         provider_runtime::{
             ProviderLoadError, build_provider, compile_engine, parse_manifest, parse_plugin_config,
             provider_plugin_version, unregister_provider,
@@ -234,9 +237,11 @@ pub async fn get_ai_engines_by_key(
     get,
     path = "/admin/ai-engines/{engine_key}/models",
     summary = "List an AI engine's models",
+    description = "Every chat and image model of the engine, enabled or not, with the capabilities, specialty, price tier and summary that `GET /models` gives for enabled ones. `default` is the catalog's suggestion; the engine's own choice is its `default_model`.",
     tag = "admin",
     params(
-        ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'")
+        ("engine_key" = String, Path, description = "Engine key example 'openai','anthropic'"),
+        ModelsQuery
     ),
     responses(
        (status = 200, body = AIEngineModels),
@@ -248,7 +253,8 @@ pub async fn get_ai_engines_by_key(
 )]
 pub async fn get_ai_engine_models_by_key(
     claims: Claims,
-    Path(ai_engine_key): Path<String>,
+    Path(engine_key): Path<String>,
+    Query(query): Query<ModelsQuery>,
     State(app_state): State<SharedState>,
 ) -> Result<(StatusCode, Json<AIEngineModels>), AuthError> {
     let authz = AuthorizationService::new(&app_state.database);
@@ -261,68 +267,9 @@ pub async fn get_ai_engine_models_by_key(
             None,
         )
         .await?;
-    let ai_engine = ai_engines::Entity::find()
-        .filter(ai_engines::Column::EngineKey.eq(ai_engine_key.clone()))
-        .order_by_desc(ai_engines::Column::CreatedAt)
-        .one(&app_state.database)
-        .await
-        .map_err(|e| {
-            eprintln!("db error get all {e}");
-            AuthError::DbTimeout
-        })?
-        .ok_or(AuthError::ResourceNotFound)?;
-    if ai_engine.plugin_config.is_some() {
-        return Ok((
-            StatusCode::OK,
-            Json(discover_custom_engine_models(&app_state, &ai_engine).await),
-        ));
-    }
-    let mut response = AIEngineModels {
-        models: Vec::new(),
-        discovery: None,
-    };
-    if GrenginEngine::is_catalog(&ai_engine) {
-        let provider = build_provider(&app_state, &ai_engine)
-            .await
-            .map_err(|_| AuthError::ServiceTemporarilyUnavailable)?;
-        let model_provider = provider
-            .models()
-            .ok_or(AuthError::ServiceTemporarilyUnavailable)?;
-        let models = model_provider
-            .list_models()
-            .await
-            .map_err(|_| AuthError::ServiceTemporarilyUnavailable)?;
-        response.models = models
-            .into_iter()
-            .map(|model| to_model_info(&ai_engine.engine_key, model))
-            .filter(is_chat_selectable_model)
-            .map(|model| {
-                let is_whitelisted = ai_engine
-                    .whitelist_models
-                    .iter()
-                    .any(|model_id| model_id == &model.key || model_id == &model.name);
-                ai_model_from_info(model, is_whitelisted)
-            })
-            .collect();
-        return Ok((StatusCode::OK, Json(response)));
-    }
-    let ai_models = load_models_response(&app_state).await?;
-    for provider in ai_models.providers {
-        if provider.key != ai_engine_key {
-            continue;
-        }
-        for model in provider.models {
-            if !is_chat_selectable_model(&model) {
-                continue;
-            }
-            let is_whitelisted = ai_engine.whitelist_models.contains(&model.key)
-                || ai_engine.whitelist_models.contains(&model.name);
-            response
-                .models
-                .push(ai_model_from_info(model, is_whitelisted));
-        }
-    }
-    Ok((StatusCode::OK, Json(response)))
+    let engine = find_engine(&app_state.database, &engine_key).await?;
+    let models = engine_models(&app_state, &engine, query.locale).await?;
+    Ok((StatusCode::OK, Json(models)))
 }
 
 #[utoipa::path(

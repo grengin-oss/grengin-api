@@ -855,7 +855,14 @@ mod tests {
         assert!(model_response.get("modelType").is_none());
         assert!(model_response.get("inputTokenRate").is_none());
 
+        assert!(model_response.get("specialty").is_some());
+        assert!(model_response.get("price_tier").is_some());
+        let models = &schemas["AIEngineModels"]["properties"];
+        assert!(models.get("specialties").is_some());
+        assert!(models.get("price_tiers").is_some());
+
         let model_capabilities = &schemas["AiModelCapabilities"]["properties"];
+        assert!(model_capabilities.get("video").is_some());
         assert!(model_capabilities.get("function_calling").is_some());
         assert!(model_capabilities.get("image_generation").is_some());
         assert!(model_capabilities.get("functionCalling").is_none());
