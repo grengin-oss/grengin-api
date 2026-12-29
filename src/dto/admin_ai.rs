@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    dto::models::ModelType,
+    dto::models::{ModelType, PriceTierInfo, PricingTier, SpecialtyInfo},
     models::{
         ai_engines::{ApiKeyStatus, PluginConfig},
         grengin_engine_operations::OperationState,
@@ -207,6 +207,8 @@ pub struct AIEngineValidation {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AIEngineModels {
     pub models: Vec<AiModel>,
+    pub specialties: Vec<SpecialtyInfo>,
+    pub price_tiers: Vec<PriceTierInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery: Option<ModelDiscovery>,
 }
@@ -232,6 +234,15 @@ pub struct AiModel {
     pub display_name: String,
     pub model_type: ModelType,
     pub is_whitelisted: bool,
+    pub specialty: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_tier: Option<String>,
+    pub recommended: bool,
+    pub r#default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     pub capabilities: AiModelCapabilities,
     pub input_token_rate: Option<f64>,
     pub output_token_rate: Option<f64>,
@@ -240,6 +251,8 @@ pub struct AiModel {
     pub image_output_token_rate: Option<f64>,
     pub cached_input_token_rate: Option<f64>,
     pub cache_creation_token_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pricing_tiers: Vec<PricingTier>,
     pub max_input_tokens: Option<i32>,
     pub max_output_tokens: Option<i32>,
     pub max_images: Option<i32>,
@@ -254,6 +267,7 @@ pub struct AiModelCapabilities {
     pub streaming: bool,
     pub reasoning: bool,
     pub audio: bool,
+    pub video: bool,
     pub pdf_native: bool,
     pub web_search: bool,
     pub multiple_images: bool,

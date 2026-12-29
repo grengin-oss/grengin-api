@@ -220,11 +220,14 @@ pub fn catalog_summary(value: &Value) -> Option<BTreeMap<String, String>> {
 // every translation. `fr-CA` tries `fr-ca`, then `fr`, then `en`; a missing or malformed
 // locale means English.
 pub fn localize(providers: &mut [ProviderInfo], locale: Option<&str>) {
+    for provider in providers {
+        localize_models(&mut provider.models, locale);
+    }
+}
+
+pub fn localize_models(models: &mut [ModelInfo], locale: Option<&str>) {
     let chain = locale_chain(locale);
-    for model in providers
-        .iter_mut()
-        .flat_map(|provider| provider.models.iter_mut())
-    {
+    for model in models {
         model.summary = model
             .summaries
             .as_ref()
