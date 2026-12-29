@@ -317,7 +317,7 @@ pub struct ChatStreamToolStatus {
 }
 
 // What the user decided about a write step that was waiting for approval.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolDecision {
     // Run this step once.
@@ -439,7 +439,7 @@ pub struct McpToolProgress {
 }
 
 // The user's answer to one elicitation prompt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ElicitationDecision {
     // The user filled in the form; `content` carries the values.

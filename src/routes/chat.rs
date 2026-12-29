@@ -14,9 +14,12 @@ use crate::{
 };
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     middleware::from_extractor,
     routing::{delete, get, post},
 };
+
+const PROMPT_BODY_LIMIT: usize = 64 * 1024;
 
 pub fn chat_routes() -> Router<SharedState> {
     Router::new()
@@ -25,11 +28,11 @@ pub fn chat_routes() -> Router<SharedState> {
         .route("/chat/stream/{message_id}/cancel", post(cancel_chat_stream))
         .route(
             "/chat/stream/{message_id}/tool-decision",
-            post(decide_tool_approval),
+            post(decide_tool_approval).layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT)),
         )
         .route(
             "/chat/stream/{message_id}/elicitation",
-            post(respond_tool_elicitation),
+            post(respond_tool_elicitation).layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT)),
         )
         .route("/chat/stream/{message_id}/events", get(resume_chat_stream))
         .route("/chat", get(get_chats))

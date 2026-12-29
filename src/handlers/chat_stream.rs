@@ -105,7 +105,7 @@ use crate::{
         model_pricing::ModelPricing,
         models_cache::get_model_info_cached,
     },
-    state::SharedState,
+    state::{PromptDelivery, SharedState},
     utils::cost_calc::{to_chat_web_search_result, tool_input_to_value},
     utils::llm_error::extract_llm_error_message,
 };
@@ -596,14 +596,48 @@ pub async fn respond_tool_elicitation(
         ElicitationDecision::Cancel => crate::services::mcp_elicitation::ElicitationAnswer::Cancel,
     };
 
-    if app_state
-        .record_elicitation(message_id, request.prompt_id, &request.tool_id, answer)
-        .await
-    {
-        Ok((StatusCode::ACCEPTED, Json(json!({"accepted":true}))))
-    } else {
-        Ok((StatusCode::CONFLICT, Json(json!({"accepted":false}))))
-    }
+    Ok(
+        match app_state
+            .record_elicitation(message_id, request.prompt_id, &request.tool_id, answer)
+            .await
+        {
+            PromptDelivery::Delivered => (StatusCode::ACCEPTED, Json(json!({"accepted":true}))),
+            PromptDelivery::Closed => (StatusCode::CONFLICT, Json(json!({"accepted":false}))),
+            PromptDelivery::InvalidAnswer => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"accepted":false, "error":"invalid_mcp_prompt_answer"})),
+            ),
+        },
+    )
+}
+
+fn tool_prompt_resolved(prompt_id: Uuid, decision: impl serde::Serialize) -> Event {
+    Event::default()
+        .event("mcp_prompt_resolved")
+        .data(json!({ "prompt_id": prompt_id, "decision": decision }).to_string())
+}
+
+fn elicitation_form_validator(
+    params: &rmcp::model::ElicitRequestParams,
+) -> Result<Option<jsonschema::Validator>, ()> {
+    let rmcp::model::ElicitRequestParams::FormElicitationParams {
+        requested_schema, ..
+    } = params
+    else {
+        return Ok(None);
+    };
+    // rmcp parses a restricted, primitive-only schema. Use the local dialect;
+    // do not resolve schema dialects by fetching a connector-provided URI.
+    let mut schema = serde_json::to_value(requested_schema).map_err(|_| ())?;
+    let object = schema.as_object_mut().ok_or(())?;
+    object.remove("$schema");
+    object.insert("additionalProperties".into(), json!(false));
+    jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .should_validate_formats(true)
+        .build(&schema)
+        .map(Some)
+        .map_err(|_| ())
 }
 
 // Builds the client-facing event for one elicitation prompt from the MCP request.
@@ -2386,7 +2420,7 @@ pub async fn handle_chat_stream(
                        {
                            let mut provider_tool_results: Vec<llm_plugin::ToolResult> = Vec::new();
 
-                           for call in pending_mcp_tool_calls.drain(..) {
+                           'mcp_calls: for call in pending_mcp_tool_calls.drain(..) {
                                if cancel_handle.is_cancelled() {
                                    break;
                                }
@@ -2468,99 +2502,21 @@ pub async fn handle_chat_stream(
                                    }
                                    _ => None,
                                };
-                               // Unknown read-only hints require approval. Without an ID the
-                               // user cannot approve the call, so it must not run.
-                               let mut approval_failure = (!tool_ref.is_read_only && call.tool_id.is_none())
-                                   .then(|| ToolFailure::new("No tool call ID for approval", ToolCallState::Blocked));
-                               if access_error.is_none()
-                                   && !tool_ref.is_read_only
-                                   && let Some(approval_tool_id) = call.tool_id.clone()
-                               {
-                                   let grant_key =
-                                       (tool_ref.server_id, tool_ref.original_name.clone());
-                                   let already_allowed = chat_tool_grants.contains(&grant_key)
-                                       || crate::services::mcp_access::chat_allows_tool(
-                                           &app_state.database,
-                                           conversation_id,
-                                           claims.user_id,
-                                           tool_ref.server_id,
-                                           &tool_ref.original_name,
-                                       )
-                                       .await;
-                                   if !already_allowed {
-                                       let Some(pending) = cancel_handle.begin_tool_decision(approval_tool_id.clone()) else {
-                                           break;
-                                       };
-                                       let deadline = Instant::now() + TOOL_PROMPT_WAIT;
-                                       let status = ChatStream {
-                                           tool_status: Some(ChatStreamToolStatus {
-                                               tool_id: approval_tool_id.clone(),
-                                               state: ToolCallState::NeedsApproval,
-                                           }),
-                                           ..Default::default()
-                                       };
-                                       yield Event::default()
-                                           .event(ChatStreamEvents::ToolStatus.to_string())
-                                           .data(status.to_string());
-                                       let approval = McpApprovalRequired {
-                                           tool_id: approval_tool_id.clone(),
-                                           prompt_id: pending.id(),
-                                           server_id: tool_ref.server_id,
-                                           server_name: tool_ref.server_name.clone(),
-                                           action: tool_ref
-                                               .title
-                                               .clone()
-                                               .unwrap_or_else(|| tool_ref.original_name.clone()),
-                                           access: if tool_ref.destructive_hint == Some(true) {
-                                               "Deletes data".to_string()
-                                           } else {
-                                               "May change data".to_string()
-                                           },
-                                           arguments: args_for_call.clone(),
-                                       };
-                                       yield Event::default().event("mcp_approval_required").data(
-                                           serde_json::to_string(&approval)
-                                               .unwrap_or_else(|_| "{}".to_string()),
-                                       );
-                                       let decision = tokio::select! {
-                                           biased;
-                                           _ = cancel_handle.cancelled() => break,
-                                           decision = tokio::time::timeout_at(deadline, pending.answer()) => decision,
-                                       };
-                                       match decision {
-                                           // The stream was cancelled while waiting; stop like any cancel.
-                                           Ok(None) => break,
-                                           Err(_) => approval_failure = Some(ToolFailure::from(McpClientError::Timeout(TOOL_PROMPT_WAIT))),
-                                           Ok(Some(ToolDecision::Deny)) => {
-                                               approval_failure = Some(ToolFailure::new(
-                                                   "You declined this step. Do not retry it.",
-                                                   ToolCallState::Declined,
-                                               ));
-                                           }
-                                           Ok(Some(ToolDecision::AllowAlways)) => {
-                                               crate::services::mcp_access::grant_tool_for_chat(
-                                                   &app_state.database,
-                                                   conversation_id,
-                                                   claims.user_id,
-                                                   tool_ref.server_id,
-                                                   &tool_ref.original_name,
-                                               )
-                                               .await;
-                                               chat_tool_grants.insert(grant_key);
-                                           }
-                                           Ok(Some(ToolDecision::AllowOnce)) => {}
-                                       }
-                                   }
-                               }
+
                                let mut oauth_prompt: Option<McpOauthPrompt> = None;
                                let mut oauth_prompt_event: Option<McpOauthPrompt> = None;
                                let mut reconnect_required = false;
-                               let exec_start = Instant::now();
-                               let call_result = if let Some(failure) = approval_failure {
-                                   Err(failure)
-                               } else if let Some(error) = access_error {
-                                   Err(ToolFailure::new(error, ToolCallState::Blocked))
-                               } else {
+                               let mut exec_start = Instant::now();
+                               let mut grant_after_success = None;
+                               let call_result = 'dispatch: {
+                                   if let Some(error) = access_error {
+                                       break 'dispatch Err(ToolFailure::new(error, ToolCallState::Blocked));
+                                   }
+                                   if !tool_ref.is_read_only && call.tool_id.is_none() {
+                                       break 'dispatch Err(ToolFailure::new(
+                                           "No tool call ID for approval", ToolCallState::Blocked,
+                                       ));
+                                   }
                                    let client = app_state.mcp_clients.read().await.get(&tool_ref.server_id).cloned();
                                    let requirement = client.as_ref().map(|client| client.connection_requirement());
                                    let requires_oauth = requirement.is_some_and(|requirement| requirement.signs_in_through_oauth());
@@ -2629,6 +2585,87 @@ pub async fn handle_chat_stream(
                                                }
                                                Err(ToolFailure::new("mcp oauth connection required", ToolCallState::NeedsInput))
                                            } else {
+                                               if !tool_ref.is_read_only
+                                                   && let Some(approval_tool_id) = call.tool_id.clone()
+                                               {
+                                                   let grant_key =
+                                                       (tool_ref.server_id, tool_ref.original_name.clone());
+                                                   let already_allowed = chat_tool_grants.contains(&grant_key)
+                                                       || crate::services::mcp_access::chat_allows_tool(
+                                                           &app_state.database,
+                                                           conversation_id,
+                                                           claims.user_id,
+                                                           tool_ref.server_id,
+                                                           &tool_ref.original_name,
+                                                       )
+                                                       .await;
+                                                   if !already_allowed {
+                                                       // Re-check access before asking, and again at dispatch
+                                                       // in case it changes while the user is deciding.
+                                                       if let Err(error) = crate::services::mcp_tools::ensure_current_access(
+                                                           &app_state.database, &client, &tool_ref.original_name, claims.user_id,
+                                                       ).await {
+                                                           break 'dispatch Err(ToolFailure::from(error));
+                                                       }
+                                                       let Some(pending) = cancel_handle.begin_tool_decision(approval_tool_id.clone()) else {
+                                                           break 'mcp_calls;
+                                                       };
+                                                       let prompt_id = pending.id();
+                                                       let deadline = Instant::now() + TOOL_PROMPT_WAIT;
+                                                       let status = ChatStream {
+                                                           tool_status: Some(ChatStreamToolStatus {
+                                                               tool_id: approval_tool_id.clone(),
+                                                               state: ToolCallState::NeedsApproval,
+                                                           }),
+                                                           ..Default::default()
+                                                       };
+                                                       yield Event::default()
+                                                           .event(ChatStreamEvents::ToolStatus.to_string())
+                                                           .data(status.to_string());
+                                                       let approval = McpApprovalRequired {
+                                                           tool_id: approval_tool_id.clone(),
+                                                           prompt_id,
+                                                           server_id: tool_ref.server_id,
+                                                           server_name: tool_ref.server_name.clone(),
+                                                           action: tool_ref
+                                                               .title
+                                                               .clone()
+                                                               .unwrap_or_else(|| tool_ref.original_name.clone()),
+                                                           access: if tool_ref.destructive_hint == Some(true) {
+                                                               "Deletes data".to_string()
+                                                           } else {
+                                                               "May change data".to_string()
+                                                           },
+                                                           arguments: args_for_call.clone(),
+                                                       };
+                                                       yield Event::default().event("mcp_approval_required").data(
+                                                           serde_json::to_string(&approval)
+                                                               .unwrap_or_else(|_| "{}".to_string()),
+                                                       );
+                                                       let decision = tokio::select! {
+                                                           biased;
+                                                           _ = cancel_handle.cancelled() => break 'mcp_calls,
+                                                           decision = tokio::time::timeout_at(deadline, pending.answer()) => decision,
+                                                       };
+                                                       let decision = match decision {
+                                                           Ok(Some(decision)) => decision,
+                                                           Ok(None) => break 'mcp_calls,
+                                                           Err(_) => break 'dispatch Err(ToolFailure::from(
+                                                               McpClientError::Timeout(TOOL_PROMPT_WAIT),
+                                                           )),
+                                                       };
+                                                       yield tool_prompt_resolved(prompt_id, decision);
+                                                       match decision {
+                                                           ToolDecision::Deny => break 'dispatch Err(ToolFailure::new(
+                                                               "You declined this step. Do not retry it.",
+                                                               ToolCallState::Declined,
+                                                           )),
+                                                           ToolDecision::AllowAlways => grant_after_success = Some(grant_key),
+                                                           ToolDecision::AllowOnce => {}
+                                                       }
+                                                   }
+                                               }
+                                               exec_start = Instant::now();
                                                if let Some(tool_id) = call.tool_id.clone() {
                                                    let chat_stream = ChatStream {
                                                        tool_status: Some(ChatStreamToolStatus { tool_id, state: ToolCallState::Running }),
@@ -2660,9 +2697,13 @@ pub async fn handle_chat_stream(
                                                        Some(message) = session_rx.recv() => {
                                                            match message {
                                                                crate::services::mcp_elicitation::SessionMessage::Elicitation(prompt) => {
+                                                                   use crate::services::mcp_elicitation::ElicitationAnswer;
+                                                                   let mut resolution = None;
                                                                    let answer = if let Some(tool_id) = call.tool_id.clone()
-                                                                       && let Some(pending) = cancel_handle.begin_elicitation(tool_id.clone())
+                                                                       && let Ok(validator) = elicitation_form_validator(&prompt.params)
+                                                                       && let Some(pending) = cancel_handle.begin_elicitation(tool_id.clone(), validator)
                                                                    {
+                                                                       let prompt_id = pending.id();
                                                                        let deadline = Instant::now() + TOOL_PROMPT_WAIT;
                                                                        let status = ChatStream {
                                                                            tool_status: Some(ChatStreamToolStatus {
@@ -2676,29 +2717,46 @@ pub async fn handle_chat_stream(
                                                                            .data(status.to_string());
                                                                        let required = elicitation_required_event(
                                                                            tool_id.clone(),
-                                                                           pending.id(),
+                                                                           prompt_id,
                                                                            &tool_ref,
                                                                            &prompt.params,
                                                                        );
                                                                        yield Event::default()
                                                                            .event("mcp_elicitation_required")
                                                                            .data(serde_json::to_string(&required).unwrap_or_else(|_| "{}".to_string()));
-                                                                       tokio::select! {
+                                                                       let answer = tokio::select! {
                                                                            biased;
                                                                            outcome = &mut call_future => break 'active_call outcome,
                                                                            answer = tokio::time::timeout_at(deadline, pending.answer()) => {
                                                                                match answer {
                                                                                    Ok(Some(answer)) => answer,
-                                                                                   Ok(None) => crate::services::mcp_elicitation::ElicitationAnswer::Cancel,
+                                                                                   Ok(None) => ElicitationAnswer::Cancel,
                                                                                    Err(_) => break 'active_call Some(Err(McpClientError::Timeout(TOOL_PROMPT_WAIT))),
                                                                                }
                                                                            }
-                                                                       }
+                                                                       };
+                                                                       let decision = match &answer {
+                                                                           ElicitationAnswer::Accept(_) => ElicitationDecision::Accept,
+                                                                           ElicitationAnswer::Decline => ElicitationDecision::Decline,
+                                                                           ElicitationAnswer::Cancel => ElicitationDecision::Cancel,
+                                                                       };
+                                                                       resolution = Some((tool_id, prompt_id, decision));
+                                                                       answer
                                                                    } else {
-                                                                       // No tool_call id to correlate an answer; decline so the call can finish.
-                                                                       crate::services::mcp_elicitation::ElicitationAnswer::Decline
+                                                                       ElicitationAnswer::Decline
                                                                    };
-                                                                   let _ = prompt.respond.send(answer.into_result());
+                                                                   if prompt.respond.send(answer.into_result()).is_ok()
+                                                                       && let Some((tool_id, prompt_id, decision)) = resolution
+                                                                   {
+                                                                       yield tool_prompt_resolved(prompt_id, decision);
+                                                                       if decision != ElicitationDecision::Cancel {
+                                                                           let status = ChatStream {
+                                                                               tool_status: Some(ChatStreamToolStatus { tool_id, state: ToolCallState::Running }),
+                                                                               ..Default::default()
+                                                                           };
+                                                                           yield Event::default().event(ChatStreamEvents::ToolStatus.to_string()).data(status.to_string());
+                                                                       }
+                                                                   }
                                                                }
                                                                crate::services::mcp_elicitation::SessionMessage::Progress(update) => {
                                                                    if let Some(tool_id) = call.tool_id.clone() {
@@ -2724,7 +2782,7 @@ pub async fn handle_chat_stream(
                                                        Err(failure)
                                                    }
                                                    Some(result) => result.map_err(ToolFailure::from),
-                                                   None => break,
+                                                   None => break 'mcp_calls,
                                                }
                                            }
                                        }
@@ -2735,6 +2793,14 @@ pub async fn handle_chat_stream(
                                    }
                                };
 
+                               if let Some(grant_key) = grant_after_success
+                                   && call_result.as_ref().is_ok_and(|result| !result.is_error.unwrap_or(false))
+                               {
+                                   crate::services::mcp_access::grant_tool_for_chat(
+                                       &app_state.database, conversation_id, claims.user_id, grant_key.0, &grant_key.1,
+                                   ).await;
+                                   chat_tool_grants.insert(grant_key);
+                               }
                                if reconnect_required {
                                    oauth_required_seen = true;
                                    if reconnect_signalled.insert(tool_ref.server_id) {

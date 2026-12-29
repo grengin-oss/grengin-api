@@ -367,7 +367,7 @@ pub async fn call_with_current_access(
 
 // Tool access is resolved once when a chat request starts; a user, server, tool or rule can be
 // revoked while that request is still calling tools, so every dispatch re-reads it, whatever the transport.
-async fn ensure_current_access(
+pub(crate) async fn ensure_current_access(
     db: &DatabaseConnection,
     client: &McpServerClient,
     tool_name: &str,
