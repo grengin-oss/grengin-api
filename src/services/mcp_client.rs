@@ -32,6 +32,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -965,7 +966,8 @@ async fn connect_rmcp_http(
     }
     let client = mcp_http_client(connection_config)?;
     let transport = StreamableHttpClientTransport::with_client(client, config);
-    let service = relay.serve(transport).await.map_err(|e| match &e {
+    let tracked = relay.track(transport);
+    let service = relay.serve(tracked).await.map_err(|e| match &e {
         rmcp::service::ClientInitializeError::TransportError { error, .. }
             if refused_sign_in(error.error.as_ref()) =>
         {
@@ -1094,6 +1096,7 @@ pub struct McpServerClient {
     >,
     http_clients: Result<SessionCache<Uuid, UserHttpClient>, String>,
     chat_sessions: Result<SessionCache<(Uuid, Uuid), ChatHttpClient>, String>,
+    asks_unlabelled: Arc<AtomicBool>,
     connected: Mutex<bool>,
     plugin: Result<Option<CompiledConnector>, String>,
 }
@@ -1167,6 +1170,7 @@ impl McpServerClient {
             client: Mutex::new(None),
             http_clients,
             chat_sessions,
+            asks_unlabelled: Arc::default(),
             connected: Mutex::new(false),
             plugin,
         }
@@ -1387,15 +1391,15 @@ impl McpServerClient {
             .lease((user_id, chat.conversation_id))
             .await
             .map_err(|error| McpClientError::Unreachable(error.to_string()))?;
-        // Out of the cache while it runs: a call that is cut short takes its session with it, so a
-        // late question can't show up in the chat's next call.
-        let session = match entry
-            .take()
-            .filter(|session| session.token_digest == token_digest && !session.client.is_closed())
-        {
+        // Out of the cache while it runs, so a call that is cut short takes its session with it. A
+        // server that doesn't say which call a question is for gets a new session for every call.
+        let reusable = || !self.asks_unlabelled.load(Ordering::Relaxed);
+        let session = match entry.take().filter(|session| {
+            reusable() && session.token_digest == token_digest && !session.client.is_closed()
+        }) {
             Some(session) => session,
             None => {
-                let relay = ElicitationRelay::for_chat();
+                let relay = ElicitationRelay::for_chat(self.asks_unlabelled.clone());
                 let client = connect_rmcp_http(
                     self.http_url_for_transport()?,
                     token,
@@ -1411,7 +1415,7 @@ impl McpServerClient {
                 }
             }
         };
-        session.relay.set_sink(Some(chat.sink));
+        session.relay.begin_call(chat.sink);
         let result = session
             .client
             .call_tool(
@@ -1419,8 +1423,8 @@ impl McpServerClient {
                     .with_arguments(arguments.unwrap_or_default()),
             )
             .await;
-        session.relay.set_sink(None);
-        if matches!(&result, Ok(_) | Err(rmcp::ServiceError::McpError(_))) {
+        session.relay.end_call();
+        if reusable() && matches!(&result, Ok(_) | Err(rmcp::ServiceError::McpError(_))) {
             *entry = Some(session);
         }
         result.map_err(McpClientError::from_call)

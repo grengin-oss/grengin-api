@@ -384,4 +384,166 @@ mod tests {
         );
         server.abort();
     }
+
+    #[tokio::test]
+    async fn late_or_unlabelled_messages_never_reach_the_chats_next_call() {
+        use crate::{
+            models::mcp_servers::McpTransportType,
+            services::{
+                mcp_client::McpServerClient,
+                mcp_elicitation::{ChatSession, ElicitationAnswer, SessionMessage},
+            },
+        };
+        use axum::response::sse::{Event, Sse};
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use futures_util::{Stream, stream};
+        use std::convert::Infallible;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+        fn sse(
+            messages: UnboundedReceiver<Value>,
+        ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+            Sse::new(Box::pin(stream::unfold(messages, async |mut messages| {
+                let message = messages.recv().await?;
+                Some((Ok(Event::default().data(message.to_string())), messages))
+            })))
+        }
+
+        #[derive(Default)]
+        struct Connector {
+            sessions: usize,
+            standalone: Option<UnboundedSender<Value>>,
+            standalone_stream: Option<UnboundedReceiver<Value>>,
+            running: Option<(UnboundedSender<Value>, Value)>,
+            progress_tokens: Vec<Value>,
+            answers: Vec<String>,
+        }
+        let state = Arc::new(Mutex::new(Connector::default()));
+        let on_get = {
+            let state = state.clone();
+            async move || match state.lock().unwrap().standalone_stream.take() {
+                Some(messages) => sse(messages).into_response(),
+                None => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            }
+        };
+        let on_post = {
+            let state = state.clone();
+            async move |Json(message): Json<Value>| {
+                let mut state = state.lock().unwrap();
+                let id = message["id"].clone();
+                let Some(method) = message["method"].as_str() else {
+                    let answer = message["result"]["action"].as_str().unwrap();
+                    state.answers.push(answer.to_string());
+                    let (call, id) = state.running.take().unwrap();
+                    call.send(
+                        serde_json::json!({"jsonrpc":"2.0", "id":id, "result":{"content":[]}}),
+                    )
+                    .unwrap();
+                    return StatusCode::ACCEPTED.into_response();
+                };
+                match method {
+                    "initialize" => {
+                        let (sender, messages) = unbounded_channel();
+                        state.sessions += 1;
+                        state.progress_tokens.clear();
+                        state.standalone = Some(sender);
+                        state.standalone_stream = Some(messages);
+                        let session = [("mcp-session-id", state.sessions.to_string())];
+                        let result = serde_json::json!({
+                            "protocolVersion":"2025-06-18", "capabilities":{"tools":{}},
+                            "serverInfo":{"name":"unlabelled", "version":"1"}
+                        });
+                        let reply = serde_json::json!({"jsonrpc":"2.0", "id":id, "result":result});
+                        (session, Json(reply)).into_response()
+                    }
+                    "tools/call" => {
+                        let (call, messages) = unbounded_channel();
+                        let own = message["params"]["_meta"]["progressToken"].clone();
+                        state.progress_tokens.push(own);
+                        for (index, token) in state.progress_tokens.iter().enumerate() {
+                            call.send(serde_json::json!({
+                                "jsonrpc":"2.0", "method":"notifications/progress",
+                                "params":{"progressToken":token, "progress":index + 1}
+                            }))
+                            .unwrap();
+                        }
+                        if message["params"]["arguments"]["ask"] == true {
+                            let question = serde_json::json!({
+                                "jsonrpc":"2.0", "id":"question", "method":"elicitation/create",
+                                "params":{"message":"Which?", "requestedSchema":{
+                                    "type":"object", "properties":{}
+                                }}
+                            });
+                            state.standalone.as_ref().unwrap().send(question).unwrap();
+                            state.running = Some((call, id));
+                        } else {
+                            let result = serde_json::json!({"content":[]});
+                            call.send(
+                                serde_json::json!({"jsonrpc":"2.0", "id":id, "result":result}),
+                            )
+                            .unwrap();
+                        }
+                        sse(messages).into_response()
+                    }
+                    _ => StatusCode::ACCEPTED.into_response(),
+                }
+            }
+        };
+        let router = Router::new().route("/mcp", post(on_post).get(on_get));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = McpServerClient::new(
+            Uuid::new_v4(),
+            "unlabelled".into(),
+            McpTransportType::Http,
+            Some(url),
+            serde_json::json!({"transport_config":{"tool_timeout_ms":5000}}),
+            None,
+        );
+        let (user, conversation_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let call = async |ask: bool| {
+            let (sink, mut messages) = tokio::sync::mpsc::channel(8);
+            let chat = ChatSession {
+                conversation_id,
+                sink,
+            };
+            let arguments = serde_json::json!({"ask": ask});
+            let running = client.call_tool("ask", arguments, None, Some(user), Some(chat));
+            let shown = async {
+                let (mut progress, mut questions) = (Vec::new(), 0);
+                while let Some(message) = messages.recv().await {
+                    match message {
+                        SessionMessage::Progress(update) => progress.push(update.progress),
+                        SessionMessage::Elicitation(prompt) => {
+                            questions += 1;
+                            let answer = ElicitationAnswer::Accept(serde_json::json!({}));
+                            prompt.respond.send(answer.into_result()).unwrap();
+                        }
+                    }
+                }
+                (progress, questions)
+            };
+            let (result, shown) = tokio::join!(running, shown);
+            result.unwrap();
+            shown
+        };
+        let sessions = || state.lock().unwrap().sessions;
+
+        assert_eq!(call(false).await, (vec![1.0], 0));
+        assert_eq!(call(true).await, (vec![2.0], 0), "only its own progress");
+        assert_eq!(state.lock().unwrap().answers, ["decline"]);
+        assert_eq!(sessions(), 1);
+
+        assert_eq!(call(true).await, (vec![1.0], 1), "a new session can ask");
+        assert_eq!(call(true).await, (vec![1.0], 1));
+        assert_eq!(
+            state.lock().unwrap().answers,
+            ["decline", "accept", "accept"]
+        );
+        assert_eq!(sessions(), 3, "one session per call from now on");
+        server.abort();
+    }
 }

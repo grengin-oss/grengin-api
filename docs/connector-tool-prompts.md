@@ -35,6 +35,17 @@ users get approvals once their webapp is updated.
 Each chat has its own connection to an HTTP connector, reused by that chat's calls
 and closed after the connector's usual idle time. Users and chats never share one, so
 a question can only reach the chat that caused it. A call that times out or is
-stopped closes the connection, and the next call opens a new one. Command-line
+stopped closes the connection, and the next call opens a new one.
+
+Within a chat, a question is shown only when it arrives on the running call's own
+response stream, and progress only when it carries that call's progress token.
+Anything late from an earlier call is declined or dropped. Some connectors ask on
+their separate event stream, which doesn't say which call a question is for. Such a
+question is shown only during the first call on a connection. Once a connector has
+asked that way, every later call to it gets a new connection. If the first such
+question comes on a reused connection, it is declined and asking works from the next
+call on.
+
+Command-line
 (stdio) connectors are one process shared by all users: their write tools still ask
 for approval, but they can't ask questions or report progress.
