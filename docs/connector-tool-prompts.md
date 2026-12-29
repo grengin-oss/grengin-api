@@ -9,6 +9,11 @@ connector tools run without approval, as they did before 1.0.5, and connectors a
 told that questions aren't supported. Older webapps therefore keep working, and
 users get approvals once their webapp is updated.
 
+Approval is therefore opt-in for the client, not a guarantee enforced by the server:
+anyone who can call the chat API directly can leave the flag out and run write tools
+without being asked. Don't rely on it as an access control. To keep a user from
+running a tool, remove their access to the connector.
+
 - `mcp_approval_required` and `mcp_elicitation_required` each include a fresh
   `prompt_id` UUID. Use it as the UI key, not `tool_id`: one call can ask multiple
   questions. Keep the `tool_id` for tool status and results.
