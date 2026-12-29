@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use crate::{
     dto::chat_stream::{
         ChatStreamToolCall, ChatStreamToolResult, ChatToolKind, ConnectorCallSummary,
-        ConnectorResultSummary, GeneratedFile, ToolApp, ToolCallState, ToolDetails,
+        ConnectorResultSummary, GeneratedFile, ResultView, ToolApp, ToolCallState, ToolDetails,
     },
     services::{mcp_client::McpClientError, mcp_tools::McpToolDescriptor},
 };
@@ -292,6 +292,43 @@ pub fn result_summary(output: &Value, is_error: bool) -> ConnectorResultSummary 
     match generic_listing(&output) {
         Some((noun, list)) => listing(noun, list),
         None => summary("Done".to_string()),
+    }
+}
+
+// The fixed view the frontend renders a successful result in, chosen from the result's shape (first
+// match wins), never from which server produced it. Mirrors `result_summary`'s notion of a listing,
+// so a "Table" view and an "N items" summary always agree. Pass the full MCP result envelope so the
+// content parts (which hold media and files but no text) are visible.
+pub fn result_view(result_value: &Value) -> ResultView {
+    fn part_type(part: &Value) -> Option<&str> {
+        part.get("type").and_then(Value::as_str)
+    }
+    // Media and files live in MCP content parts, which carry no text and never reach `decoded`.
+    if let Some(parts) = result_value.get("content").and_then(Value::as_array) {
+        if parts
+            .iter()
+            .any(|part| matches!(part_type(part), Some("image" | "audio")))
+        {
+            return ResultView::Media;
+        }
+        if parts
+            .iter()
+            .any(|part| matches!(part_type(part), Some("resource" | "resource_link")))
+        {
+            return ResultView::File;
+        }
+    }
+    let output = decoded(result_value);
+    if let Some((_, list)) = known_listing(&output).or_else(|| generic_listing(&output))
+        && !list.is_empty()
+    {
+        return ResultView::Table;
+    }
+    match output.as_ref() {
+        Value::Array(_) => ResultView::Table,
+        Value::Object(object) if !object.is_empty() => ResultView::Record,
+        Value::String(_) | Value::Number(_) | Value::Bool(_) => ResultView::Text,
+        _ => ResultView::Raw,
     }
 }
 
@@ -702,6 +739,45 @@ mod tests {
         assert_eq!(
             tool_details(&jira_tool(None)).title,
             "Search jira issues using jql"
+        );
+    }
+
+    #[test]
+    fn result_view_is_chosen_from_the_result_shape() {
+        // A list — a bare JSON array in a text part, or a listing key in structured content — is a Table.
+        assert_eq!(
+            result_view(&json!({"content":[{"type":"text","text":"[{\"key\":\"ENG-1\"}]"}]})),
+            ResultView::Table
+        );
+        assert_eq!(
+            result_view(&json!({"structuredContent":{"issues":[{"key":"ENG-1"}]}})),
+            ResultView::Table
+        );
+        // A single object is a Record.
+        assert_eq!(
+            result_view(&json!({"structuredContent":{"id":"C-1","plan":"Team"}})),
+            ResultView::Record
+        );
+        // Images and audio are Media; resources and links are File — decided from the content parts.
+        assert_eq!(
+            result_view(&json!({"content":[{"type":"image","data":"..","mimeType":"image/png"}]})),
+            ResultView::Media
+        );
+        assert_eq!(
+            result_view(
+                &json!({"content":[{"type":"resource_link","uri":"https://example.test/a"}]})
+            ),
+            ResultView::File
+        );
+        // Plain words are Text.
+        assert_eq!(
+            result_view(&json!({"content":[{"type":"text","text":"just a sentence"}]})),
+            ResultView::Text
+        );
+        // Nothing usable falls back to Raw.
+        assert_eq!(
+            result_view(&json!({"content":[{"type":"text","text":"  "}]})),
+            ResultView::Raw
         );
     }
 

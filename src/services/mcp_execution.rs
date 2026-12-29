@@ -90,7 +90,7 @@ mod tests {
         cancel.cancel(StopReason::UserCancelled);
         let stopped = cancellable_tool_call(
             &cancel,
-            call_with_current_access(&db, &client, "tool", json!({}), None, Uuid::new_v4()),
+            call_with_current_access(&db, &client, "tool", json!({}), None, Uuid::new_v4(), None),
         )
         .await;
         assert!(stopped.is_none());
@@ -210,7 +210,7 @@ mod tests {
                 for name in ["hang", "must-not-run"] {
                     let result = cancellable_tool_call(
                         &cancel,
-                        client.call_tool(name, json!({}), Some("fixture".into()), Some(user)),
+                        client.call_tool(name, json!({}), Some("fixture".into()), Some(user), None),
                     )
                     .await;
                     if result.is_none() {
@@ -238,7 +238,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         tokio::time::timeout(
             Duration::from_secs(1),
-            client.call_tool("probe", json!({}), Some("fixture".into()), Some(user)),
+            client.call_tool("probe", json!({}), Some("fixture".into()), Some(user), None),
         )
         .await
         .unwrap()

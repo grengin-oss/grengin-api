@@ -20,7 +20,7 @@ use crate::{
     models::{
         departments, mcp_access_policies,
         mcp_access_policies::{McpAccessTarget, McpAccessType, McpPermission},
-        mcp_servers, mcp_tools, roles, user_role_assignments, users,
+        mcp_servers, mcp_tool_chat_grants, mcp_tools, roles, user_role_assignments, users,
     },
     services::authorization::{AuthorizationService, PermissionScopeMode, is_path_within_scope},
 };
@@ -1081,6 +1081,58 @@ pub async fn replace_server_access(
         .recompute_effective_permissions_for_all_users()
         .await;
     Ok(())
+}
+
+// --- "Always allow in this chat" grants for write steps ---
+
+// True when the user has already told this chat to always allow this server's tool, so the write
+// step runs without asking again.
+pub async fn chat_allows_tool(
+    db: &DatabaseConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+    server_id: Uuid,
+    tool_name: &str,
+) -> bool {
+    match mcp_tool_chat_grants::Entity::find()
+        .filter(mcp_tool_chat_grants::Column::ConversationId.eq(conversation_id))
+        .filter(mcp_tool_chat_grants::Column::UserId.eq(user_id))
+        .filter(mcp_tool_chat_grants::Column::ServerId.eq(server_id))
+        .filter(mcp_tool_chat_grants::Column::ToolName.eq(tool_name))
+        .one(db)
+        .await
+    {
+        Ok(found) => found.is_some(),
+        Err(error) => {
+            eprintln!("mcp tool chat grant lookup error: {error}");
+            false
+        }
+    }
+}
+
+// Records "always allow in this chat" for a server's tool. Idempotent and best-effort: a duplicate
+// (guarded by the unique index) or a write error is logged and swallowed, never failing the stream.
+pub async fn grant_tool_for_chat(
+    db: &DatabaseConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+    server_id: Uuid,
+    tool_name: &str,
+) {
+    if chat_allows_tool(db, conversation_id, user_id, server_id, tool_name).await {
+        return;
+    }
+    let grant = mcp_tool_chat_grants::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        conversation_id: Set(conversation_id),
+        user_id: Set(user_id),
+        server_id: Set(server_id),
+        tool_name: Set(tool_name.to_string()),
+        created_at: Set(chrono::Utc::now()),
+    };
+    if let Err(error) = grant.insert(db).await {
+        eprintln!("mcp tool chat grant insert error: {error}");
+    }
 }
 
 #[cfg(test)]
