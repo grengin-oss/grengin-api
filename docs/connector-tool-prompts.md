@@ -1,7 +1,13 @@
 # Connector tool prompts
 
-Deploy the API and the prompt-aware webapp together. Run the migration through
-`m20261229_000001_create_mcp_tool_chat_grants` before using chat-wide approvals.
+Run the migration through `m20261229_000001_create_mcp_tool_chat_grants` before
+starting this version.
+
+A client that can show and answer these prompts sends `"tool_prompts": true` with
+every chat request (send, edit and regenerate). Without it the API doesn't ask:
+connector tools run without approval, as they did before 1.0.5, and connectors are
+told that questions aren't supported. Older webapps therefore keep working, and
+users get approvals once their webapp is updated.
 
 - `mcp_approval_required` and `mcp_elicitation_required` each include a fresh
   `prompt_id` UUID. Use it as the UI key, not `tool_id`: one call can ask multiple
@@ -26,7 +32,9 @@ Deploy the API and the prompt-aware webapp together. Run the migration through
 - URL prompts show the full HTTPS destination before opening it. Opening the
   link records consent to visit that page, not completion of an external flow.
 
-Interactive MCP calls get their own transport so a late message has nowhere
-to go except the session that received it. Listing and non-interactive calls
-continue to use cached sessions. Connectors that depend on retaining transport
-state across separate calls should be checked on staging before rollout.
+Each chat has its own connection to an HTTP connector, reused by that chat's calls
+and closed after the connector's usual idle time. Users and chats never share one, so
+a question can only reach the chat that caused it. A call that times out or is
+stopped closes the connection, and the next call opens a new one. Command-line
+(stdio) connectors are one process shared by all users: their write tools still ask
+for approval, but they can't ask questions or report progress.

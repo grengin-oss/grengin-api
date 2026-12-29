@@ -1758,6 +1758,7 @@ async fn tool_approval_turn(
     fixture: &Fixture,
     connector: Uuid,
     conversation: Uuid,
+    tool_prompts: bool,
     decision: Option<crate::dto::chat_stream::ToolDecision>,
 ) -> Vec<(String, serde_json::Value)> {
     use crate::dto::chat_stream::ToolDecisionRequest;
@@ -1773,7 +1774,7 @@ async fn tool_approval_turn(
     ));
     let input = serde_json::from_value(json!({
         "provider": fixture.engine_key, "model_name": TEXT_MODEL,
-        "selected_mcp_servers": [connector],
+        "selected_mcp_servers": [connector], "tool_prompts": tool_prompts,
         "messages": [{ "role": "user", "content": "Update my note", "files": [] }]
     }))
     .unwrap();
@@ -1865,7 +1866,7 @@ async fn mcp_write_prompts_wait_for_sign_in_and_only_successful_calls_grant_acce
         .unwrap();
     fixture.state.upsert_mcp_client(&row).await;
     let conversation = fixture.conversation().await;
-    let events = tool_approval_turn(&fixture, connector, conversation, None).await;
+    let events = tool_approval_turn(&fixture, connector, conversation, true, None).await;
     assert!(events.iter().any(|(name, _)| name == "mcp_oauth_required"));
     assert!(
         !chat_allows_tool(
@@ -1888,8 +1889,14 @@ async fn mcp_write_prompts_wait_for_sign_in_and_only_successful_calls_grant_acce
         .unwrap();
     fixture.state.upsert_mcp_client(&row).await;
 
-    let denied =
-        tool_approval_turn(&fixture, connector, conversation, Some(ToolDecision::Deny)).await;
+    let denied = tool_approval_turn(
+        &fixture,
+        connector,
+        conversation,
+        true,
+        Some(ToolDecision::Deny),
+    )
+    .await;
     assert!(
         denied
             .iter()
@@ -1920,6 +1927,7 @@ async fn mcp_write_prompts_wait_for_sign_in_and_only_successful_calls_grant_acce
         &fixture,
         connector,
         conversation,
+        true,
         Some(ToolDecision::AllowAlways),
     )
     .await;
@@ -1934,8 +1942,18 @@ async fn mcp_write_prompts_wait_for_sign_in_and_only_successful_calls_grant_acce
         )
         .await
     );
-    tool_approval_turn(&fixture, connector, conversation, None).await;
+    tool_approval_turn(&fixture, connector, conversation, true, None).await;
     assert_eq!(fixture.calls.tool_runs.load(Ordering::SeqCst), 2);
+
+    // A webapp from before 1.0.5 can't show the prompt, so its writes must run instead of hanging.
+    let older_client = fixture.conversation().await;
+    let events = tool_approval_turn(&fixture, connector, older_client, false, None).await;
+    assert!(
+        events
+            .iter()
+            .any(|(name, data)| name == "tool_result" && data["tool_result"]["state"] == "done")
+    );
+    assert_eq!(fixture.calls.tool_runs.load(Ordering::SeqCst), 3);
 
     server.abort();
     fixture

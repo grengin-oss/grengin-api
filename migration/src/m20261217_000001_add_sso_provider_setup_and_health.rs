@@ -43,11 +43,7 @@ impl MigrationTrait for Migration {
                             .timestamp_with_time_zone()
                             .null(),
                     )
-                    .col(
-                        ColumnDef::new(SsoProviderHealth::LastFailureReason)
-                            .text()
-                            .null(),
-                    )
+                    .col(ColumnDef::new(SsoProviderHealth::LastFailureReason).text().null())
                     .col(
                         ColumnDef::new(SsoProviderHealth::UpdatedAt)
                             .timestamp_with_time_zone()

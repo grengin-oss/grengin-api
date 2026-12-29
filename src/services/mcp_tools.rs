@@ -355,13 +355,11 @@ pub async fn call_with_current_access(
     arguments: Value,
     token: Option<String>,
     user: Uuid,
-    elicit_sink: Option<
-        tokio::sync::mpsc::Sender<crate::services::mcp_elicitation::SessionMessage>,
-    >,
+    chat: Option<crate::services::mcp_elicitation::ChatSession>,
 ) -> Result<CallToolResult, McpClientError> {
     ensure_current_access(db, client, tool_name, user).await?;
     client
-        .call_tool(tool_name, arguments, token, Some(user), elicit_sink)
+        .call_tool(tool_name, arguments, token, Some(user), chat)
         .await
 }
 

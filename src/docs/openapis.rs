@@ -53,7 +53,10 @@ use crate::dto::chat::{
     PaginatedConversations, SelectBranchRequest, TokenUsage,
 };
 use crate::dto::chat_shares::*;
-use crate::dto::chat_stream::{ChatInput, ChatStream, McpReconnectRequiredEvent};
+use crate::dto::chat_stream::{
+    ChatInput, ChatStream, McpApprovalRequired, McpElicitationRequired, McpReconnectRequiredEvent,
+    McpToolProgress,
+};
 use crate::dto::common::{PaginationQuery, SortRule};
 use crate::dto::connector_console::*;
 use crate::dto::discovery::{
@@ -169,6 +172,8 @@ use utoipa::OpenApi;
         chat_stream::handle_chat_stream_doc,
         chat_stream::handle_chat_stream_path_doc,
         chat_stream::cancel_chat_stream,
+        chat_stream::decide_tool_approval,
+        chat_stream::respond_tool_elicitation,
         chat_stream::resume_chat_stream,
         message::delete_chat_message_by_id,
         message::edit_chat_message_by_id_and_stream,
@@ -505,6 +510,9 @@ use utoipa::OpenApi;
             McpChatPreference,
             McpChatPreferenceUpdate,
             McpReconnectRequiredEvent,
+            McpApprovalRequired,
+            McpElicitationRequired,
+            McpToolProgress,
             McpAccessRule,
             McpAccessRuleInput,
             McpServerAccessList,

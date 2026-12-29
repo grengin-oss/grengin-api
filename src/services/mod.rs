@@ -150,4 +150,5 @@ pub mod system_prompts;
 pub mod task_models;
 #[cfg(test)]
 pub mod test_database;
+pub mod tool_prompts;
 pub mod visible_departments;

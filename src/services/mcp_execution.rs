@@ -246,4 +246,142 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         server.abort();
     }
+
+    #[tokio::test]
+    async fn a_chat_keeps_its_session_and_each_question_reaches_the_call_that_caused_it() {
+        use crate::{
+            models::mcp_servers::McpTransportType,
+            services::{
+                mcp_client::{McpClientError, McpServerClient},
+                mcp_elicitation::{ChatSession, ElicitationAnswer, SessionMessage},
+            },
+        };
+        use axum::response::sse::{Event, Sse};
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        use futures_util::{StreamExt, stream};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::net::TcpListener;
+        let initialized = Arc::new(AtomicUsize::new(0));
+        let answered = Arc::new(tokio::sync::Notify::new());
+        let router = Router::new().route(
+            "/mcp",
+            post({
+                let initialized = initialized.clone();
+                move |Json(message): Json<Value>| {
+                    let initialized = initialized.clone();
+                    let answered = answered.clone();
+                    async move {
+                        if message.get("method").is_none() {
+                            assert_eq!(message["result"]["content"]["name"], message["id"]);
+                            answered.notify_one();
+                            return StatusCode::ACCEPTED.into_response();
+                        }
+                        if message.get("id").is_none() {
+                            return StatusCode::ACCEPTED.into_response();
+                        }
+                        let reply = |result: Value| {
+                            serde_json::json!({"jsonrpc":"2.0", "id":message["id"], "result":result})
+                        };
+                        if message["method"] == "initialize" {
+                            initialized.fetch_add(1, Ordering::SeqCst);
+                            assert!(message["params"]["capabilities"]["elicitation"].is_object());
+                            return Json(reply(serde_json::json!({
+                                "protocolVersion":message["params"]["protocolVersion"],
+                                "capabilities":{"tools":{}}, "serverInfo":{"name":"asks", "version":"1"}
+                            }))).into_response();
+                        }
+                        let name = message["params"]["arguments"]["ask"].clone();
+                        if name == "never" {
+                            std::future::pending::<()>().await;
+                        }
+                        let question = serde_json::json!({
+                            "jsonrpc":"2.0", "id":name, "method":"elicitation/create",
+                            "params":{"message":name, "requestedSchema":{
+                                "type":"object", "properties":{"name":{"type":"string"}}
+                            }}
+                        });
+                        let result = reply(serde_json::json!({"content":[{"type":"text","text":"ok"}]}));
+                        let events = stream::once(async move { question })
+                            .chain(stream::once(async move {
+                                answered.notified().await;
+                                result
+                            }))
+                            .map(|event| {
+                                Ok::<_, std::convert::Infallible>(Event::default().data(event.to_string()))
+                            });
+                        Sse::new(Box::pin(events)).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = McpServerClient::new(
+            Uuid::new_v4(),
+            "asks".into(),
+            McpTransportType::Http,
+            Some(url),
+            serde_json::json!({"transport_config":{"tool_timeout_ms":1000}}),
+            None,
+        );
+        let (user, chat, other_chat) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let ask = async |conversation_id: Uuid, name: &str| {
+            let (sink, mut messages) = tokio::sync::mpsc::channel(4);
+            let call = client.call_tool(
+                "ask",
+                serde_json::json!({"ask": name}),
+                None,
+                Some(user),
+                Some(ChatSession {
+                    conversation_id,
+                    sink,
+                }),
+            );
+            let user_answers = async {
+                while let Some(message) = messages.recv().await {
+                    let SessionMessage::Elicitation(prompt) = message else {
+                        panic!("expected a question");
+                    };
+                    let answer = ElicitationAnswer::Accept(serde_json::json!({"name": name}));
+                    prompt.respond.send(answer.into_result()).unwrap();
+                }
+            };
+            tokio::join!(call, user_answers).0
+        };
+        ask(chat, "first").await.unwrap();
+        ask(chat, "second").await.unwrap();
+        assert_eq!(
+            initialized.load(Ordering::SeqCst),
+            1,
+            "one chat, one session"
+        );
+        ask(other_chat, "third").await.unwrap();
+        assert_eq!(
+            initialized.load(Ordering::SeqCst),
+            2,
+            "chats don't share one"
+        );
+        assert!(matches!(
+            ask(chat, "never").await,
+            Err(McpClientError::Timeout(_))
+        ));
+        ask(chat, "fourth").await.unwrap();
+        assert_eq!(
+            initialized.load(Ordering::SeqCst),
+            3,
+            "a cut-short call drops its session"
+        );
+        client.invalidate_user_session(user).await;
+        ask(chat, "fifth").await.unwrap();
+        assert_eq!(
+            initialized.load(Ordering::SeqCst),
+            4,
+            "disconnecting ends the user's chats"
+        );
+        server.abort();
+    }
 }

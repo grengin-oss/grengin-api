@@ -3,7 +3,7 @@
 
 use crate::models::mcp_servers::McpTransportType;
 use crate::services::http_client::HttpTimeouts;
-use crate::services::mcp_elicitation::{ElicitationRelay, SessionMessage};
+use crate::services::mcp_elicitation::{ChatSession, ElicitationRelay};
 use chrono::{DateTime, Duration, Utc};
 use connector_plugin::{
     CallContext, CompiledConnector, ConnectorError, SessionCache, SessionCachePolicy, SessionLease,
@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::process::Command;
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -915,7 +915,6 @@ fn stdio_child_env() -> Vec<(String, String)> {
 async fn connect_rmcp_stdio(
     command: &str,
     args: &[String],
-    sink: Option<mpsc::Sender<SessionMessage>>,
 ) -> Result<
     rmcp::service::RunningService<rmcp::service::RoleClient, ElicitationRelay>,
     McpClientError,
@@ -928,7 +927,7 @@ async fn connect_rmcp_stdio(
     cmd.envs(stdio_child_env());
     let transport = TokioChildProcess::new(cmd)
         .map_err(|e| McpClientError::Rmcp(format!("spawn stdio process failed: {e}")))?;
-    let service = ElicitationRelay::new(sink)
+    let service = ElicitationRelay::default()
         .serve(transport)
         .await
         .map_err(|e| McpClientError::Rmcp(format!("rmcp connect failed: {e}")))?;
@@ -955,7 +954,7 @@ async fn connect_rmcp_http(
     base_url: &str,
     auth_header: Option<String>,
     connection_config: &Value,
-    sink: Option<mpsc::Sender<SessionMessage>>,
+    relay: ElicitationRelay,
 ) -> Result<
     rmcp::service::RunningService<rmcp::service::RoleClient, ElicitationRelay>,
     McpClientError,
@@ -966,17 +965,14 @@ async fn connect_rmcp_http(
     }
     let client = mcp_http_client(connection_config)?;
     let transport = StreamableHttpClientTransport::with_client(client, config);
-    let service = ElicitationRelay::new(sink)
-        .serve(transport)
-        .await
-        .map_err(|e| match &e {
-            rmcp::service::ClientInitializeError::TransportError { error, .. }
-                if refused_sign_in(error.error.as_ref()) =>
-            {
-                McpClientError::SignInRejected
-            }
-            _ => McpClientError::Rmcp(format!("rmcp connect failed: {e}")),
-        })?;
+    let service = relay.serve(transport).await.map_err(|e| match &e {
+        rmcp::service::ClientInitializeError::TransportError { error, .. }
+            if refused_sign_in(error.error.as_ref()) =>
+        {
+            McpClientError::SignInRejected
+        }
+        _ => McpClientError::Rmcp(format!("rmcp connect failed: {e}")),
+    })?;
     service
         .set_response_cache_config(rmcp::ClientCacheConfig::disabled())
         .await;
@@ -1097,7 +1093,7 @@ pub struct McpServerClient {
         Option<Arc<rmcp::service::RunningService<rmcp::service::RoleClient, ElicitationRelay>>>,
     >,
     http_clients: Result<SessionCache<Uuid, UserHttpClient>, String>,
-    interactive_calls: Semaphore,
+    chat_sessions: Result<SessionCache<(Uuid, Uuid), ChatHttpClient>, String>,
     connected: Mutex<bool>,
     plugin: Result<Option<CompiledConnector>, String>,
 }
@@ -1105,6 +1101,22 @@ pub struct McpServerClient {
 struct UserHttpClient {
     token_digest: [u8; 32],
     client: rmcp::service::RunningService<rmcp::service::RoleClient, ElicitationRelay>,
+}
+
+struct ChatHttpClient {
+    token_digest: Option<[u8; 32]>,
+    relay: ElicitationRelay,
+    client: rmcp::service::RunningService<rmcp::service::RoleClient, ElicitationRelay>,
+}
+
+fn session_cache<K: Clone + Eq + std::hash::Hash, V>(
+    connection_config: &Value,
+) -> Result<SessionCache<K, V>, String> {
+    let policy = transport_config(connection_config)
+        .map_err(|error| error.to_string())?
+        .session_cache
+        .unwrap_or_default();
+    SessionCache::new(policy).map_err(|error| McpClientError::Config(error.to_string()).to_string())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1143,15 +1155,8 @@ impl McpServerClient {
             url.as_deref(),
         )
         .map_err(|error| error.to_string());
-        let policy = transport_config(&connection_config)
-            .map(|config| config.session_cache.unwrap_or_default());
-        let interactive_calls =
-            Semaphore::new(policy.as_ref().map_or(0, |policy| policy.max_in_flight));
-        let http_clients = policy
-            .and_then(|policy| {
-                SessionCache::new(policy).map_err(|error| McpClientError::Config(error.to_string()))
-            })
-            .map_err(|error| error.to_string());
+        let http_clients = session_cache(&connection_config);
+        let chat_sessions = session_cache(&connection_config);
         Self {
             server_id,
             name,
@@ -1161,7 +1166,7 @@ impl McpServerClient {
             db_url,
             client: Mutex::new(None),
             http_clients,
-            interactive_calls,
+            chat_sessions,
             connected: Mutex::new(false),
             plugin,
         }
@@ -1192,8 +1197,13 @@ impl McpServerClient {
                     eprintln!("rmcp streamable http ignores sse_url; using base_url only");
                 }
                 let auth_header = extract_auth_header(&self.connection_config)?;
-                let service =
-                    connect_rmcp_http(base_url, auth_header, &self.connection_config, None).await?;
+                let service = connect_rmcp_http(
+                    base_url,
+                    auth_header,
+                    &self.connection_config,
+                    ElicitationRelay::default(),
+                )
+                .await?;
                 let mut client = self.client.lock().await;
                 *client = Some(Arc::new(service));
             }
@@ -1204,7 +1214,7 @@ impl McpServerClient {
             }
             McpTransportType::Stdio => {
                 let stdio = parse_stdio_config(&self.connection_config, self.db_url.as_deref())?;
-                let service = connect_rmcp_stdio(&stdio.command, &stdio.args, None).await?;
+                let service = connect_rmcp_stdio(&stdio.command, &stdio.args).await?;
                 let mut client = self.client.lock().await;
                 *client = Some(Arc::new(service));
             }
@@ -1235,7 +1245,7 @@ impl McpServerClient {
                 self.http_url_for_transport()?,
                 Some(token),
                 &self.connection_config,
-                None,
+                ElicitationRelay::default(),
             )
             .await?;
             *entry = Some(UserHttpClient {
@@ -1250,6 +1260,9 @@ impl McpServerClient {
         if let Ok(cache) = &self.http_clients {
             cache.invalidate(&user_id).await;
         }
+        if let Ok(cache) = &self.chat_sessions {
+            cache.invalidate_where(|(user, _)| *user == user_id).await;
+        }
     }
 
     pub async fn call_tool(
@@ -1258,13 +1271,13 @@ impl McpServerClient {
         args: serde_json::Value,
         auth_token: Option<String>,
         user_id: Option<Uuid>,
-        elicit_sink: Option<mpsc::Sender<SessionMessage>>,
+        chat: Option<ChatSession>,
     ) -> Result<CallToolResult, McpClientError> {
         let timeout = tool_call_timeout(&self.connection_config)?;
         // Include connection and lease acquisition; dropping rmcp's call future sends cancellation.
         tokio::time::timeout(
             timeout,
-            self.call_tool_inner(tool_name, args, auth_token, user_id, timeout, elicit_sink),
+            self.call_tool_inner(tool_name, args, auth_token, user_id, timeout, chat),
         )
         .await
         .map_err(|_| McpClientError::Timeout(timeout))?
@@ -1277,7 +1290,7 @@ impl McpServerClient {
         auth_token: Option<String>,
         user_id: Option<Uuid>,
         timeout: std::time::Duration,
-        elicit_sink: Option<mpsc::Sender<SessionMessage>>,
+        chat: Option<ChatSession>,
     ) -> Result<CallToolResult, McpClientError> {
         if let Some(plugin) = self.connector_plugin()? {
             let user_id = user_id.ok_or_else(|| {
@@ -1296,53 +1309,19 @@ impl McpServerClient {
                 .map_err(|error| McpClientError::from_plugin(error, timeout))?;
             return Ok(CallToolResult::structured(result));
         }
-        if let Some(sink) = elicit_sink {
-            if matches!(
+        // A stdio server is one process shared by every user, so it can't be asked to prompt one of them.
+        if let Some(chat) = chat
+            && matches!(
                 self.transport_type,
                 McpTransportType::Http | McpTransportType::Sse
-            ) && auth_token.is_some()
-                && user_id.is_none()
-            {
-                return Err(McpClientError::Config(
-                    "user_id required for oauth mcp calls".into(),
-                ));
-            }
-            let _permit = self.interactive_calls.try_acquire().map_err(|_| {
-                McpClientError::Unreachable("MCP interactive calls are busy; retry later".into())
+            )
+        {
+            let user_id = user_id.ok_or_else(|| {
+                McpClientError::Config("user_id required for chat mcp calls".into())
             })?;
-            let arguments = rmcp_args_from_value(args)?;
-            // Not every server sends a parent request ID on its prompts. Interactive
-            // calls get their own transport, even when they belong to the same user.
-            let service = match self.transport_type {
-                McpTransportType::Http | McpTransportType::Sse => {
-                    connect_rmcp_http(
-                        self.http_url_for_transport()?,
-                        match auth_token {
-                            Some(token) => Some(token),
-                            None => extract_auth_header(&self.connection_config)?,
-                        },
-                        &self.connection_config,
-                        Some(sink),
-                    )
-                    .await
-                }
-                McpTransportType::Stdio => {
-                    let stdio =
-                        parse_stdio_config(&self.connection_config, self.db_url.as_deref())?;
-                    connect_rmcp_stdio(&stdio.command, &stdio.args, Some(sink)).await
-                }
-                McpTransportType::Websocket => Err(McpClientError::Config(
-                    "mcp websocket transport not supported by rmcp".into(),
-                )),
-            }
-            .map_err(McpClientError::unreachable)?;
-            return service
-                .call_tool(
-                    CallToolRequestParams::new(tool_name.to_string())
-                        .with_arguments(arguments.unwrap_or_default()),
-                )
-                .await
-                .map_err(McpClientError::from_call);
+            return self
+                .call_in_chat(tool_name, args, auth_token, user_id, chat)
+                .await;
         }
         match (self.transport_type, auth_token, user_id) {
             (McpTransportType::Http | McpTransportType::Sse, Some(token), Some(user_id)) => {
@@ -1383,6 +1362,68 @@ impl McpServerClient {
                     .map_err(McpClientError::from_call)
             }
         }
+    }
+
+    async fn call_in_chat(
+        &self,
+        tool_name: &str,
+        args: serde_json::Value,
+        auth_token: Option<String>,
+        user_id: Uuid,
+        chat: ChatSession,
+    ) -> Result<CallToolResult, McpClientError> {
+        let arguments = rmcp_args_from_value(args)?;
+        let token = match auth_token {
+            Some(token) => Some(token),
+            None => extract_auth_header(&self.connection_config)?,
+        };
+        let token_digest: Option<[u8; 32]> = token
+            .as_deref()
+            .map(|token| Sha256::digest(token.as_bytes()).into());
+        let mut entry = self
+            .chat_sessions
+            .as_ref()
+            .map_err(|error| McpClientError::Config(error.clone()))?
+            .lease((user_id, chat.conversation_id))
+            .await
+            .map_err(|error| McpClientError::Unreachable(error.to_string()))?;
+        // Out of the cache while it runs: a call that is cut short takes its session with it, so a
+        // late question can't show up in the chat's next call.
+        let session = match entry
+            .take()
+            .filter(|session| session.token_digest == token_digest && !session.client.is_closed())
+        {
+            Some(session) => session,
+            None => {
+                let relay = ElicitationRelay::for_chat();
+                let client = connect_rmcp_http(
+                    self.http_url_for_transport()?,
+                    token,
+                    &self.connection_config,
+                    relay.clone(),
+                )
+                .await
+                .map_err(McpClientError::unreachable)?;
+                ChatHttpClient {
+                    token_digest,
+                    relay,
+                    client,
+                }
+            }
+        };
+        session.relay.set_sink(Some(chat.sink));
+        let result = session
+            .client
+            .call_tool(
+                CallToolRequestParams::new(tool_name.to_string())
+                    .with_arguments(arguments.unwrap_or_default()),
+            )
+            .await;
+        session.relay.set_sink(None);
+        if matches!(&result, Ok(_) | Err(rmcp::ServiceError::McpError(_))) {
+            *entry = Some(session);
+        }
+        result.map_err(McpClientError::from_call)
     }
 
     pub async fn list_tools(&self) -> Result<Vec<Tool>, McpClientError> {
@@ -1868,7 +1909,13 @@ mod tests {
             (UNAVAILABLE, false),
         ] {
             mode.store(refusal, Ordering::SeqCst);
-            let connected = connect_rmcp_http(&url, Some("revoked".into()), &config, None).await;
+            let connected = connect_rmcp_http(
+                &url,
+                Some("revoked".into()),
+                &config,
+                ElicitationRelay::default(),
+            )
+            .await;
             assert_eq!(
                 matches!(connected, Err(McpClientError::SignInRejected)),
                 refused,
@@ -1877,9 +1924,14 @@ mod tests {
             assert!(connected.is_err(), "connect {refusal}");
         }
         mode.store(OK, Ordering::SeqCst);
-        let service = connect_rmcp_http(&url, Some("current".into()), &config, None)
-            .await
-            .unwrap();
+        let service = connect_rmcp_http(
+            &url,
+            Some("current".into()),
+            &config,
+            ElicitationRelay::default(),
+        )
+        .await
+        .unwrap();
         for (refusal, refused) in [
             (CHALLENGED_401, true),
             (BARE_401, true),
@@ -2343,9 +2395,14 @@ mod tests {
         let config = serde_json::json!({"transport_config":{"headers":{
             "User-Agent":"partner_app_Grengin", "Authorization":"Bearer wrong-token"
         }}});
-        let service = connect_rmcp_http(&url, Some("per-user-token".to_string()), &config, None)
-            .await
-            .unwrap();
+        let service = connect_rmcp_http(
+            &url,
+            Some("per-user-token".to_string()),
+            &config,
+            ElicitationRelay::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(service.list_all_tools().await.unwrap().len(), 1);
         service
             .call_tool(CallToolRequestParams::new("ping"))
@@ -2695,8 +2752,12 @@ mod tests {
             serde_json::json!({}),
             None,
         ));
-        let (slow_tx, _slow_rx) = mpsc::channel(1);
-        let (fast_tx, _fast_rx) = mpsc::channel(1);
+        let (slow_tx, _slow_rx) = tokio::sync::mpsc::channel(1);
+        let (fast_tx, _fast_rx) = tokio::sync::mpsc::channel(1);
+        let in_chat = |sink| ChatSession {
+            conversation_id: Uuid::new_v4(),
+            sink,
+        };
         let slow = tokio::spawn({
             let client = client.clone();
             async move {
@@ -2706,7 +2767,7 @@ mod tests {
                         serde_json::json!({}),
                         None,
                         Some(Uuid::new_v4()),
-                        interactive.then_some(slow_tx),
+                        interactive.then(|| in_chat(slow_tx)),
                     )
                     .await
             }
@@ -2723,7 +2784,7 @@ mod tests {
                     serde_json::json!({}),
                     None,
                     Some(fast_user),
-                    interactive.then_some(fast_tx),
+                    interactive.then(|| in_chat(fast_tx)),
                 )
                 .await
         })

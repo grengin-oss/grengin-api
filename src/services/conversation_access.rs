@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     error::AppError,
-    models::{conversation_projects, conversations, projects},
+    models::{conversation_projects, conversations, messages, projects},
     services::project_helpers::{build_visibility_condition, fetch_member_project_ids},
 };
 
@@ -38,6 +38,29 @@ pub async fn find_active_conversation_for_user(
         return Err(AppError::DbNotFound);
     }
     Ok(conversation)
+}
+
+// A message in someone else's conversation looks the same as one that doesn't exist.
+pub async fn ensure_message_owner(
+    db: &DatabaseConnection,
+    message_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    let owner = messages::Entity::find_by_id(message_id)
+        .find_also_related(conversations::Entity)
+        .one(db)
+        .await
+        .map_err(|e| {
+            eprintln!("message owner lookup error: {e}");
+            AppError::DbTimeout
+        })?
+        .and_then(|(_, conversation)| conversation)
+        .ok_or(AppError::ResourceNotFound)?
+        .user_id;
+    if !can_access_conversation(owner, user_id) {
+        return Err(AppError::ResourceNotFound);
+    }
+    Ok(())
 }
 
 pub async fn load_readable_linked_projects(

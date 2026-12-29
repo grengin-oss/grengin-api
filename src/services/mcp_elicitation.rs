@@ -9,16 +9,14 @@ use rmcp::model::{
     FormElicitationCapability, ProgressNotificationParam, UrlElicitationCapability,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleClient};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
-/// The user's answer to one elicitation prompt.
 #[derive(Clone, Debug)]
 pub enum ElicitationAnswer {
-    /// The user filled in the form; the value conforms to the requested schema.
     Accept(serde_json::Value),
-    /// The user declined to provide the input, but the operation may continue.
     Decline,
-    /// The user cancelled the whole operation.
     Cancel,
 }
 
@@ -34,46 +32,59 @@ impl ElicitationAnswer {
     }
 }
 
-/// One elicitation prompt handed from the MCP connection to the waiting chat stream.
 pub struct ElicitationRequest {
     pub params: ElicitRequestParams,
     pub respond: oneshot::Sender<ElicitResult>,
 }
 
-/// One progress report from an MCP server during a running tool call.
 #[derive(Clone, Debug)]
 pub struct ProgressUpdate {
-    /// Progress so far; increases over the call, even when the total is unknown.
     pub progress: f64,
-    /// The total to reach, when the server knows it.
     pub total: Option<f64>,
-    /// An optional human-readable description of the current step.
     pub message: Option<String>,
 }
 
-/// A message relayed from an MCP connection to the chat stream running its tool call.
 pub enum SessionMessage {
-    /// The server is asking the user for input and is waiting for a reply.
     Elicitation(ElicitationRequest),
-    /// The server reported progress; no reply is expected.
     Progress(ProgressUpdate),
 }
 
-// Cached sessions have no sink. A session with a sink is created for exactly one
-// call, since not every MCP server includes a parent request ID on its prompts.
-#[derive(Clone)]
+// The chat a tool call runs in, and where that call's prompts and progress go.
+pub struct ChatSession {
+    pub conversation_id: Uuid,
+    pub sink: mpsc::Sender<SessionMessage>,
+}
+
+type Route = Arc<Mutex<Option<mpsc::Sender<SessionMessage>>>>;
+
+// Sessions shared between users have no route, so a server can never ask through one. A chat's own
+// session routes to whichever of its calls is running, because not every MCP server says which
+// request a prompt belongs to.
+#[derive(Clone, Default)]
 pub struct ElicitationRelay {
-    sink: Option<mpsc::Sender<SessionMessage>>,
+    route: Option<Route>,
 }
 
 impl ElicitationRelay {
-    pub fn new(sink: Option<mpsc::Sender<SessionMessage>>) -> Self {
-        Self { sink }
+    pub fn for_chat() -> Self {
+        Self {
+            route: Some(Route::default()),
+        }
+    }
+
+    pub fn set_sink(&self, sink: Option<mpsc::Sender<SessionMessage>>) {
+        if let Some(mut current) = self.route.as_ref().and_then(|route| route.lock().ok()) {
+            *current = sink;
+        }
+    }
+
+    fn sink(&self) -> Option<mpsc::Sender<SessionMessage>> {
+        self.route.as_ref()?.lock().ok()?.clone()
     }
 
     async fn elicit(&self, params: ElicitRequestParams) -> ElicitResult {
         let declined = || ElicitResult::new(ElicitationAction::Decline);
-        let Some(sink) = &self.sink else {
+        let Some(sink) = self.sink() else {
             return declined();
         };
         let url_mode = match &params {
@@ -92,6 +103,8 @@ impl ElicitationRelay {
         {
             return declined();
         }
+        // Holding the sender would keep the call's channel open after the call has ended.
+        drop(sink);
         let mut result = answer.await.unwrap_or_else(|_| declined());
         if url_mode {
             // The user supplies information on the connector's HTTPS page, never in this result.
@@ -101,7 +114,7 @@ impl ElicitationRelay {
     }
 
     fn report_progress(&self, update: ProgressUpdate) {
-        if let Some(sink) = &self.sink {
+        if let Some(sink) = self.sink() {
             let _ = sink.try_send(SessionMessage::Progress(update));
         }
     }
@@ -139,7 +152,7 @@ impl ClientHandler for ElicitationRelay {
 
     fn get_info(&self) -> ClientConfig {
         let mut config = ClientConfig::default();
-        if self.sink.is_some() {
+        if self.route.is_some() {
             config.capabilities.elicitation = Some(
                 ElicitationCapability::new()
                     .with_form(FormElicitationCapability::new())
@@ -188,8 +201,10 @@ mod tests {
     async fn a_waiting_question_does_not_block_or_reach_another_call() {
         let (first_tx, mut first_rx) = mpsc::channel(1);
         let (second_tx, mut second_rx) = mpsc::channel(1);
-        let first = ElicitationRelay::new(Some(first_tx));
-        let second = ElicitationRelay::new(Some(second_tx));
+        let first = ElicitationRelay::for_chat();
+        first.set_sink(Some(first_tx));
+        let second = ElicitationRelay::for_chat();
+        second.set_sink(Some(second_tx));
         let first_call = tokio::spawn(async move { first.elicit(form_params()).await });
         let SessionMessage::Elicitation(first_prompt) = first_rx.recv().await.unwrap() else {
             panic!("expected first question");
@@ -207,6 +222,23 @@ mod tests {
         assert!(!first_call.is_finished());
         drop(first_prompt);
         assert_eq!(first_call.await.unwrap().action, ElicitationAction::Decline);
+    }
+
+    #[tokio::test]
+    async fn a_shared_or_idle_session_never_asks_the_user() {
+        for relay in [ElicitationRelay::default(), ElicitationRelay::for_chat()] {
+            assert_eq!(
+                relay.elicit(form_params()).await.action,
+                ElicitationAction::Decline
+            );
+        }
+        assert!(
+            ElicitationRelay::default()
+                .get_info()
+                .capabilities
+                .elicitation
+                .is_none()
+        );
     }
 
     #[test]

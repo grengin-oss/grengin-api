@@ -400,10 +400,17 @@ pub struct McpApprovalRequired {
     pub server_id: Uuid,
     pub server_name: String,
     pub action: String,
-    // A short access label from the tool's own hints: "Changes data" or "Deletes data".
+    // A short access label from the tool's own hints: "May change data" or "Deletes data".
     pub access: String,
     #[schema(value_type = Object)]
     pub arguments: serde_json::Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationMode {
+    Form,
+    Url,
 }
 
 // Sent when an MCP tool pauses to ask the user for structured input (MCP elicitation). The frontend
@@ -414,8 +421,7 @@ pub struct McpElicitationRequired {
     pub prompt_id: Uuid,
     pub server_id: Uuid,
     pub server_name: String,
-    // "form" or "url".
-    pub mode: String,
+    pub mode: ElicitationMode,
     pub message: String,
     // For a form prompt: the JSON schema of the fields to collect.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -448,6 +454,14 @@ pub enum ElicitationDecision {
     Decline,
     // The user cancels the whole step.
     Cancel,
+}
+
+// Whether the waiting tool call received the answer.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ToolPromptAnswer {
+    pub accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 // Body of the elicitation endpoint: the user's answer to one waiting prompt.
@@ -535,6 +549,10 @@ pub struct ChatInput {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub image_count: Option<u8>,
+    // Set by clients that show mcp_approval_required and mcp_elicitation_required and can answer them.
+    // Without it nobody could answer, so tools run without asking, as they did before 1.0.5.
+    #[serde(default)]
+    pub tool_prompts: bool,
 }
 
 #[derive(Deserialize, ToSchema, IntoParams)]

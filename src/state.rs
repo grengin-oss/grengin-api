@@ -675,13 +675,15 @@ impl AppState {
         prompt_id: Uuid,
         tool_id: &str,
         decision: ToolDecision,
-    ) -> bool {
+    ) -> PromptDelivery {
         let guard = self.stream_cancellations.read().await;
-        guard.streams.get(&message_id).is_some_and(|handle| {
-            !handle.is_cancelled()
-                && handle.decisions.deliver(prompt_id, tool_id, decision)
-                    == PromptDelivery::Delivered
-        })
+        guard
+            .streams
+            .get(&message_id)
+            .filter(|handle| !handle.is_cancelled())
+            .map_or(PromptDelivery::Closed, |handle| {
+                handle.decisions.deliver(prompt_id, tool_id, decision)
+            })
     }
 
     pub async fn record_elicitation(
