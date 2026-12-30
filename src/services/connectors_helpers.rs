@@ -29,8 +29,8 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, QueryTrait, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
 };
 use serde_json::json;
 use std::{
@@ -397,17 +397,24 @@ pub async fn start_connection(
     let broker = ConnectorBroker::from_env()?;
     let mut replaced_connected_at = None;
     // A connection that stopped working (failed, expired, or a disconnect still finishing) is
-    // replaced: signing in again always gives a new connection with explicit consent.
-    if let Some(stopped) = connectors::Entity::find()
+    // replaced: signing in again always gives a new connection with explicit consent. So is one
+    // left by a removed connector, which would otherwise block signing in once it is added again.
+    if let Some((previous, removed)) = connectors::Entity::find()
         .filter(connectors::Column::UserId.eq(user))
         .filter(connectors::Column::ConnectorKey.eq(&key))
         .one(&state.database)
         .await
         .map_err(database_error)?
-        .filter(|row| replaceable(row, &request, native.as_ref(), state))
+        .map(|row| {
+            let removed = request.server_id.is_some() && connector_removed(state, &row);
+            (row, removed)
+        })
+        .filter(|(row, removed)| *removed || replaceable(row, &request, native.as_ref(), state))
     {
-        replaced_connected_at = stopped.connected_at;
-        let retired = retire_connection(state, user, stopped, Some(user), false).await?;
+        if !removed {
+            replaced_connected_at = previous.connected_at;
+        }
+        let retired = retire_connection(state, user, previous, Some(user), removed).await?;
         if retired.revocation_pending {
             return Err(AppError::DbConflict.into());
         }
@@ -496,6 +503,14 @@ fn replaceable(
         && (row.encrypted_grant.is_none()
             || opened_grant(state, row)
                 .is_ok_and(|(_, sealed)| same_binding(sealed.as_ref(), native)))
+}
+
+// Removing a connector clears server_id, and a native sign-in never starts without one.
+fn connector_removed(state: &SharedState, row: &connectors::Model) -> bool {
+    row.server_id.is_none()
+        && (row.status == ConnectorStatus::Revoked
+            || row.encrypted_grant.is_none()
+            || opened_grant(state, row).is_ok_and(|(_, native)| native.is_some()))
 }
 
 fn stopped(status: &ConnectorStatus) -> bool {
@@ -674,32 +689,97 @@ pub fn spawn_deleted_connector_cleanup(state: SharedState) {
             .as_deref(),
     );
     tokio::spawn(async move {
+        if release_orphaned_connections(&state).await.is_err() {
+            eprintln!("sign-ins of removed connectors were not released; retrying at next start");
+        }
         let mut ticks = tokio::time::interval(period);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticks.tick().await;
             if cleanup_deleted_connections(&state).await.is_err() {
-                eprintln!(
-                    "connector deleted-owner cleanup failed; retained credentials will be retried"
-                );
+                eprintln!("connector cleanup failed; retained credentials will be retried");
             }
         }
     });
 }
 
-async fn cleanup_deleted_connections(state: &SharedState) -> Result<(), AppError> {
+fn released() -> connectors::ActiveModel {
+    connectors::ActiveModel {
+        status: Set(ConnectorStatus::Revoked),
+        authorization_url: Set(None),
+        connected_at: Set(None),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+}
+
+// Ends every sign-in to a connector that is being removed. The grants stay until the cleanup has
+// revoked them, so the removal itself never waits for the broker.
+pub async fn release_server_connections<C: ConnectionTrait>(
+    database: &C,
+    server: Uuid,
+) -> Result<(), AppError> {
+    connectors::Entity::update_many()
+        .set(released())
+        .filter(connectors::Column::ServerId.eq(server))
+        .exec(database)
+        .await
+        .map_err(database_error)?;
+    Ok(())
+}
+
+// Releases before 1.0.5 left these sign-ins connected when their connector was removed.
+async fn release_orphaned_connections(state: &SharedState) -> Result<(), AppError> {
+    let orphans = connectors::Entity::find()
+        .filter(connectors::Column::ServerId.is_null())
+        .filter(connectors::Column::Status.ne(ConnectorStatus::Revoked))
+        .filter(connectors::Column::EncryptedGrant.is_not_null())
+        .all(&state.database)
+        .await
+        .map_err(database_error)?
+        .into_iter()
+        .filter(|row| connector_removed(state, row))
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    if orphans.is_empty() {
+        return Ok(());
+    }
+    connectors::Entity::update_many()
+        .set(released())
+        .filter(connectors::Column::Id.is_in(orphans))
+        .filter(connectors::Column::ServerId.is_null())
+        .exec(&state.database)
+        .await
+        .map_err(database_error)?;
+    Ok(())
+}
+
+async fn abandoned_connections(state: &SharedState) -> Result<Vec<connectors::Model>, AppError> {
     let deleted = users::Entity::find()
         .select_only()
         .column(users::Column::Id)
         .filter(users::Column::Status.eq(UserStatus::Deleted))
         .into_query();
-    let rows = connectors::Entity::find()
-        .filter(connectors::Column::UserId.in_subquery(deleted))
+    connectors::Entity::find()
+        .filter(
+            Condition::any()
+                .add(connectors::Column::UserId.in_subquery(deleted))
+                .add(
+                    Condition::all()
+                        .add(connectors::Column::ServerId.is_null())
+                        .add(connectors::Column::Status.eq(ConnectorStatus::Revoked))
+                        .add(connectors::Column::ConnectedAt.is_null()),
+                ),
+        )
         .order_by_asc(connectors::Column::UpdatedAt)
         .limit(5)
         .all(&state.database)
         .await
-        .map_err(database_error)?;
+        .map_err(database_error)
+}
+
+async fn cleanup_deleted_connections(state: &SharedState) -> Result<(), AppError> {
+    let rows = abandoned_connections(state).await?;
     let started = Instant::now();
     for row in rows {
         if started.elapsed() >= Duration::from_secs(20) {
@@ -707,7 +787,7 @@ async fn cleanup_deleted_connections(state: &SharedState) -> Result<(), AppError
         }
         let result = disconnect_connection_as(state, row.user_id, row.id, None).await;
         if !matches!(&result,Ok(response) if !response.revocation_pending) {
-            // Rotate retries so one unavailable provider cannot starve other deleted owners.
+            // Rotate retries so one unavailable provider cannot starve the others.
             connectors::ActiveModel {
                 id: Set(row.id),
                 updated_at: Set(Utc::now()),
@@ -1091,6 +1171,98 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+    async fn removing_a_connector_ends_only_its_own_sign_ins() {
+        use crate::services::{
+            department_helpers::tests::security_test_settings, mcp_plugin_helpers::delete_server,
+            test_database::FreshDatabase,
+        };
+        use sea_orm::{EntityTrait, IntoActiveModel};
+
+        let fresh = FreshDatabase::create().await;
+        let [user, slack, gmail, removed, kept, old, catalog] =
+            std::array::from_fn(|_| Uuid::new_v4());
+        fresh
+            .db
+            .execute_unprepared(&format!(
+                r#"INSERT INTO users (id, status, email, "emailVerified", "mfaEnabled", "createdAt", "updatedAt", "lastLoginAt")
+                     VALUES ('{user}', 'active', 'member@example.invalid', true, false, now(), now(), now());
+                   INSERT INTO mcp_servers (id, name, "transportType", "connectionConfig", url, enabled, "toolCount", "defaultAccess", "createdAt", "updatedAt")
+                     VALUES ('{slack}', 'Slack', 'http', '{{"oauth_broker":{{}}}}', 'https://slack.example', true, 1, 'all_users', now(), now()),
+                            ('{gmail}', 'Gmail', 'http', '{{"oauth_broker":{{}}}}', 'https://gmail.example', true, 1, 'all_users', now(), now());"#
+            ))
+            .await
+            .expect("fixture");
+        let state = crate::state::AppState::for_tests(
+            fresh.db.clone(),
+            security_test_settings("postgres://unused".into()),
+        );
+        let native = NativeBrokerIdentity {
+            plugin_id: "slack".into(),
+            plugin_version: "1.2.0".into(),
+            distribution_version: "1.0".into(),
+            manifest_sha256: "a".repeat(64),
+        };
+        for (id, key, server, native) in [
+            (removed, "slack", Some(slack), Some(&native)),
+            (kept, "gmail", Some(gmail), Some(&native)),
+            (old, "jira", None, Some(&native)),
+            (catalog, "notion", None, None),
+        ] {
+            connectors::Model {
+                id,
+                user_id: user,
+                connector_key: key.into(),
+                catalog_version: "1.2.0".into(),
+                server_id: server,
+                status: ConnectorStatus::Connected,
+                encrypted_grant: Some(sealed_grant(&state, native).unwrap()),
+                authorization_url: None,
+                mcp_url: Some("https://vendor.example".into()),
+                scopes: json!([]),
+                expires_at: None,
+                connected_at: Some(Utc::now()),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }
+            .into_active_model()
+            .insert(&fresh.db)
+            .await
+            .unwrap();
+        }
+
+        delete_server(&state, slack, user).await.unwrap();
+        let row = owned(&state, user, removed).await.unwrap();
+        assert_eq!(
+            (row.server_id, &row.status),
+            (None, &ConnectorStatus::Revoked)
+        );
+        assert!(row.connected_at.is_none() && row.encrypted_grant.is_some());
+        assert!(connector_removed(&state, &row));
+        assert_eq!(ids(abandoned_connections(&state).await.unwrap()), [removed]);
+
+        release_orphaned_connections(&state).await.unwrap();
+        assert_eq!(
+            ids(abandoned_connections(&state).await.unwrap()),
+            [removed, old]
+        );
+        for id in [kept, catalog] {
+            let row = owned(&state, user, id).await.unwrap();
+            assert_eq!(row.status, ConnectorStatus::Connected);
+            assert!(row.connected_at.is_some() && !connector_removed(&state, &row));
+        }
+        assert_eq!(
+            connectors::Entity::find().count(&fresh.db).await.unwrap(),
+            4
+        );
+        fresh.remove().await;
+    }
+
+    fn ids(rows: Vec<connectors::Model>) -> Vec<Uuid> {
+        rows.into_iter().map(|row| row.id).collect()
     }
 
     #[tokio::test]

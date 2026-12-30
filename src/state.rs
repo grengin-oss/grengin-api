@@ -42,7 +42,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, RwLock, broadcast};
+use tokio::sync::{Notify, RwLock, broadcast, oneshot};
 use uuid::Uuid;
 
 pub type StreamCancellations = Arc<RwLock<StreamRegistry>>;
@@ -314,12 +314,115 @@ pub enum AuthProtocolClient {
 
 pub type SharedState = Arc<AppState>;
 
+type ToolDecision = crate::dto::chat_stream::ToolDecision;
+type ElicitationAnswer = crate::services::mcp_elicitation::ElicitationAnswer;
+
+#[derive(Default)]
+struct PromptSlot<T>(std::sync::Mutex<Option<PendingAnswer<T>>>);
+
+type AnswerCheck<T> = Box<dyn Fn(&T) -> bool + Send + Sync>;
+
+struct PendingAnswer<T> {
+    id: Uuid,
+    tool_id: String,
+    validate: Option<AnswerCheck<T>>,
+    answer: oneshot::Sender<T>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PromptDelivery {
+    Delivered,
+    Closed,
+    InvalidAnswer,
+}
+
+pub struct ToolPrompt<'a, T> {
+    id: Uuid,
+    slot: &'a PromptSlot<T>,
+    answer: oneshot::Receiver<T>,
+}
+
+impl<T> PromptSlot<T> {
+    fn begin(
+        &self,
+        tool_id: String,
+        validate: Option<AnswerCheck<T>>,
+    ) -> Option<ToolPrompt<'_, T>> {
+        let mut pending = self.0.lock().ok()?;
+        if pending.is_some() {
+            return None;
+        }
+        let id = Uuid::new_v4();
+        let (send, answer) = oneshot::channel();
+        *pending = Some(PendingAnswer {
+            id,
+            tool_id,
+            validate,
+            answer: send,
+        });
+        Some(ToolPrompt {
+            id,
+            slot: self,
+            answer,
+        })
+    }
+
+    fn deliver(&self, id: Uuid, tool_id: &str, answer: T) -> PromptDelivery {
+        let Ok(mut pending) = self.0.lock() else {
+            return PromptDelivery::Closed;
+        };
+        let Some(matched) = pending
+            .as_ref()
+            .filter(|p| p.id == id && p.tool_id == tool_id)
+        else {
+            return PromptDelivery::Closed;
+        };
+        if matched
+            .validate
+            .as_ref()
+            .is_some_and(|validate| !validate(&answer))
+        {
+            return PromptDelivery::InvalidAnswer;
+        }
+        if pending
+            .take()
+            .is_some_and(|p| p.answer.send(answer).is_ok())
+        {
+            PromptDelivery::Delivered
+        } else {
+            PromptDelivery::Closed
+        }
+    }
+}
+
+impl<T> ToolPrompt<'_, T> {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub async fn answer(mut self) -> Option<T> {
+        (&mut self.answer).await.ok()
+    }
+}
+
+impl<T> Drop for ToolPrompt<'_, T> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.slot.0.lock()
+            && pending.as_ref().is_some_and(|p| p.id == self.id)
+        {
+            pending.take();
+        }
+    }
+}
+
 pub struct StreamCancel {
     conversation_id: Uuid,
     edit_request: Option<i32>,
     cancelled: AtomicBool,
     reason: std::sync::Mutex<Option<StopReason>>,
     notify: Notify,
+    decisions: PromptSlot<ToolDecision>,
+    elicitations: PromptSlot<ElicitationAnswer>,
     epoch: OnceLock<Arc<AtomicU64>>,
 }
 
@@ -331,6 +434,8 @@ impl StreamCancel {
             cancelled: AtomicBool::new(false),
             reason: std::sync::Mutex::new(None),
             notify: Notify::new(),
+            decisions: PromptSlot(std::sync::Mutex::new(None)),
+            elicitations: PromptSlot(std::sync::Mutex::new(None)),
             epoch: OnceLock::new(),
         }
     }
@@ -371,6 +476,26 @@ impl StreamCancel {
             return;
         }
         notified.await;
+    }
+
+    pub fn begin_tool_decision(&self, tool_id: String) -> Option<ToolPrompt<'_, ToolDecision>> {
+        self.decisions.begin(tool_id, None)
+    }
+
+    pub fn begin_elicitation(
+        &self,
+        tool_id: String,
+        validator: Option<jsonschema::Validator>,
+    ) -> Option<ToolPrompt<'_, ElicitationAnswer>> {
+        self.elicitations.begin(
+            tool_id,
+            validator.map(|validator| {
+                Box::new(move |answer: &ElicitationAnswer| match answer {
+                    ElicitationAnswer::Accept(content) => validator.is_valid(content),
+                    _ => true,
+                }) as AnswerCheck<ElicitationAnswer>
+            }),
+        )
     }
 }
 
@@ -542,6 +667,40 @@ impl AppState {
         } else {
             false
         }
+    }
+
+    pub async fn record_tool_decision(
+        &self,
+        message_id: Uuid,
+        prompt_id: Uuid,
+        tool_id: &str,
+        decision: ToolDecision,
+    ) -> PromptDelivery {
+        let guard = self.stream_cancellations.read().await;
+        guard
+            .streams
+            .get(&message_id)
+            .filter(|handle| !handle.is_cancelled())
+            .map_or(PromptDelivery::Closed, |handle| {
+                handle.decisions.deliver(prompt_id, tool_id, decision)
+            })
+    }
+
+    pub async fn record_elicitation(
+        &self,
+        message_id: Uuid,
+        prompt_id: Uuid,
+        tool_id: &str,
+        answer: ElicitationAnswer,
+    ) -> PromptDelivery {
+        let guard = self.stream_cancellations.read().await;
+        guard
+            .streams
+            .get(&message_id)
+            .filter(|handle| !handle.is_cancelled())
+            .map_or(PromptDelivery::Closed, |handle| {
+                handle.elicitations.deliver(prompt_id, tool_id, answer)
+            })
     }
 
     pub async fn generating_replies(&self, conversation_id: Uuid) -> GeneratingSnapshot {
@@ -897,12 +1056,102 @@ fn interrupt_older_streams(
 #[cfg(test)]
 mod tests {
     use super::{
-        OidcProviderCache, OidcProviderRuntime, StreamCancel, StreamRegistry, generating_in,
-        interrupt_older_streams, register_stream,
+        OidcProviderCache, OidcProviderRuntime, PromptDelivery, StreamCancel, StreamRegistry,
+        generating_in, interrupt_older_streams, register_stream,
     };
+    use crate::dto::chat_stream::ToolDecision;
     use crate::models::messages::StopReason;
     use std::{collections::HashMap, sync::Arc};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn decisions_are_delivered_once_only_to_a_waiting_matching_prompt() {
+        let cancel = StreamCancel::new(Uuid::new_v4());
+        let pending = cancel.begin_tool_decision("tool_1".into()).unwrap();
+        let id = pending.id();
+        assert_eq!(
+            cancel
+                .decisions
+                .deliver(id, "another_tool", ToolDecision::AllowOnce),
+            PromptDelivery::Closed,
+        );
+        assert_eq!(
+            cancel.decisions.deliver(id, "tool_1", ToolDecision::Deny),
+            PromptDelivery::Delivered
+        );
+        assert_eq!(
+            cancel
+                .decisions
+                .deliver(id, "tool_1", ToolDecision::AllowAlways),
+            PromptDelivery::Closed,
+        );
+        assert_eq!(pending.answer().await, Some(ToolDecision::Deny));
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_an_expired_question_cannot_answer_the_next_question() {
+        use crate::services::mcp_elicitation::ElicitationAnswer;
+        let cancel = StreamCancel::new(Uuid::new_v4());
+        let first = cancel.begin_elicitation("tool_1".into(), None).unwrap();
+        let first_id = first.id();
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, first.answer())
+                .await
+                .is_err()
+        );
+        let second = cancel.begin_elicitation("tool_1".into(), None).unwrap();
+        assert_eq!(
+            cancel
+                .elicitations
+                .deliver(first_id, "tool_1", ElicitationAnswer::Decline),
+            PromptDelivery::Closed,
+        );
+        assert_eq!(
+            cancel
+                .elicitations
+                .deliver(second.id(), "tool_1", ElicitationAnswer::Cancel),
+            PromptDelivery::Delivered,
+        );
+        assert!(matches!(
+            second.answer().await,
+            Some(ElicitationAnswer::Cancel)
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_elicitation_does_not_consume_the_prompt() {
+        use crate::services::mcp_elicitation::ElicitationAnswer;
+        use serde_json::json;
+        let cancel = StreamCancel::new(Uuid::new_v4());
+        let validator = jsonschema::validator_for(&json!({
+            "type":"object",
+            "properties":{"enabled":{"type":"boolean"},"count":{"type":"integer"}},
+            "required":["enabled","count"],
+        }))
+        .unwrap();
+        let prompt = cancel
+            .begin_elicitation("tool_1".into(), Some(validator))
+            .unwrap();
+        let id = prompt.id();
+        for invalid in [json!({}), json!({"enabled":"false", "count":0})] {
+            assert_eq!(
+                cancel
+                    .elicitations
+                    .deliver(id, "tool_1", ElicitationAnswer::Accept(invalid)),
+                PromptDelivery::InvalidAnswer,
+            );
+        }
+        let valid = json!({"enabled":false, "count":0});
+        assert_eq!(
+            cancel
+                .elicitations
+                .deliver(id, "tool_1", ElicitationAnswer::Accept(valid.clone())),
+            PromptDelivery::Delivered,
+        );
+        assert!(
+            matches!(prompt.answer().await, Some(ElicitationAnswer::Accept(body)) if body == valid)
+        );
+    }
 
     fn oidc_runtime(revision: i64, is_enabled: bool) -> OidcProviderRuntime {
         OidcProviderRuntime {

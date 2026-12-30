@@ -200,6 +200,12 @@ impl<K: Clone + Eq + Hash, V> SessionCache<K, V> {
         entries.live.remove(key);
     }
 
+    pub async fn invalidate_where(&self, matches: impl Fn(&K) -> bool) {
+        let mut entries = self.entries.lock().await;
+        entries.cached.retain(|key, _| !matches(key));
+        entries.live.retain(|key, _| !matches(key));
+    }
+
     pub async fn cached_len(&self) -> usize {
         self.entries.lock().await.cached.len()
     }

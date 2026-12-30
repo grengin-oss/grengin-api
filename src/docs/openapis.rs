@@ -53,7 +53,10 @@ use crate::dto::chat::{
     PaginatedConversations, SelectBranchRequest, TokenUsage,
 };
 use crate::dto::chat_shares::*;
-use crate::dto::chat_stream::{ChatInput, ChatStream, McpReconnectRequiredEvent};
+use crate::dto::chat_stream::{
+    ChatInput, ChatStream, McpApprovalRequired, McpElicitationRequired, McpReconnectRequiredEvent,
+    McpToolProgress,
+};
 use crate::dto::common::{PaginationQuery, SortRule};
 use crate::dto::connector_console::*;
 use crate::dto::discovery::{
@@ -64,11 +67,12 @@ use crate::dto::files::{Attachment, File, FileResponse, FileUploadRequest};
 use crate::dto::mcp::{
     BulkToolAccessUpdate, BulkToolAccessUpdateResponse, McpAccessRule, McpAccessRuleInput,
     McpAuthorize, McpChatPreference, McpChatPreferenceUpdate, McpCredentialRequest, McpDisconnect,
-    McpEffectiveAccessResponse, McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback,
-    McpResolvedVia, McpServer, McpServerAccessList, McpServerAccessUpdate, McpServerCatalogEntry,
-    McpServerCatalogResponse, McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult,
-    McpTool, McpToolAccess, McpToolAccessUpdate, McpToolExecution, McpToolSummary, McpTools,
-    McpUserConnection, McpUserConnections, PaginatedMcpServers, PaginatedMcpToolExecutions,
+    McpEffectiveAccessResponse, McpEffectiveServerAccess, McpEffectiveToolAccess, McpExecutionData,
+    McpOauthCallback, McpResolvedVia, McpServer, McpServerAccessList, McpServerAccessUpdate,
+    McpServerCatalogEntry, McpServerCatalogResponse, McpServerCreate, McpServerTestResult,
+    McpServerUpdate, McpSyncResult, McpTool, McpToolAccess, McpToolAccessUpdate, McpToolExecution,
+    McpToolSummary, McpTools, McpUserConnection, McpUserConnections, PaginatedMcpServers,
+    PaginatedMcpToolExecutions,
 };
 use crate::dto::me::BudgetRaiseRequestResponse;
 use crate::dto::me::BudgetStatusLevel;
@@ -169,6 +173,8 @@ use utoipa::OpenApi;
         chat_stream::handle_chat_stream_doc,
         chat_stream::handle_chat_stream_path_doc,
         chat_stream::cancel_chat_stream,
+        chat_stream::decide_tool_approval,
+        chat_stream::respond_tool_elicitation,
         chat_stream::resume_chat_stream,
         message::delete_chat_message_by_id,
         message::edit_chat_message_by_id_and_stream,
@@ -288,6 +294,7 @@ use utoipa::OpenApi;
         mcp::disconnect_mcp_connection,
         mcp::mcp_oauth_callback,
         mcp::get_mcp_effective_access,
+        mcp::get_own_mcp_execution,
         me::get_my_permissions,
         me::get_my_usage,
         me::get_my_budget,
@@ -499,12 +506,16 @@ use utoipa::OpenApi;
             McpToolSummary,
             McpTools,
             McpToolExecution,
+            McpExecutionData,
             PaginatedMcpToolExecutions,
             McpServerCatalogEntry,
             McpServerCatalogResponse,
             McpChatPreference,
             McpChatPreferenceUpdate,
             McpReconnectRequiredEvent,
+            McpApprovalRequired,
+            McpElicitationRequired,
+            McpToolProgress,
             McpAccessRule,
             McpAccessRuleInput,
             McpServerAccessList,

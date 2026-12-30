@@ -181,6 +181,9 @@ pub struct ChatStreamToolResult {
     pub summary: Option<ConnectorResultSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<ToolCallState>,
+    // Which fixed view the frontend renders a successful result in, chosen from the result's shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<ResultView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,13 +290,50 @@ pub enum ToolCallState {
     TimedOut,
     Blocked,
     NeedsInput,
+    // A write step is waiting for the user to allow or deny it.
+    NeedsApproval,
+    // The user denied a write step, so it never ran.
+    Declined,
     Stopped,
+}
+
+// The fixed set of result views; Grengin picks one from the result's shape, never from which server
+// produced it. Mirrors the five views in the design plus a raw fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultView {
+    Table,
+    Record,
+    File,
+    Media,
+    Text,
+    Raw,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct ChatStreamToolStatus {
     pub tool_id: String,
     pub state: ToolCallState,
+}
+
+// What the user decided about a write step that was waiting for approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDecision {
+    // Run this step once.
+    AllowOnce,
+    // Run this step and stop asking for the same tool for the rest of this chat.
+    AllowAlways,
+    // Do not run this step.
+    Deny,
+}
+
+// Body of the decision endpoint: the user's answer to one waiting write step.
+#[derive(Deserialize, ToSchema)]
+pub struct ToolDecisionRequest {
+    pub tool_id: String,
+    pub prompt_id: Uuid,
+    pub decision: ToolDecision,
 }
 
 // The same shape for every connector, built from the synced tool and its server.
@@ -348,6 +388,92 @@ pub struct McpReconnectRequiredEvent {
     pub tool_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+}
+
+// Sent once per waiting write step so the frontend can show its approval card. The arguments are
+// included on purpose: the user is reviewing their own pending action and needs to see what will be
+// sent. It only reaches the owner over their authenticated reply stream.
+#[derive(Serialize, ToSchema)]
+pub struct McpApprovalRequired {
+    pub tool_id: String,
+    pub prompt_id: Uuid,
+    pub server_id: Uuid,
+    pub server_name: String,
+    pub action: String,
+    // A short access label from the tool's own hints: "May change data" or "Deletes data".
+    pub access: String,
+    #[schema(value_type = Object)]
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationMode {
+    Form,
+    Url,
+}
+
+// Sent when an MCP tool pauses to ask the user for structured input (MCP elicitation). The frontend
+// renders a form (from requested_schema) or a link to open (url), then posts the answer back.
+#[derive(Serialize, ToSchema)]
+pub struct McpElicitationRequired {
+    pub tool_id: String,
+    pub prompt_id: Uuid,
+    pub server_id: Uuid,
+    pub server_name: String,
+    pub mode: ElicitationMode,
+    pub message: String,
+    // For a form prompt: the JSON schema of the fields to collect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub requested_schema: Option<serde_json::Value>,
+    // For a url prompt: where the user completes the input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+// Progress a long-running MCP tool reports while it runs. One-directional: the UI shows it, there
+// is nothing to answer. `progress` rises over the call; with `total` it gives a fraction/percentage.
+#[derive(Serialize, ToSchema)]
+pub struct McpToolProgress {
+    pub tool_id: String,
+    pub progress: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+// The user's answer to one elicitation prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationDecision {
+    // The user filled in the form; `content` carries the values.
+    Accept,
+    // The user won't provide the input, but the tool may continue.
+    Decline,
+    // The user cancels the whole step.
+    Cancel,
+}
+
+// Whether the waiting tool call received the answer.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ToolPromptAnswer {
+    pub accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// Body of the elicitation endpoint: the user's answer to one waiting prompt.
+#[derive(Deserialize, ToSchema)]
+pub struct ElicitationResponseRequest {
+    pub tool_id: String,
+    pub prompt_id: Uuid,
+    pub decision: ElicitationDecision,
+    // The filled-in form data; used when decision is accept.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub content: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, ToSchema, IntoParams)]
@@ -423,6 +549,10 @@ pub struct ChatInput {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub image_count: Option<u8>,
+    // Set by clients that show mcp_approval_required and mcp_elicitation_required and can answer them.
+    // Without it nobody could answer, so tools run without asking, as they did before 1.0.5.
+    #[serde(default)]
+    pub tool_prompts: bool,
 }
 
 #[derive(Deserialize, ToSchema, IntoParams)]

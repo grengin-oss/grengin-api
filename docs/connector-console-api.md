@@ -172,9 +172,10 @@ package bytes remain unchanged.
 ## Tool Results
 
 The browser receives a summary of each connector call and result, never its
-arguments or output. The model still receives the full result, and the admin
-execution log (`mcp_executions`) keeps it in the database, but the log endpoint
-returns neither arguments nor output to anyone. This applies to the live stream and to
+arguments or output, unless the person who made the call asks for that one call
+with `GET /mcp/executions/{execution_id}`. The model still receives the full
+result, and the execution log (`mcp_executions`) keeps it in the database, but the
+admin log endpoint returns neither arguments nor output to anyone. This applies to the live stream and to
 chat history; replies saved before this change are summarised when they are read.
 Both fail closed. In the live stream only the provider's own server-side web
 search is web search; every function call is a connector's, including names
@@ -221,6 +222,14 @@ and `summary`:
   "summary": { "text": "2 messages", "item_count": 2, "items": ["Invoice #123", "Re: Payment"] }
 }
 ```
+
+`GET /mcp/executions/{execution_id}` takes `mcp.execution_id` and returns
+`{execution_id, arguments, result, is_error}`. It answers only the caller, and only
+while the chat is still theirs and not archived; everyone else, admins included,
+gets the same `404`. `result` is left out for a failed call, because vendor error
+text can quote a credential. A result over 1 MiB comes back as
+`{truncated, omitted_bytes, text}`. Fetch it on request, never store it, and show it
+as plain text: rendering it as markdown or HTML would let an email load remote images.
 
 `summary.text` is always present: a count (`2 messages`, `No results`), the
 title of a single item (an empty list beside a title, such as an issue without

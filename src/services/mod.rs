@@ -75,7 +75,9 @@ pub mod mcp_access;
 pub mod mcp_catalog_helpers;
 pub mod mcp_client;
 pub mod mcp_connection_test;
+pub mod mcp_elicitation;
 pub mod mcp_execution;
+pub mod mcp_execution_data;
 pub mod mcp_helpers;
 pub mod mcp_oauth;
 pub mod mcp_plugin_config;
@@ -149,4 +151,5 @@ pub mod system_prompts;
 pub mod task_models;
 #[cfg(test)]
 pub mod test_database;
+pub mod tool_prompts;
 pub mod visible_departments;

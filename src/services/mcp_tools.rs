@@ -355,16 +355,17 @@ pub async fn call_with_current_access(
     arguments: Value,
     token: Option<String>,
     user: Uuid,
+    chat: Option<crate::services::mcp_elicitation::ChatSession>,
 ) -> Result<CallToolResult, McpClientError> {
     ensure_current_access(db, client, tool_name, user).await?;
     client
-        .call_tool(tool_name, arguments, token, Some(user))
+        .call_tool(tool_name, arguments, token, Some(user), chat)
         .await
 }
 
 // Tool access is resolved once when a chat request starts; a user, server, tool or rule can be
 // revoked while that request is still calling tools, so every dispatch re-reads it, whatever the transport.
-async fn ensure_current_access(
+pub(crate) async fn ensure_current_access(
     db: &DatabaseConnection,
     client: &McpServerClient,
     tool_name: &str,
@@ -794,6 +795,7 @@ mod tests {
                     json!({}),
                     Some("user-token".into()),
                     user,
+                    None,
                 ),
             )
             .await

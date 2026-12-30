@@ -6,6 +6,8 @@
 pub mod http_client;
 #[path = "../../src/services/mcp_client.rs"]
 pub mod mcp_client;
+#[path = "../../src/services/mcp_elicitation.rs"]
+pub mod mcp_elicitation;
 #[path = "../../src/services/mcp_plugin_config.rs"]
 pub mod mcp_plugin_config;
 #[path = "../../src/services/safe_egress.rs"]
@@ -13,6 +15,7 @@ pub mod safe_egress;
 
 pub mod services {
     pub use super::http_client;
+    pub use super::mcp_elicitation;
     pub use super::mcp_plugin_config as mcp_plugin_helpers;
     pub use super::safe_egress;
 }
@@ -198,6 +201,7 @@ async fn three_hundred_real_mcp_users_share_a_small_idle_cache_without_token_mix
                     json!({"owner":owner}),
                     Some(owner.clone()),
                     Some(uuid::Uuid::new_v4()),
+                    None,
                 )
                 .await
                 .unwrap();

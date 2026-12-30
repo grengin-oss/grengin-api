@@ -28,6 +28,7 @@ pub mod mcp_executions;
 pub mod mcp_oauth_states;
 pub mod mcp_server_tools;
 pub mod mcp_servers;
+pub mod mcp_tool_chat_grants;
 pub mod mcp_tools;
 pub mod message_embeddings;
 pub mod messages;

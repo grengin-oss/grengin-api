@@ -1754,6 +1754,224 @@ async fn serve_tool(
     (url, server)
 }
 
+async fn tool_approval_turn(
+    fixture: &Fixture,
+    connector: Uuid,
+    conversation: Uuid,
+    tool_prompts: bool,
+    decision: Option<crate::dto::chat_stream::ToolDecision>,
+) -> Vec<(String, serde_json::Value)> {
+    use crate::dto::chat_stream::ToolDecisionRequest;
+    use axum::{
+        Json,
+        extract::{Path, State},
+        response::IntoResponse,
+    };
+    use futures_util::StreamExt;
+    *fixture.calls.tool_to_call.lock().unwrap() = Some(crate::services::mcp_tools::mcp_tool_name(
+        &connector,
+        "update_note",
+    ));
+    let input = serde_json::from_value(json!({
+        "provider": fixture.engine_key, "model_name": TEXT_MODEL,
+        "selected_mcp_servers": [connector], "tool_prompts": tool_prompts,
+        "messages": [{ "role": "user", "content": "Update my note", "files": [] }]
+    }))
+    .unwrap();
+    let response = crate::handlers::chat_stream::handle_chat_stream(
+        claims(fixture.user),
+        Some(Path(conversation)),
+        State(fixture.state.clone()),
+        None,
+        Json(input),
+    )
+    .await
+    .unwrap();
+    let mut stream = response.into_response().into_body().into_data_stream();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut events = Vec::new();
+        let mut buffer = Vec::new();
+        let mut message_id = None;
+        while let Some(chunk) = stream.next().await {
+            buffer.extend_from_slice(&chunk.unwrap());
+            while let Some(end) = buffer.windows(2).position(|pair| pair == b"\n\n") {
+                let frame = std::str::from_utf8(&buffer[..end]).unwrap();
+                let event = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("event: "))
+                    .map(|name| name.trim_matches('"'));
+                let data = frame.lines().find_map(|line| line.strip_prefix("data: "));
+                if let (Some(event), Some(data)) = (event, data) {
+                    let data: serde_json::Value = serde_json::from_str(data).unwrap_or_default();
+                    if event == "message_start" {
+                        message_id =
+                            Some(serde_json::from_value(data["message_id"].clone()).unwrap());
+                    }
+                    if event == "mcp_approval_required" {
+                        let decision =
+                            decision.expect("no approval should be offered on this turn");
+                        let (status, _) = crate::handlers::chat_stream::decide_tool_approval(
+                            claims(fixture.user),
+                            State(fixture.state.clone()),
+                            Path(message_id.expect("message start")),
+                            Json(ToolDecisionRequest {
+                                tool_id: data["tool_id"].as_str().unwrap().into(),
+                                prompt_id: serde_json::from_value(data["prompt_id"].clone())
+                                    .unwrap(),
+                                decision,
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+                    }
+                    events.push((event.to_string(), data));
+                }
+                buffer.drain(..end + 2);
+            }
+        }
+        events
+    })
+    .await
+    .expect("tool prompt turn finishes")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
+async fn mcp_write_prompts_wait_for_sign_in_and_only_successful_calls_grant_access() {
+    use crate::{
+        dto::chat_stream::ToolDecision,
+        models::{mcp_executions, mcp_servers},
+        services::mcp_access::chat_allows_tool,
+    };
+    let fixture = Fixture::new(false).await;
+    let (url, server) = serve_tool(&fixture, DuringTheTool::Nothing).await;
+    let connector = Uuid::new_v4();
+    fixture.db.execute_unprepared(&format!(r#"
+        UPDATE ai_engines SET "apiKey" = 'fixture-only' WHERE id = '{engine}';
+        INSERT INTO user_role_assignments (id, "userId", "roleId", "scopeDepartmentId", "assignedBy", "createdAt", "updatedAt")
+            SELECT gen_random_uuid(), '{user}', id, NULL, '{user}', now(), now() FROM roles WHERE name = 'Super Admin';
+        INSERT INTO mcp_servers (id, name, "transportType", "connectionConfig", url, "clientId", enabled, "toolCount", "defaultAccess", "createdAt", "updatedAt")
+            VALUES ('{connector}', 'Notes-{connector}', 'http',
+                '{{"oauth":{{"auth_url":"https://id.example/authorize","token_url":"https://id.example/token","redirect_url":"https://app.example/mcp/oauth/callback","scopes":[]}}}}',
+                '{url}', 'fixture-client', true, 1, 'all_users', now(), now());
+        INSERT INTO mcp_tools (id, "serverId", "serverName", name, "originalName", "inputSchema", parameters, enabled, "isReadOnly", "inheritAccessFromServer", "createdAt", "updatedAt")
+            VALUES (gen_random_uuid(), '{connector}', 'Notes-{connector}', 'update_note', 'update_note', '{{}}', '{{}}', true, false, true, now(), now());"#,
+        engine = fixture.engine_id, user = fixture.user)).await.unwrap();
+    fixture.register_with_tools().await;
+    let row = mcp_servers::Entity::find_by_id(connector)
+        .one(&fixture.db)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.state.upsert_mcp_client(&row).await;
+    let conversation = fixture.conversation().await;
+    let events = tool_approval_turn(&fixture, connector, conversation, true, None).await;
+    assert!(events.iter().any(|(name, _)| name == "mcp_oauth_required"));
+    assert!(
+        !chat_allows_tool(
+            &fixture.db,
+            conversation,
+            fixture.user,
+            connector,
+            "update_note"
+        )
+        .await
+    );
+    assert_eq!(fixture.calls.tool_runs.load(Ordering::SeqCst), 0);
+
+    // Switch the test connector to the local mock's no-auth transport.
+    fixture.db.execute_unprepared(&format!(r#"UPDATE mcp_servers SET "connectionConfig" = '{{}}', "clientId" = NULL WHERE id = '{connector}'"#)).await.unwrap();
+    let row = mcp_servers::Entity::find_by_id(connector)
+        .one(&fixture.db)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.state.upsert_mcp_client(&row).await;
+
+    let denied = tool_approval_turn(
+        &fixture,
+        connector,
+        conversation,
+        true,
+        Some(ToolDecision::Deny),
+    )
+    .await;
+    assert!(
+        denied
+            .iter()
+            .any(|(name, data)| name == "mcp_prompt_resolved" && data["decision"] == "deny")
+    );
+    assert!(denied.iter().any(|(name, data)| name == "tool_result" && data["tool_result"]["state"] == "declined"));
+    let log = mcp_executions::Entity::find()
+        .filter(mcp_executions::Column::ServerId.eq(connector))
+        .order_by_desc(mcp_executions::Column::CreatedAt)
+        .one(&fixture.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(log.is_error);
+    assert!(
+        !chat_allows_tool(
+            &fixture.db,
+            conversation,
+            fixture.user,
+            connector,
+            "update_note"
+        )
+        .await
+    );
+    assert_eq!(fixture.calls.tool_runs.load(Ordering::SeqCst), 0);
+
+    let allowed = tool_approval_turn(
+        &fixture,
+        connector,
+        conversation,
+        true,
+        Some(ToolDecision::AllowAlways),
+    )
+    .await;
+    assert!(allowed.iter().any(|(name, data)| name == "mcp_prompt_resolved" && data["decision"] == "allow_always"));
+    assert!(
+        chat_allows_tool(
+            &fixture.db,
+            conversation,
+            fixture.user,
+            connector,
+            "update_note"
+        )
+        .await
+    );
+    tool_approval_turn(&fixture, connector, conversation, true, None).await;
+    assert_eq!(fixture.calls.tool_runs.load(Ordering::SeqCst), 2);
+
+    // A webapp from before 1.0.5 can't show the prompt, so its writes must run instead of hanging.
+    let older_client = fixture.conversation().await;
+    let events = tool_approval_turn(&fixture, connector, older_client, false, None).await;
+    assert!(
+        events
+            .iter()
+            .any(|(name, data)| name == "tool_result" && data["tool_result"]["state"] == "done")
+    );
+    assert_eq!(fixture.calls.tool_runs.load(Ordering::SeqCst), 3);
+
+    server.abort();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            r#"
+        DELETE FROM mcp_executions WHERE "serverId" = '{connector}';
+        DELETE FROM mcp_oauth_states WHERE "serverId" = '{connector}';
+        DELETE FROM mcp_tools WHERE "serverId" = '{connector}';
+        DELETE FROM mcp_servers WHERE id = '{connector}';
+        DELETE FROM user_role_assignments WHERE "userId" = '{}';"#,
+            fixture.user
+        ))
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs GRENGIN_SECURITY_TEST_DATABASE_URL (disposable database)"]
 async fn a_key_deleted_during_a_tool_call_is_not_used_for_the_next_round() {

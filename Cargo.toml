@@ -1,6 +1,6 @@
 [package]
 name = "grengin-api"
-version = "1.0.4"
+version = "1.0.5"
 publish = false
 edition = "2024"
 license = "Apache-2.0"
@@ -15,6 +15,7 @@ base64 = "0.22"
 axum = "0.8.7"
 chrono = { version = "0.4.42", features = ["serde"] }
 jsonwebtoken = { version = "10.2.0", default-features = false, features = ["aws_lc_rs"] }
+jsonschema = { version = "0.49.9", default-features = false }
 # Default (native-tls) on purpose: SSO trusts self-signed IdP certificates marked CA:TRUE, which rustls refuses.
 reqwest = { version = "0.12.24", features = ["json"] }
 sea-orm = { version = "1.1.19", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-uuid", "with-chrono", "with-json", "with-rust_decimal"] }

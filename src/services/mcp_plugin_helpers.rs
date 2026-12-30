@@ -671,6 +671,9 @@ pub async fn delete_server(state: &SharedState, id: Uuid, actor: Uuid) -> Result
         .await
         .map_err(|_| AuthError::DbTimeout)?;
     }
+    crate::services::connectors_helpers::release_server_connections(&transaction, id)
+        .await
+        .map_err(|_| AuthError::DbTimeout)?;
     mcp_servers::Entity::delete_by_id(id)
         .exec(&transaction)
         .await
@@ -809,7 +812,7 @@ mod tests {
         );
         assert_eq!(client.list_tools().await.unwrap().len(), 4);
         let error = client
-            .call_tool("list_mail", json!({}), None, Some(Uuid::new_v4()))
+            .call_tool("list_mail", json!({}), None, Some(Uuid::new_v4()), None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("authentication required"));
@@ -840,7 +843,8 @@ mod tests {
                     "anything",
                     json!({}),
                     Some("token".into()),
-                    Some(Uuid::new_v4())
+                    Some(Uuid::new_v4()),
+                    None,
                 )
                 .await
                 .is_err()
