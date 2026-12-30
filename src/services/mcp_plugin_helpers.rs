@@ -671,6 +671,9 @@ pub async fn delete_server(state: &SharedState, id: Uuid, actor: Uuid) -> Result
         .await
         .map_err(|_| AuthError::DbTimeout)?;
     }
+    crate::services::connectors_helpers::release_server_connections(&transaction, id)
+        .await
+        .map_err(|_| AuthError::DbTimeout)?;
     mcp_servers::Entity::delete_by_id(id)
         .exec(&transaction)
         .await
