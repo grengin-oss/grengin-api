@@ -67,11 +67,12 @@ use crate::dto::files::{Attachment, File, FileResponse, FileUploadRequest};
 use crate::dto::mcp::{
     BulkToolAccessUpdate, BulkToolAccessUpdateResponse, McpAccessRule, McpAccessRuleInput,
     McpAuthorize, McpChatPreference, McpChatPreferenceUpdate, McpCredentialRequest, McpDisconnect,
-    McpEffectiveAccessResponse, McpEffectiveServerAccess, McpEffectiveToolAccess, McpOauthCallback,
-    McpResolvedVia, McpServer, McpServerAccessList, McpServerAccessUpdate, McpServerCatalogEntry,
-    McpServerCatalogResponse, McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult,
-    McpTool, McpToolAccess, McpToolAccessUpdate, McpToolExecution, McpToolSummary, McpTools,
-    McpUserConnection, McpUserConnections, PaginatedMcpServers, PaginatedMcpToolExecutions,
+    McpEffectiveAccessResponse, McpEffectiveServerAccess, McpEffectiveToolAccess, McpExecutionData,
+    McpOauthCallback, McpResolvedVia, McpServer, McpServerAccessList, McpServerAccessUpdate,
+    McpServerCatalogEntry, McpServerCatalogResponse, McpServerCreate, McpServerTestResult,
+    McpServerUpdate, McpSyncResult, McpTool, McpToolAccess, McpToolAccessUpdate, McpToolExecution,
+    McpToolSummary, McpTools, McpUserConnection, McpUserConnections, PaginatedMcpServers,
+    PaginatedMcpToolExecutions,
 };
 use crate::dto::me::BudgetRaiseRequestResponse;
 use crate::dto::me::BudgetStatusLevel;
@@ -293,6 +294,7 @@ use utoipa::OpenApi;
         mcp::disconnect_mcp_connection,
         mcp::mcp_oauth_callback,
         mcp::get_mcp_effective_access,
+        mcp::get_own_mcp_execution,
         me::get_my_permissions,
         me::get_my_usage,
         me::get_my_budget,
@@ -504,6 +506,7 @@ use utoipa::OpenApi;
             McpToolSummary,
             McpTools,
             McpToolExecution,
+            McpExecutionData,
             PaginatedMcpToolExecutions,
             McpServerCatalogEntry,
             McpServerCatalogResponse,

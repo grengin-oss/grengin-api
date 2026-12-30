@@ -213,6 +213,19 @@ pub struct McpToolExecution {
     pub executed_at: DateTime<Utc>,
 }
 
+// What the caller's own tool call sent and got back.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct McpExecutionData {
+    pub execution_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub arguments: Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub result: Option<JsonValue>,
+    pub is_error: bool,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PaginatedMcpToolExecutions {
     pub executions: Vec<McpToolExecution>,

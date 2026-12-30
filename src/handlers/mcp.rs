@@ -25,11 +25,11 @@ use crate::{
         ListPublicMcpServersQuery, ListServersQuery, ListToolsQuery, McpAuthorize,
         McpAuthorizeQuery, McpChatPreference, McpChatPreferenceUpdate, McpCredentialRequest,
         McpDisconnect, McpEffectiveAccessResponse, McpEffectiveServerAccess,
-        McpEffectiveToolAccess, McpOauthCallback, McpOauthCallbackQuery, McpServer,
-        McpServerAccessList, McpServerAccessUpdate, McpServerCatalogResponse, McpServerCreate,
-        McpServerTestResult, McpServerUpdate, McpSyncResult, McpTool, McpToolAccess,
-        McpToolAccessUpdate, McpTools, McpUserConnection, McpUserConnections, PaginatedMcpServers,
-        PaginatedMcpToolExecutions,
+        McpEffectiveToolAccess, McpExecutionData, McpOauthCallback, McpOauthCallbackQuery,
+        McpServer, McpServerAccessList, McpServerAccessUpdate, McpServerCatalogResponse,
+        McpServerCreate, McpServerTestResult, McpServerUpdate, McpSyncResult, McpTool,
+        McpToolAccess, McpToolAccessUpdate, McpTools, McpUserConnection, McpUserConnections,
+        PaginatedMcpServers, PaginatedMcpToolExecutions,
     },
     error::AppError,
     models::{
@@ -49,6 +49,7 @@ use crate::{
         resolve_server_access_with_rules, resolve_tool_access_with_rules,
     },
     services::mcp_catalog_helpers::*,
+    services::mcp_execution_data::own_execution_data,
     services::mcp_helpers::{
         authorize_user_mcp_connection, build_access_rule_dtos, complete_oauth_authorization,
         encrypt_db_url_in_config, is_secret_preview, resolve_mcp_oauth_token, to_server_dto,
@@ -1103,6 +1104,32 @@ pub async fn disconnect_mcp_connection(
         "success": true,
         "message": "Disconnected"
     })))
+}
+
+#[utoipa::path(
+    get,
+    path = "/mcp/executions/{execution_id}",
+    summary = "Get the full data of your own tool call",
+    tag = "mcp",
+    description = "Arguments and result of one connector call, for the person who made it while they keep its chat. `result` is absent for a failed call. A result over 1 MiB is `{truncated, omitted_bytes, text}`. The data is third-party content: render it as plain text. Responses are private, no-store.",
+    params(
+        ("execution_id" = Uuid, Path, description = "`mcp.execution_id` of a tool result")
+    ),
+    responses(
+        (status = 200, body = McpExecutionData),
+        (status = 401, content_type = "application/json", body = Error),
+        (status = 404, content_type = "application/json", body = Error),
+        (status = 503, content_type = "application/json", body = Error)
+    )
+)]
+pub async fn get_own_mcp_execution(
+    claims: Claims,
+    State(state): State<SharedState>,
+    Path(execution_id): Path<Uuid>,
+) -> Result<Json<McpExecutionData>, AuthError> {
+    Ok(Json(
+        own_execution_data(&state.database, claims.user_id, execution_id).await?,
+    ))
 }
 
 #[utoipa::path(

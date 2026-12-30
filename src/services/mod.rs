@@ -77,6 +77,7 @@ pub mod mcp_client;
 pub mod mcp_connection_test;
 pub mod mcp_elicitation;
 pub mod mcp_execution;
+pub mod mcp_execution_data;
 pub mod mcp_helpers;
 pub mod mcp_oauth;
 pub mod mcp_plugin_config;
